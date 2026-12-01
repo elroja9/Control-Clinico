@@ -65,9 +65,9 @@ Un paciente puede pedir la factura a nombre de otra persona o empresa, por ejemp
 ## Servicios de precio variable
 
 - **Catálogo:** un servicio (tipo SERVICIO, nunca artículo) se marca como "Precio variable" (`servicios.precioVariable`, migración `docs/sql/2026-12-02-servicios-precio-variable.sql`). Su precio de catálogo queda en 0.
-- **Al facturar** se digita el **monto final, IVA incluido**, y opcionalmente un detalle propio que reemplaza el nombre del servicio en `<Detalle>`. Cada monto es una línea nueva (cantidad 1, sin descuento).
-- **Cálculo:** precio unitario = monto / (1 + tarifa), redondeado a 5 decimales (`precioUnitarioDesdeTotalConIva`); el IVA se calcula como en cualquier línea, así que base + IVA = monto digitado. Tarifa 0: el precio es el monto.
-- **Seguridad:** el servidor rechaza `montoConIva` en servicios que no son de precio variable; el precio de los demás siempre sale del catálogo.
+- **Al facturar** se digita el **monto sin IVA** (la base), y opcionalmente un detalle propio que reemplaza el nombre del servicio en `<Detalle>`. Cada monto es una línea nueva (cantidad 1, sin descuento).
+- **Cálculo:** el precio unitario es el monto digitado tal cual y el sistema le **suma el IVA** como en cualquier línea (IVA = base × tarifa, 5 decimales). Ejemplo con 13%: se digita ₡7.000 → base ₡7.000,00 · IVA ₡910,00 · total ₡7.910,00. Tarifa 0: el total es el monto.
+- **Seguridad:** el servidor rechaza `montoSinIva` en servicios que no son de precio variable, y rechaza el campo anterior `montoConIva` (pestañas abiertas con la versión previa, que cobrarían el IVA dos veces); el monto debe ser mayor a 0 con máximo 2 decimales. El precio de los demás siempre sale del catálogo.
 - **Líneas guardadas:** se guarda el precio unitario y el detalle realmente emitidos. La Nota de Crédito de anulación y los reportes usan esas líneas; la parcial se rechaza si hay varias líneas del mismo servicio con montos distintos (anule completo), y la Nota de Débito no admite estos servicios.
 
 ## Estados de un comprobante

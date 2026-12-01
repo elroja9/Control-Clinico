@@ -1584,7 +1584,7 @@ export default function CompanySettings({
                           {servicioTipo === 'SERVICIO' && (
                             <label className="col-span-2 lg:col-span-4 flex items-center gap-2 text-sm text-fg min-h-11 cursor-pointer">
                               <input type="checkbox" className="w-4 h-4" checked={servicioPrecioVariable} onChange={(e) => setServicioPrecioVariable(e.target.checked)} />
-                              Precio variable (se digita al facturar, IVA incluido)
+                              Precio variable (se digita al facturar, sin IVA; el sistema suma el IVA)
                             </label>
                           )}
                           {servicioTipo === 'SERVICIO' && servicioPrecioVariable ? (
@@ -1749,7 +1749,7 @@ export default function CompanySettings({
                                   </div>
                                   {s.precioVariable ? (
                                     <p className="text-sm text-fg-muted">
-                                      <span className="font-semibold text-fg">Se digita al facturar (IVA incluido)</span>
+                                      <span className="font-semibold text-fg">Se digita al facturar (sin IVA)</span>
                                       {` · ${s.duracionMinutos} min · IVA ${ivaEfectivo(s, currentCompany.ivaPorDefecto)}%${s.porcentajeIva == null ? ' (por defecto)' : ''}`}
                                     </p>
                                   ) : (

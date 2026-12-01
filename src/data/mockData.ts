@@ -875,7 +875,7 @@ export interface Servicio {
   unidadMedida: UnidadMedidaServicio;
   activo: boolean;
   modalidad?: 'CONSULTORIO' | 'DOMICILIO' | 'AMBOS'; // tipo de visita en que se ofrece; undefined = 'AMBOS'
-  precioVariable?: boolean; // el monto final (IVA incluido) se digita al facturar; solo SERVICIO; undefined = false
+  precioVariable?: boolean; // el monto sin IVA (el sistema suma el IVA) se digita al facturar; solo SERVICIO; undefined = false
   // Solo ARTICULO:
   stock: number | null; // existencias actuales; null para SERVICIO (no aplica)
   stockMinimo: number | null; // punto de reorden — null desactiva la alerta de faltante

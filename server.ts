@@ -26,7 +26,6 @@ import { verificarLlaveP12, firmarXadesEpes, type PoliticaFirma } from "./server
 import {
   calcularLineas,
   calcularResumen,
-  precioUnitarioDesdeTotalConIva,
   redondear as redondearHacienda,
   limpiarIdentificacion,
   codigoActividadValido,
@@ -3333,7 +3332,7 @@ async function startServer() {
       const codigoBarras = tipo === 'ARTICULO' ? (s.codigoBarras || null) : null;
       // La modalidad solo aplica a SERVICIO; un ARTICULO siempre queda en 'AMBOS'. Valor ausente/ inválido => 'AMBOS'.
       const modalidad = tipo === 'SERVICIO' ? normalizarModalidad(s.modalidad) : 'AMBOS';
-      // Precio variable: el monto (IVA incluido) se digita al facturar; el precio del catálogo queda en 0.
+      // Precio variable: el monto (sin IVA; el sistema suma el IVA) se digita al facturar; el precio del catálogo queda en 0.
       // Solo aplica a SERVICIO: un ARTICULO maneja existencias y precio fijo.
       const precioVariable = s.precioVariable === true || s.precioVariable === 1 || s.precioVariable === '1';
       if (precioVariable && tipo === 'ARTICULO') {
@@ -5322,7 +5321,7 @@ async function startServer() {
       const condicionVenta = String(body.condicionVenta || "01");
       const montoRecibidoBody = body.montoRecibido != null && String(body.montoRecibido).trim() !== '' ? parseFloat(body.montoRecibido) : null;
       const modoPrueba = body.modoPrueba === true;
-      const lineasBody: Array<{ idServicio: number; cantidad: number; descuento?: number; montoConIva?: number; detalle?: string }> = Array.isArray(body.lineas) ? body.lineas : [];
+      const lineasBody: Array<{ idServicio: number; cantidad: number; descuento?: number; montoSinIva?: number; montoConIva?: unknown; detalle?: string }> = Array.isArray(body.lineas) ? body.lineas : [];
 
       if (lineasBody.length === 0) {
         return res.status(400).json({ error: "Agregue al menos un servicio a facturar." });
@@ -5434,7 +5433,9 @@ async function startServer() {
         if (!servicio) return res.status(400).json({ error: `Servicio ${l.idServicio} no encontrado.` });
         if (!servicio.codigoCabys) return res.status(400).json({ error: `El servicio "${servicio.nombre}" no tiene un código CABYS configurado — asígnelo en Configuración de Empresa antes de facturar.` });
         const esPrecioVariable = !!servicio.precioVariable;
-        const traeMonto = l.montoConIva != null && String(l.montoConIva).trim() !== "";
+        // Versión anterior del cliente (monto IVA incluido): se rechaza para no cobrar el IVA dos veces.
+        if (l.montoConIva !== undefined) return res.status(400).json({ error: "El monto del precio variable ahora se digita sin IVA; recargue la página." });
+        const traeMonto = l.montoSinIva != null && String(l.montoSinIva).trim() !== "";
         // El precio sale siempre del catálogo: solo un servicio de precio variable admite un monto del cliente.
         if (traeMonto && !esPrecioVariable) {
           return res.status(400).json({ error: `El servicio "${servicio.nombre}" no es de precio variable: su precio sale del catálogo.` });
@@ -5451,12 +5452,12 @@ async function startServer() {
         let nombreDetalle: string = servicio.nombre;
         let sufijoErrorDetalle = " Cambie el nombre del servicio en Configuración de Empresa.";
         if (esPrecioVariable) {
-          // El monto digitado ya es el final (IVA incluido): no admite descuento y el servidor desglosa base e IVA.
-          if (descuento > 0) return res.status(400).json({ error: `El servicio "${servicio.nombre}" es de precio variable y no admite descuento: digite directamente el monto final.` });
-          const monto = Number(l.montoConIva);
-          if (!traeMonto || !Number.isFinite(monto) || monto <= 0) return res.status(400).json({ error: `Digite el monto total (IVA incluido) de "${servicio.nombre}"; debe ser mayor a 0.` });
+          // El monto digitado es la base (sin IVA): el IVA se suma encima en calcularLineas. No admite descuento.
+          if (descuento > 0) return res.status(400).json({ error: `El servicio "${servicio.nombre}" es de precio variable y no admite descuento: digite directamente el monto sin IVA.` });
+          const monto = Number(l.montoSinIva);
+          if (!traeMonto || !Number.isFinite(monto) || monto <= 0) return res.status(400).json({ error: `Digite el monto sin IVA de "${servicio.nombre}"; debe ser mayor a 0.` });
           if (Math.abs(redondearHacienda(monto, 2) - monto) > 1e-9) return res.status(400).json({ error: `El monto de "${servicio.nombre}" admite máximo 2 decimales.` });
-          precioUnitario = precioUnitarioDesdeTotalConIva(monto, Number(porcentajeIvaLinea));
+          precioUnitario = monto;
           const detallePropio = typeof l.detalle === "string" ? l.detalle.trim() : "";
           if (detallePropio) { nombreDetalle = detallePropio; sufijoErrorDetalle = ""; }
         } else {

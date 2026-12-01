@@ -3,7 +3,6 @@ import { Servicio, Factura, ReceptorFacturaGuardado } from '../data/mockData';
 import { Receipt, AlertCircle, Check, Loader2, Plus, Trash2, Search, Clock } from 'lucide-react';
 import { colones, useCatalogosHacienda, identificacionValidaParaFactura, nombreComprobante, consultarContribuyente, tipoExigeActividad } from '../utils/facturacion';
 import { errorIdentificacion } from '../utils/identificacion';
-import { baseDesdePrecioConIva } from '../utils/precios';
 import ActividadReceptorField from './ActividadReceptorField';
 import { normalizarCodigoActividad } from '../utils/codigoActividad';
 import { Button } from './ui/Button';
@@ -28,8 +27,8 @@ export interface PayloadCrearFactura {
   montoRecibido: number | null;
   plazoCreditoDias: number | null;
   modoPrueba: boolean;
-  // `montoConIva` (+ `detalle` opcional) solo para servicios de precio variable: cantidad 1, sin descuento.
-  lineas: Array<{ idServicio: number; cantidad: number; descuento?: number; montoConIva?: number; detalle?: string }>;
+  // `montoSinIva` (+ `detalle` opcional) solo para servicios de precio variable: cantidad 1, sin descuento.
+  lineas: Array<{ idServicio: number; cantidad: number; descuento?: number; montoSinIva?: number; detalle?: string }>;
   codigoDescuento?: string;
   naturalezaDescuento?: string;
   receptor?: ReceptorSolicitud;
@@ -68,13 +67,13 @@ interface FilaPago { tipo: string; monto: string }
 const redondear2 = (n: number) => Math.round(n * 100) / 100;
 const redondear5 = (n: number) => Math.round((n + Number.EPSILON) * 1e5) / 1e5;
 
-/** Línea de un servicio de precio variable: el monto digitado es el total final (IVA incluido). */
-interface LineaVariable { key: number; idServicio: number; montoConIva: number; detalle: string }
+/** Línea de un servicio de precio variable: el monto digitado es la base (sin IVA); el IVA se suma encima. */
+interface LineaVariable { key: number; idServicio: number; montoSinIva: number; detalle: string }
 
-/** Desglose de un monto con IVA incluido; mismo cálculo que el servidor (base a 5 decimales, IVA = base × tarifa). */
-function desgloseVariable(total: number, porcentajeIva: number) {
+/** Desglose de un monto sin IVA; mismo cálculo que el servidor (IVA = base × tarifa, 5 decimales). */
+function desgloseVariable(montoSinIva: number, porcentajeIva: number) {
   const pct = porcentajeIva > 0 ? porcentajeIva : 0;
-  const base = baseDesdePrecioConIva(total, pct);
+  const base = redondear2(montoSinIva);
   const iva = redondear5(base * (pct / 100));
   return { base, iva, pct, total: redondear5(base + iva) };
 }
@@ -216,10 +215,10 @@ export default function FacturarModal({
       return { servicio: s, cantidad, bruto, desc, iva: base * (pct / 100) };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null), [cantidades, descuentos, servicios, ivaPorDefecto]);
-  // Líneas de precio variable con su desglose (sin descuento: el monto ya es el final).
+  // Líneas de precio variable con su desglose (sin descuento: el monto es la base y el IVA se suma).
   const variablesDesglosadas = useMemo(() => lineasVariables.map(v => {
     const s = servicios.find(x => x.id === v.idServicio);
-    const d = desgloseVariable(v.montoConIva, s ? (s.porcentajeIva != null ? s.porcentajeIva : ivaPorDefecto) : ivaPorDefecto);
+    const d = desgloseVariable(v.montoSinIva, s ? (s.porcentajeIva != null ? s.porcentajeIva : ivaPorDefecto) : ivaPorDefecto);
     return { ...v, nombre: s?.nombre ?? 'Servicio', ...d };
   }), [lineasVariables, servicios, ivaPorDefecto]);
   const totalesFijos = lineasActivas.reduce((acc, l) => ({
@@ -272,7 +271,7 @@ export default function FacturarModal({
     if (problema) { setError(problema); return; }
     const lineas: PayloadCrearFactura['lineas'] = [
       ...lineasActivas.map(l => ({ idServicio: l.servicio.id, cantidad: l.cantidad, ...(l.desc > 0 ? { descuento: redondear2(l.desc) } : {}) })),
-      ...lineasVariables.map(v => ({ idServicio: v.idServicio, cantidad: 1, montoConIva: v.montoConIva, ...(v.detalle ? { detalle: v.detalle } : {}) }))
+      ...lineasVariables.map(v => ({ idServicio: v.idServicio, cantidad: 1, montoSinIva: v.montoSinIva, ...(v.detalle ? { detalle: v.detalle } : {}) }))
     ];
     const receptor: ReceptorSolicitud = modoReceptor === 'PACIENTE'
       ? { modo: 'PACIENTE', ...(normalizarCodigoActividad(actividadPaciente) ? { codigoActividad: actividadPaciente } : {}) }
@@ -538,7 +537,7 @@ export default function FacturarModal({
                         {abierta && (
                           <div className="space-y-3 p-3 bg-surface border border-border rounded-control">
                             <div>
-                              <label htmlFor={`facturar-var-monto-${s.id}`} className={etiqueta}>Monto total (IVA incluido)</label>
+                              <label htmlFor={`facturar-var-monto-${s.id}`} className={etiqueta}>Monto sin IVA</label>
                               <Input id={`facturar-var-monto-${s.id}`} type="number" min="0" step="0.01" inputMode="decimal" autoFocus
                                 value={abierta.monto} placeholder="ej: 7000"
                                 onChange={(e: any) => setNuevaVariable({ ...abierta, monto: e.target.value })}
@@ -559,7 +558,7 @@ export default function FacturarModal({
                               <Button variant="secondary" className="min-h-11" onClick={() => setNuevaVariable(null)}>Cancelar</Button>
                               <Button className="min-h-11" disabled={!montoNuevoValido}
                                 onClick={() => {
-                                  setLineasVariables(prev => [...prev, { key: siguienteKeyVariable.current++, idServicio: s.id, montoConIva: redondear2(montoNuevo), detalle: abierta.detalle.trim() }]);
+                                  setLineasVariables(prev => [...prev, { key: siguienteKeyVariable.current++, idServicio: s.id, montoSinIva: redondear2(montoNuevo), detalle: abierta.detalle.trim() }]);
                                   setNuevaVariable(null);
                                 }}>
                                 Agregar

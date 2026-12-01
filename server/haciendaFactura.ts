@@ -107,17 +107,6 @@ export function redondear(valor: number, decimales: number): number {
   return Math.round((Number(valor) + Number.EPSILON) * factor) / factor;
 }
 
-/**
- * Servicios de precio variable: el usuario digita el monto FINAL (IVA incluido) y aquí se obtiene el
- * precio unitario base (cantidad 1) que, pasado por calcularLineas (IVA = base × tarifa, 5 decimales),
- * da una línea cuyo total es ese monto. Con tarifa 0 (o inválida/negativa) el divisor es 1.
- * Debe mantenerse equivalente a `baseDesdePrecioConIva` de src/utils/precios.ts (vista previa de la UI).
- */
-export function precioUnitarioDesdeTotalConIva(total: number, porcentajeIva: number): number {
-  const tarifa = Number(porcentajeIva) > 0 ? Number(porcentajeIva) / 100 : 0;
-  return redondear(Number(total) / (1 + tarifa), 5);
-}
-
 function fmtDinero(valor: number): string {
   return redondear(valor, 5).toFixed(5);
 }
