@@ -228,13 +228,27 @@ export default function FacturacionManager({ facturas, patients, company, servic
   // Una Nota referencia la factura por su clave: solo tiene sentido sobre una que Hacienda aceptó.
   // soloLectura (rol Contador): nunca se ofrecen ajustes, anulación ni consultas a Hacienda.
   const esVenta = (f: Factura) => f.tipoDocumento === '01' || f.tipoDocumento === '04';
-  const puedeAjustar = (f: Factura) => !soloLectura && esVenta(f) && f.estado === 'ACEPTADA';
+  // El servidor exige Administrador para Notas de Crédito y Débito.
+  const puedeAjustar = (f: Factura) => !soloLectura && puedeAnular && esVenta(f) && f.estado === 'ACEPTADA';
   // Anular sirve para cualquier factura o tiquete (también rechazados o de prueba), salvo mientras
   // Hacienda lo procesa o está en cola: primero hay que consultar su estado.
   const puedeAnularFactura = (f: Factura) => !soloLectura && puedeAnular && esVenta(f) && f.estado !== 'ANULADA' && f.estado !== 'ENVIADA' && f.estado !== 'PENDIENTE';
   const puedeVerificar = (f: Factura) => !soloLectura && (f.estado === 'ENVIADA' || f.estado === 'ERROR' || f.estado === 'PENDIENTE');
   const puedeReintentarClave = (f: Factura) => !soloLectura && puedeAnular && !!onReintentarClaveNueva && f.estado === 'RECHAZADA';
   const puedeReintentarEnvio = (f: Factura) => !soloLectura && puedeAnular && !!onReintentarEnvio && f.estado === 'ERROR';
+
+  // Desde el detalle: se cierra y se abre el panel de anulación de la lista, que es el flujo existente.
+  const abrirAnulacion = (f: Factura) => {
+    setViewingFactura(null);
+    setAnulandoId(f.id);
+    setMotivoAnulacion('');
+    setError('');
+    setTimeout(() => {
+      const campo = document.getElementById(`motivo-anulacion-${f.id}`);
+      campo?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      campo?.focus({ preventScroll: true });
+    }, 50);
+  };
 
   const handleConfirmarAnular = async (id: number) => {
     if (!motivoAnulacion.trim()) {
@@ -342,7 +356,8 @@ export default function FacturacionManager({ facturas, patients, company, servic
           return (
             <li key={f.id} className="p-4 hover:bg-surface-muted/40 transition-colors">
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
+                {/* Tocar el texto de la fila abre el detalle (el botón del ojo sigue disponible para teclado y lectores). */}
+                <div className="min-w-0 flex-1 cursor-pointer" onClick={() => setViewingFactura(f)}>
                   <span className="font-semibold text-fg inline-flex items-center gap-1.5 text-body">
                     {esNotaCredito ? <FileMinus className="w-4 h-4 text-danger" aria-hidden="true" /> : esNotaDebito ? <FilePlus className="w-4 h-4 text-warning" aria-hidden="true" /> : f.tipoDocumento === '04' ? <Ticket className="w-4 h-4 text-fg-subtle" aria-hidden="true" /> : <Receipt className="w-4 h-4 text-fg-subtle" aria-hidden="true" />}
                     {tipoTexto} {f.consecutivo}
@@ -366,6 +381,16 @@ export default function FacturacionManager({ facturas, patients, company, servic
                   )}
                   {f.mensajeError && f.estado !== 'SIMULADA' && (
                     <span className={`text-xs block truncate ${f.estado === 'ERROR' || f.estado === 'RECHAZADA' ? 'text-danger' : 'text-warning'}`} title={[f.mensajeError, f.haciendaErrorDetalle].filter(Boolean).join(' — ')}>{f.mensajeError}</span>
+                  )}
+                  {(f.estado === 'RECHAZADA' || f.estado === 'ERROR') && (
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setViewingFactura(f); }}
+                      className="mt-1 min-h-11 inline-flex items-center text-xs font-semibold text-brand-ink underline underline-offset-2"
+                      aria-label={`Ver motivo y opciones de ${tipoTexto} ${f.consecutivo}`}
+                    >
+                      Ver motivo y opciones
+                    </button>
                   )}
                   {f.correoError && !f.correoEnviado && (
                     <span className="text-xs block truncate text-fg-muted" title={f.correoError}>Correo: {f.correoError}</span>
@@ -426,7 +451,7 @@ export default function FacturacionManager({ facturas, patients, company, servic
                     </button>
                   )}
                   {/* Una Nota de Crédito puede acreditar todo lo vendido (equivale a anular): mismo permiso. */}
-                  {puedeAjustar(f) && puedeAnular && (
+                  {puedeAjustar(f) && (
                     <button
                       type="button"
                       onClick={() => setAjustando({ tipo: 'CREDITO', factura: f })}
@@ -506,9 +531,27 @@ export default function FacturacionManager({ facturas, patients, company, servic
         const pacienteFactura = patients.find(p => p.id === viewingFactura.idPaciente)
           ?? (soloLectura ? ({ id: viewingFactura.idPaciente, nombreCompleto: viewingFactura.receptorNombre || `Receptor #${viewingFactura.idPaciente}`, identificacion: viewingFactura.receptorIdentificacion || '—', tipoIdentificacion: viewingFactura.receptorTipoIdentificacion || '', correoElectronico: '' } as Patient) : undefined);
         if (!pacienteFactura) return null;
+        // Siempre la versión más reciente de la lista: tras reintentar o consultar, el detalle se actualiza solo.
+        const facturaActual = facturas.find(x => x.id === viewingFactura.id) ?? viewingFactura;
+        const ocupado = verificandoId === facturaActual.id || reintentandoId === facturaActual.id;
         return (
           <FacturaDetailView
-            factura={viewingFactura}
+            factura={facturaActual}
+            acciones={{
+              ocupado,
+              puedeVerificar: puedeVerificar(facturaActual),
+              puedeReintentarEnvio: puedeReintentarEnvio(facturaActual),
+              puedeReintentarClave: puedeReintentarClave(facturaActual),
+              puedeNotaCredito: puedeAjustar(facturaActual),
+              puedeNotaDebito: puedeAjustar(facturaActual),
+              puedeAnular: puedeAnularFactura(facturaActual),
+              onVerificar: () => handleVerificarEstado(facturaActual.id),
+              onReintentarEnvio: () => handleReintentar(facturaActual, 'ENVIO'),
+              onReintentarClave: () => handleReintentar(facturaActual, 'CLAVE_NUEVA'),
+              onNotaCredito: () => { setViewingFactura(null); setAjustando({ tipo: 'CREDITO', factura: facturaActual }); },
+              onNotaDebito: () => { setViewingFactura(null); setAjustando({ tipo: 'DEBITO', factura: facturaActual }); },
+              onAnular: () => abrirAnulacion(facturaActual)
+            }}
             patient={pacienteFactura}
             company={company}
             referencia={referenciaFactura(viewingFactura.idFacturaReferencia)}

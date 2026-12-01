@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Factura, Patient, Company, NotificationLog } from '../data/mockData';
-import { Printer, Mail, RefreshCw, FileMinus, FilePlus, Receipt } from 'lucide-react';
+import { Printer, Mail, RefreshCw, FileMinus, FilePlus, Receipt, AlertCircle, Send, RotateCcw, XCircle } from 'lucide-react';
 import { colones, useCatalogosHacienda, textoMediosPago } from '../utils/facturacion';
-import { Button } from './ui/Button';
+import { Button, type ButtonVariant } from './ui/Button';
 import { Badge, type BadgeTone } from './ui/Badge';
 
 interface FacturaDetailViewProps {
@@ -13,7 +13,38 @@ interface FacturaDetailViewProps {
   referencia?: string | null; // consecutivo del comprobante que ajusta una Nota
   onClose: () => void;
   onReenviarCorreo: (idFactura: number) => Promise<NotificationLog>;
+  // Acciones disponibles según estado y permisos; las decide y ejecuta FacturacionManager.
+  acciones?: AccionesFactura;
 }
+
+export interface AccionesFactura {
+  ocupado: boolean;
+  puedeVerificar: boolean;
+  puedeReintentarEnvio: boolean;
+  puedeReintentarClave: boolean;
+  puedeNotaCredito: boolean;
+  puedeNotaDebito: boolean;
+  puedeAnular: boolean;
+  onVerificar: () => void;
+  onReintentarEnvio: () => void;
+  onReintentarClave: () => void;
+  onNotaCredito: () => void;
+  onNotaDebito: () => void;
+  onAnular: () => void;
+}
+
+interface HistorialRechazo {
+  id: number;
+  tipoDocumento: string;
+  clave: string;
+  consecutivo: string;
+  fechaEmision: string;
+  mensajeError: string | null;
+  reemplazadaEn: string | null;
+}
+
+// A partir de cuántos caracteres el detalle de Hacienda se muestra en un bloque desplegable.
+const DETALLE_LARGO = 300;
 
 const ESTADO_TONO: Record<string, BadgeTone> = {
   PENDIENTE: 'warning',
@@ -34,7 +65,7 @@ const TIPO_IDENTIFICACION: Record<string, string> = {
   '04': 'NITE'
 };
 
-export default function FacturaDetailView({ factura, patient, company, referencia, onClose, onReenviarCorreo }: FacturaDetailViewProps) {
+export default function FacturaDetailView({ factura, patient, company, referencia, onClose, onReenviarCorreo, acciones }:FacturaDetailViewProps) {
   const [enviando, setEnviando] = useState(false);
   const [enviado, setEnviado] = useState(false);
   const [error, setError] = useState('');
@@ -50,6 +81,34 @@ export default function FacturaDetailView({ factura, patient, company, referenci
   const receptorIdentificacion = factura.receptorIdentificacion ?? patient.identificacion ?? '—';
   const receptorCorreo = factura.receptorCorreo ?? (factura.receptorEsTercero ? null : patient.correoElectronico);
   const nombrePacienteAtendido = factura.receptorEsTercero ? (factura.pacienteNombre || patient.nombreCompleto) : null;
+
+  const esFallida = factura.estado === 'RECHAZADA' || factura.estado === 'ERROR';
+  const detalleHacienda = factura.haciendaErrorDetalle && factura.haciendaErrorDetalle !== factura.mensajeError ? factura.haciendaErrorDetalle : '';
+  const detalleLargo = detalleHacienda.length > DETALLE_LARGO;
+
+  // Historial de rechazos de la factura: se carga en silencio; si falla, simplemente no se muestra.
+  const [historial, setHistorial] = useState<HistorialRechazo[]>([]);
+  useEffect(() => {
+    let vigente = true;
+    fetch(`/api/facturas/${factura.id}/historial-rechazos`)
+      .then(res => (res.ok ? res.json() : []))
+      .then(filas => { if (vigente) setHistorial(Array.isArray(filas) ? filas : []); })
+      .catch(() => { if (vigente) setHistorial([]); });
+    return () => { vigente = false; };
+  }, [factura.id, factura.estado, factura.clave]);
+
+  type AccionItem = { clave: string; texto: string; ayuda?: string; icono: ReactNode; variante: ButtonVariant; cargando?: boolean; onClick: () => void };
+  const accionesLista: AccionItem[] = [];
+  if (acciones) {
+    const ic = 'w-4 h-4';
+    if (acciones.puedeVerificar) accionesLista.push({ clave: 'verificar', texto: 'Consultar estado en Hacienda', icono: <RefreshCw className={ic} aria-hidden="true" />, variante: 'outline', onClick: acciones.onVerificar });
+    if (acciones.puedeReintentarEnvio) accionesLista.push({ clave: 'envio', texto: 'Reintentar envío', ayuda: 'Vuelve a enviar el mismo comprobante (misma clave).', icono: <Send className={ic} aria-hidden="true" />, variante: 'primary', onClick: acciones.onReintentarEnvio });
+    if (acciones.puedeReintentarClave) accionesLista.push({ clave: 'clave', texto: 'Reintentar con clave nueva', ayuda: 'Hacienda rechazó este comprobante: corrija el problema (p.ej. datos del cliente o configuración) y se emitirá de nuevo con un consecutivo y clave nuevos. El rechazado queda en el historial.', icono: <RotateCcw className={ic} aria-hidden="true" />, variante: 'primary', onClick: acciones.onReintentarClave });
+    if (acciones.puedeNotaCredito) accionesLista.push({ clave: 'nc', texto: 'Nota de crédito', icono: <FileMinus className={ic} aria-hidden="true" />, variante: 'outline', onClick: acciones.onNotaCredito });
+    if (acciones.puedeNotaDebito) accionesLista.push({ clave: 'nd', texto: 'Nota de débito', icono: <FilePlus className={ic} aria-hidden="true" />, variante: 'outline', onClick: acciones.onNotaDebito });
+    if (acciones.puedeAnular) accionesLista.push({ clave: 'anular', texto: 'Anular', icono: <XCircle className={ic} aria-hidden="true" />, variante: 'danger', onClick: acciones.onAnular });
+  }
+  const hayAcciones = accionesLista.length > 0;
 
   const triggerPrint = () => window.print();
 
@@ -105,6 +164,46 @@ export default function FacturaDetailView({ factura, patient, company, referenci
 
       {error && (
         <div role="alert" className="max-w-3xl mx-auto mb-4 p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-xs print:hidden">{error}</div>
+      )}
+
+      {esFallida && (
+        <section aria-labelledby="factura-rechazo" role="alert" className="max-w-3xl mx-auto mb-4 p-4 rounded-card bg-danger-soft border border-danger/30 text-danger print:hidden">
+          <h3 id="factura-rechazo" className="text-body font-semibold flex items-center gap-1.5">
+            <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            {factura.estado === 'RECHAZADA' ? 'Motivo del rechazo de Hacienda' : 'Error de envío'}
+          </h3>
+          <p className="mt-2 text-sm whitespace-pre-line break-words">
+            {factura.mensajeError || 'Hacienda no entregó un motivo. Consulte el estado del comprobante para obtener más información.'}
+          </p>
+          {detalleHacienda && (
+            detalleLargo ? (
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer min-h-11 inline-flex items-center font-semibold">Ver detalle de Hacienda</summary>
+                <p className="mt-1 whitespace-pre-wrap break-words opacity-90">{detalleHacienda}</p>
+              </details>
+            ) : (
+              <p className="mt-2 text-xs whitespace-pre-wrap break-words opacity-90">Detalle: {detalleHacienda}</p>
+            )
+          )}
+        </section>
+      )}
+
+      {historial.length > 0 && (
+        <section aria-labelledby="factura-historial" className="max-w-3xl mx-auto mb-4 p-4 rounded-card bg-surface border border-border print:hidden">
+          <h3 id="factura-historial" className="text-body font-semibold text-fg">Historial de rechazos</h3>
+          <ul className="mt-2 divide-y divide-border">
+            {historial.map(h => (
+              <li key={h.id} className="py-2 text-xs text-fg-muted">
+                <span className="font-semibold text-fg tabular-nums block break-all">Consecutivo {h.consecutivo}</span>
+                <span className="block">
+                  {new Date(h.fechaEmision).toLocaleString('es-CR')}
+                  {h.reemplazadaEn ? ` · reemplazada el ${new Date(h.reemplazadaEn).toLocaleString('es-CR')}` : ''}
+                </span>
+                {h.mensajeError && <span className="block whitespace-pre-line break-words text-danger">{h.mensajeError}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {/* Printable document: comprobante. El color de la clínica se aplica en línea para que se imprima igual. */}
@@ -279,12 +378,6 @@ export default function FacturaDetailView({ factura, patient, company, referenci
             {factura.haciendaErrorDetalle && <p className="break-words opacity-80">Detalle: {factura.haciendaErrorDetalle}</p>}
           </div>
         )}
-        {factura.mensajeError && (factura.estado === 'ERROR' || factura.estado === 'RECHAZADA') && (
-          <div className="p-3 rounded-control bg-danger-soft border border-danger/20 text-xs text-danger space-y-1">
-            <p className="break-words">{factura.mensajeError}</p>
-            {factura.haciendaErrorDetalle && factura.haciendaErrorDetalle !== factura.mensajeError && <p className="break-words opacity-80 print:hidden">Detalle: {factura.haciendaErrorDetalle}</p>}
-          </div>
-        )}
         {(factura.correoEnviado || factura.correoError) && (
           <p className={`text-xs print:hidden ${factura.correoError && !factura.correoEnviado ? 'text-danger' : 'text-fg-muted'}`}>
             {factura.correoEnviado
@@ -294,6 +387,28 @@ export default function FacturaDetailView({ factura, patient, company, referenci
         )}
         </div>
       </div>
+
+      {acciones && hayAcciones && (
+        <section aria-labelledby="factura-acciones" className="max-w-3xl mx-auto mt-5 bg-surface rounded-card border border-border shadow-sm p-4 sm:p-5 space-y-4 print:hidden">
+          <h3 id="factura-acciones" className="text-heading font-semibold text-fg">Acciones</h3>
+          {accionesLista.map(a => (
+            <div key={a.clave} className="space-y-1.5">
+              <Button
+                variant={a.variante}
+                fullWidth
+                className="sm:w-auto sm:min-w-64 whitespace-normal"
+                loading={a.cargando}
+                disabled={acciones.ocupado}
+                icon={a.icono}
+                onClick={a.onClick}
+              >
+                {a.texto}
+              </Button>
+              {a.ayuda && <p className="text-xs text-fg-muted break-words">{a.ayuda}</p>}
+            </div>
+          ))}
+        </section>
+      )}
     </div>,
     document.body
   );

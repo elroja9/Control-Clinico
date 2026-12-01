@@ -2198,7 +2198,7 @@ export default function App() {
                   patients={filteredPatientsByCompany}
                   company={activeCompany}
                   servicios={servicios}
-                  puedeAnular={currentUser.rol === 'Administrador'}
+                  puedeAnular={currentUser.rol === 'Administrador' || esSaasAdmin}
                   soloLectura={esContador}
                   onAnularFactura={handleAnularFactura}
                   onEmitirNotaCredito={handleEmitirNotaCredito}
