@@ -4,6 +4,7 @@ import { Receipt, AlertCircle, Check, Loader2, Plus, Trash2, Search, Clock } fro
 import { colones, useCatalogosHacienda, identificacionValidaParaFactura, nombreComprobante, consultarContribuyente, tipoExigeActividad } from '../utils/facturacion';
 import { errorIdentificacion } from '../utils/identificacion';
 import ActividadReceptorField from './ActividadReceptorField';
+import { normalizarCodigoActividad } from '../utils/codigoActividad';
 import { Button } from './ui/Button';
 import { ResponsiveModal } from './ui/ResponsiveModal';
 import { Input } from './ui/Input';
@@ -164,9 +165,9 @@ export default function FacturarModal({
   // Receptor que Hacienda obliga a identificar con su actividad económica (cédula jurídica): solo en Factura.
   const actividadReceptorActual = modoReceptor === 'PACIENTE' ? actividadPaciente : receptorGuardado ? (receptorGuardado.codigoActividad ?? '') : tercero.codigoActividad;
   const exigeActividad = !saleTiquete && conocerReceptor && tipoExigeActividad(catalogos, receptorEfectivo.tipo);
-  const faltaActividad = exigeActividad && !/^\d{6}$/.test(actividadReceptorActual);
+  const faltaActividad = exigeActividad && !normalizarCodigoActividad(actividadReceptorActual);
   const mensajeActividad = faltaActividad
-    ? `Indique la actividad económica (6 dígitos) ${modoReceptor === 'PACIENTE' ? 'del cliente' : 'del tercero'}: Hacienda la exige para facturar a una cédula jurídica.`
+    ? `Indique la actividad económica (formato 8610.0) ${modoReceptor === 'PACIENTE' ? 'del cliente' : 'del tercero'}: Hacienda la exige para facturar a una cédula jurídica.`
     : null;
 
   // Lista visible: solo servicios activos que coincidan con la búsqueda (nombre, CABYS o código de
@@ -243,7 +244,7 @@ export default function FacturarModal({
     if (problema) { setError(problema); return; }
     const lineas = lineasActivas.map(l => ({ idServicio: l.servicio.id, cantidad: l.cantidad, ...(l.desc > 0 ? { descuento: redondear2(l.desc) } : {}) }));
     const receptor: ReceptorSolicitud = modoReceptor === 'PACIENTE'
-      ? { modo: 'PACIENTE', ...(/^\d{6}$/.test(actividadPaciente) ? { codigoActividad: actividadPaciente } : {}) }
+      ? { modo: 'PACIENTE', ...(normalizarCodigoActividad(actividadPaciente) ? { codigoActividad: actividadPaciente } : {}) }
       : receptorGuardado
       ? { modo: 'TERCERO', idReceptorGuardado: receptorGuardado.id }
       : { modo: 'TERCERO', ...tercero, guardar: guardarTercero };
@@ -419,7 +420,7 @@ export default function FacturarModal({
                               {actividades.map(a => <option key={a.codigo} value={a.codigo}>{a.codigo} · {a.descripcion}</option>)}
                             </Select>
                           ) : (
-                            <Input id="facturarmo-t-actividad" inputMode="numeric" maxLength={6} value={tercero.codigoActividad} placeholder="6 dígitos" onChange={(e: any) => setTercero(prev => ({ ...prev, codigoActividad: e.target.value.replace(/\D/g, '') }))} />
+                            <Input id="facturarmo-t-actividad" inputMode="decimal" maxLength={6} value={tercero.codigoActividad} placeholder="ej. 8610.0" onChange={(e: any) => setTercero(prev => ({ ...prev, codigoActividad: e.target.value.replace(/[^\d.]/g, '') }))} />
                           )}
                         </div>
                       )}

@@ -6,6 +6,7 @@
 // Import exclusivo del servidor.
 
 import { codigoActividadValido, limpiarIdentificacion } from "./haciendaFactura";
+import { normalizarCodigoActividad } from "../src/utils/codigoActividad";
 
 /** Largo de la identificación costarricense por tipo (catálogo de Hacienda). EXT/pasaporte no es válido. */
 const DIGITOS_POR_TIPO: Record<string, number[]> = { "01": [9], "02": [10], "03": [11, 12], "04": [10] };
@@ -55,12 +56,11 @@ export function decidirTipoComprobante(receptor: ReceptorPropuesto | null, condi
 }
 
 /**
- * Código de actividad económica del receptor: exactamente 6 dígitos (se ignoran espacios y otros
- * caracteres no numéricos) o null. Nunca rellena con ceros.
+ * Código de actividad económica del receptor ("8610.0" o el legado de 6 dígitos) o null.
+ * Delega en el módulo compartido: nunca rellena con ceros ni quita el punto.
  */
 export function normalizarCodigoActividadReceptor(valor: unknown): string | null {
-  const digitos = String(valor ?? "").replace(/\D/g, "");
-  return /^\d{6}$/.test(digitos) ? digitos : null;
+  return normalizarCodigoActividad(valor);
 }
 
 /**
@@ -146,7 +146,7 @@ export function problemasEmisor(c: EmisorParaValidar): string[] {
   }
   if (!CORREO_RE.test(String(c.correoEmisor ?? "").trim())) problemas.push("Falta un correo electrónico válido del emisor (Personalizar › Empresa).");
   if (!codigoActividadValido(c.actividadEconomica)) {
-    problemas.push("Falta el código de actividad económica de 6 dígitos de la empresa (Personalizar › Empresa); Hacienda rechaza «000000».");
+    problemas.push("Falta el código de actividad económica de la empresa en formato «8610.0» (Personalizar › Empresa).");
   }
   if (!/^\d$/.test(String(c.provincia ?? "")) || !/^\d{1,2}$/.test(String(c.canton ?? "")) || !/^\d{1,2}$/.test(String(c.distrito ?? ""))) {
     problemas.push("Configure la ubicación fiscal de la empresa (provincia, cantón y distrito).");
@@ -236,7 +236,8 @@ export function validarTercero(d: any, opciones: { paraGuardar?: boolean } = {})
   // Con el "+" opcional el total cabe en la columna de 20 caracteres.
   const telefono = String(d?.telefono ?? "").replace(/[\s-]/g, "");
   if (telefono && !/^\+?\d{8,19}$/.test(telefono)) return { error: "El teléfono del tercero debe tener entre 8 y 19 dígitos (con + opcional)." };
-  const actividad = String(d?.codigoActividad ?? "").trim();
-  if (actividad && !/^\d{6}$/.test(actividad)) return { error: "El código de actividad del receptor debe tener 6 dígitos." };
-  return { tercero: { tipoIdentificacion: tipo, numero, nombre, correo: correo || null, telefono: telefono || null, codigoActividad: actividad || null } };
+  const actividadTexto = String(d?.codigoActividad ?? "").trim();
+  const actividad = normalizarCodigoActividad(actividadTexto);
+  if (actividadTexto && !actividad) return { error: "El código de actividad del receptor debe tener el formato 8610.0." };
+  return { tercero: { tipoIdentificacion: tipo, numero, nombre, correo: correo || null, telefono: telefono || null, codigoActividad: actividad } };
 }

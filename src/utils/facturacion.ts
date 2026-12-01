@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { fechaCR } from './fechaCR';
 import { errorIdentificacion } from './identificacion';
+import { normalizarCodigoActividad } from './codigoActividad';
 import type { Factura } from '../data/mockData';
 
 // Abonos de CxC/CxP: códigos internos (no van a Hacienda) que ya están guardados con este significado.
@@ -36,15 +37,15 @@ export interface ActividadContribuyente { codigo: string; descripcion: string }
 
 /**
  * Consulta un contribuyente en Hacienda (vía el servidor) y devuelve su nombre y sus actividades
- * económicas activas (6 dígitos). Lanza Error con un mensaje en español si no se encuentra.
+ * económicas activas (formato 8610.0). Lanza Error con un mensaje en español si no se encuentra.
  */
 export async function consultarContribuyente(numero: string): Promise<{ nombre: string; actividades: ActividadContribuyente[] }> {
   const res = await fetch(`/api/hacienda/contribuyente/${numero.replace(/\D/g, '')}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'No se encontró en Hacienda.');
   const actividades = ((data.actividades || []) as Array<{ codigo: string; descripcion: string; estado: string | null }>)
-    .filter(a => /^\d{6}$/.test(a.codigo) && (!a.estado || a.estado === 'A'))
-    .map(a => ({ codigo: a.codigo, descripcion: a.descripcion }));
+    .filter(a => normalizarCodigoActividad(a.codigo) !== null && (!a.estado || a.estado === 'A'))
+    .map(a => ({ codigo: a.codigo.trim(), descripcion: a.descripcion }));
   return { nombre: String(data.nombre ?? ''), actividades };
 }
 

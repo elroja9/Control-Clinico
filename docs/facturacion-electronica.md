@@ -103,7 +103,7 @@ Se configura en **Configuración → Firma digital Hacienda**:
 
 **Antes de numerar, el sistema exige:**
 - correo del emisor;
-- actividad económica de 6 dígitos;
+- actividad económica en formato CAECR «8610.0» (también se acepta el formato anterior de 6 dígitos; nunca se rellena ni se transforma);
 - identificación y ubicación del emisor;
 - certificado vigente;
 - credenciales ATV;

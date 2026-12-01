@@ -14,6 +14,7 @@
 
 import { randomInt } from "node:crypto";
 import { fechaHoraCR } from "../src/utils/fechaCR";
+import { extraerCodigoActividad, normalizarCodigoActividad } from "../src/utils/codigoActividad";
 
 export interface EmisorFactura {
   nombre: string;
@@ -25,7 +26,7 @@ export interface EmisorFactura {
   canton: string;
   distrito: string;
   otrasSenas: string;
-  codigoActividad: string; // 6 dígitos
+  codigoActividad: string; // formato 8610.0 (o legado de 6 dígitos)
 }
 
 export interface ReceptorFactura {
@@ -33,7 +34,7 @@ export interface ReceptorFactura {
   tipoIdentificacion: string;
   identificacion: string; // solo dígitos
   correoElectronico?: string;
-  /** CodigoActividadReceptor (6 dígitos), opcional: va en la raíz del comprobante, no en <Receptor>. */
+  /** CodigoActividadReceptor (formato 8610.0), opcional: va en la raíz del comprobante, no en <Receptor>. */
   codigoActividad?: string;
 }
 
@@ -254,19 +255,12 @@ export function calcularResumen(lineas: LineaFacturaCalculada[]): ResumenCalcula
 }
 
 /**
- * Código de actividad económica (6 dígitos) de un texto que puede traer una descripción, ej.
- * "869001 (Fisioterapia)". Devuelve null si no hay 6 dígitos: antes se rellenaba con ceros y se
- * enviaba "000000", que Hacienda rechaza — ahora se valida antes de emitir.
+ * Código de actividad económica de un texto que puede traer una descripción, ej.
+ * "8610.0 (Hospitales)". Devuelve null si no hay un código válido; nunca inventa ni rellena uno:
+ * se valida antes de emitir.
  */
 export function codigoActividadValido(actividadEconomica: string | null | undefined): string | null {
-  const m = String(actividadEconomica ?? "").match(/\d{6}/);
-  return m ? m[0] : null;
-}
-
-/** Extrae los primeros 6 dígitos de un código de actividad económica (compatibilidad). */
-export function limpiarCodigoActividad(actividadEconomica: string): string {
-  const digitos = (String(actividadEconomica ?? "").match(/\d+/) || ["000000"])[0];
-  return digitos.padEnd(6, "0").slice(0, 6);
+  return extraerCodigoActividad(actividadEconomica);
 }
 
 export function limpiarIdentificacion(identificacion: string): string {
@@ -505,8 +499,9 @@ function construirCuerpoComprobante(datos: DatosFacturaXml, raiz: TipoRaiz): str
       <TotalMedioPago>${fmtDinero(m.monto)}</TotalMedioPago>
     </MedioPago>`).join("");
 
-  const actividadReceptor = receptor?.codigoActividad && /^\d{6}$/.test(receptor.codigoActividad)
-    ? `\n  <CodigoActividadReceptor>${receptor.codigoActividad}</CodigoActividadReceptor>`
+  const codigoActividadReceptor = normalizarCodigoActividad(receptor?.codigoActividad);
+  const actividadReceptor = codigoActividadReceptor
+    ? `\n  <CodigoActividadReceptor>${codigoActividadReceptor}</CodigoActividadReceptor>`
     : "";
 
   const receptorXml = receptor ? `
@@ -686,7 +681,7 @@ export function receptorDesdeXml(xml: string | null | undefined): { encontrado: 
       tipoIdentificacion: tipo,
       identificacion: numero,
       correoElectronico: campo(bloque[1], "CorreoElectronico") || undefined,
-      codigoActividad: /^\d{6}$/.test(actividad) ? actividad : undefined
+      codigoActividad: normalizarCodigoActividad(actividad) ?? undefined
     }
   };
 }

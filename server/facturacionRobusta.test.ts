@@ -105,9 +105,12 @@ describe('Regla de selección del receptor (Factura 01 vs Tiquete 04)', () => {
     expect(exigeActividadReceptor('02', '01', [])).toBe(false);
   });
 
-  it('el código de actividad del receptor son exactamente 6 dígitos o null', () => {
+  it('el código de actividad del receptor es NNNN.N (o el legado de 6 dígitos) o null', () => {
+    expect(normalizarCodigoActividadReceptor('8610.0')).toBe('8610.0');
+    expect(normalizarCodigoActividadReceptor(' 8610.0 ')).toBe('8610.0');
     expect(normalizarCodigoActividadReceptor('869001')).toBe('869001');
-    expect(normalizarCodigoActividadReceptor(' 869 001 ')).toBe('869001');
+    expect(normalizarCodigoActividadReceptor(' 869 001 ')).toBeNull();
+    expect(normalizarCodigoActividadReceptor('86100')).toBeNull();
     expect(normalizarCodigoActividadReceptor('8690')).toBeNull();
     expect(normalizarCodigoActividadReceptor('8690011')).toBeNull();
     expect(normalizarCodigoActividadReceptor('')).toBeNull();
@@ -224,7 +227,12 @@ describe('CodigoActividadReceptor', () => {
     expect(xml.indexOf('<CodigoActividadReceptor>')).toBeLessThan(xml.indexOf('<Receptor>'));
   });
 
-  it('se omite si no viene o no tiene 6 dígitos', () => {
+  it('se envía tal cual en formato NNNN.N', () => {
+    const xml = construirXmlFactura({ ...datosBase(), receptor: { nombre: 'Empresa S.A.', tipoIdentificacion: '02', identificacion: '3101999999', codigoActividad: '8610.0' } });
+    expect(xml).toContain('<CodigoActividadReceptor>8610.0</CodigoActividadReceptor>');
+  });
+
+  it('se omite si no viene o no tiene un formato válido', () => {
     expect(construirXmlFactura(datosBase())).not.toContain('CodigoActividadReceptor');
     expect(construirXmlFactura({ ...datosBase(), receptor: { nombre: 'X', tipoIdentificacion: '01', identificacion: '101110111', codigoActividad: '12' } })).not.toContain('CodigoActividadReceptor');
   });
@@ -281,7 +289,7 @@ describe('Catálogos y validaciones previas', () => {
     expect(codigoEnCatalogo(catalogo, 'MEDIO_PAGO', '06<x/>')).toBe(false);
   });
 
-  it('datos del emisor: correo, actividad de 6 dígitos (nunca 000000), identificación, ubicación', () => {
+  it('datos del emisor: correo, actividad (8610.0, nunca inventada), identificación, ubicación', () => {
     const ok = { razonSocial: 'Clínica', correoEmisor: 'a@b.cr', actividadEconomica: '869001 (Fisioterapia)', tipoIdentificacion: '02', identificacion: '3-101-123456', provincia: '1', canton: '01', distrito: '01', otrasSenas: 'Del parque 100 m' };
     expect(problemasEmisor(ok)).toEqual([]);
     expect(problemasEmisor({ ...ok, actividadEconomica: '' }).join(' ')).toMatch(/actividad económica/);
@@ -290,6 +298,10 @@ describe('Catálogos y validaciones previas', () => {
     expect(problemasEmisor({ ...ok, provincia: '' }).join(' ')).toMatch(/ubicación/);
     expect(codigoActividadValido('')).toBeNull();
     expect(codigoActividadValido('869001')).toBe('869001');
+    expect(codigoActividadValido('8610.0 (Hospitales)')).toBe('8610.0');
+    expect(codigoActividadValido('8610')).toBeNull();
+    expect(problemasEmisor({ ...ok, actividadEconomica: '8610.0 (Hospitales)' })).toEqual([]);
+    expect(problemasEmisor({ ...ok, actividadEconomica: '8610' }).join(' ')).toMatch(/8610\.0/);
   });
 
   it('certificado vencido o ausente y credenciales ATV', () => {
@@ -308,6 +320,7 @@ describe('Catálogos y validaciones previas', () => {
   it('valida los datos de un tercero', () => {
     expect(validarTercero({ tipoIdentificacion: '02', numero: '3-101-999999', nombre: 'Empresa S.A.', correo: 'fact@empresa.cr', codigoActividad: '620100' }))
       .toEqual({ tercero: { tipoIdentificacion: '02', numero: '3101999999', nombre: 'Empresa S.A.', correo: 'fact@empresa.cr', telefono: null, codigoActividad: '620100' } });
+    expect(validarTercero({ tipoIdentificacion: '02', numero: '3101999999', nombre: 'Empresa', codigoActividad: '8610.0' })).toMatchObject({ tercero: { codigoActividad: '8610.0' } });
     expect(validarTercero({ tipoIdentificacion: '01', numero: '123', nombre: 'Juan' })).toHaveProperty('error');
     expect(validarTercero({ tipoIdentificacion: 'EXT', numero: 'ab123456', nombre: 'John Smith' })).toMatchObject({ tercero: { numero: 'AB123456' } });
     expect(validarTercero({ tipoIdentificacion: '02', numero: '3101999999', nombre: 'Em', correo: '' })).toHaveProperty('error');

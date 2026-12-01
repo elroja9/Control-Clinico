@@ -2387,8 +2387,8 @@ export default function CompanySettings({
                         <option value="Legal">Despacho de Abogados</option>
                       </Select>
                     </Field>
-                    <Field label="Actividad económica" hint="Código de Hacienda">
-                      <Input type="text" inputMode="numeric" value={editActividad} onChange={(e) => setEditActividad(e.target.value)} placeholder="ej: 869001" />
+                    <Field label="Actividad económica" hint="Código de Hacienda, formato 8610.0 (puede ir seguido de una descripción)">
+                      <Input type="text" value={editActividad} onChange={(e) => setEditActividad(e.target.value)} placeholder="ej. 8610.0" />
                     </Field>
                     <Field label="IVA por defecto (%)">
                       <Input type="number" min="0" max="100" step="0.01" inputMode="decimal" value={editIva} onChange={(e) => setEditIva(parseFloat(e.target.value) || 0)} />

@@ -12,6 +12,7 @@ import { Field } from './ui/Field';
 import { cx } from './ui/cx';
 import { tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
 import ActividadReceptorField from './ActividadReceptorField';
+import { normalizarCodigoActividad } from '../utils/codigoActividad';
 
 interface PatientFormProps {
   companyId: number;
@@ -150,8 +151,8 @@ export default function PatientForm({
       return;
     }
 
-    if (pideActividadCliente && codigoActividadCliente && !/^\d{6}$/.test(codigoActividadCliente)) {
-      notify.warning('La actividad económica debe tener 6 dígitos.');
+    if (pideActividadCliente && codigoActividadCliente && !normalizarCodigoActividad(codigoActividadCliente)) {
+      notify.warning('La actividad económica debe tener el formato 8610.0.');
       return;
     }
 
@@ -314,7 +315,7 @@ export default function PatientForm({
                 identificacion={identificacion}
                 value={codigoActividadCliente}
                 onChange={setCodigoActividadCliente}
-                label="Actividad económica (6 dígitos, para facturarle)"
+                label="Actividad económica (formato 8610.0, para facturarle)"
               />
             )}
             <Field label="Teléfono móvil (Costa Rica)">

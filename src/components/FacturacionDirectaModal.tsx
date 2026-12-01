@@ -4,6 +4,7 @@ import { Receipt, Search, UserPlus, Loader2, Check, AlertCircle, ChevronRight } 
 import FacturarModal, { PayloadCrearFactura } from './FacturarModal';
 import { identificacionValidaParaFactura, tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
 import ActividadReceptorField from './ActividadReceptorField';
+import { normalizarCodigoActividad } from '../utils/codigoActividad';
 import { errorIdentificacion } from '../utils/identificacion';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
@@ -18,7 +19,7 @@ export interface DatosClienteRapido {
   tipoIdentificacion: TipoIdentificacion;
   identificacion: string;
   correoElectronico: string;
-  /** Actividad económica (6 dígitos); opcional aquí, pero Hacienda la exige a la cédula jurídica al facturar. */
+  /** Actividad económica (formato 8610.0); opcional aquí, pero Hacienda la exige a la cédula jurídica al facturar. */
   codigoActividad?: string | null;
 }
 
@@ -122,7 +123,7 @@ export default function FacturacionDirectaModal({
       }
     }
     if (nuevo.correoElectronico.trim() && !CORREO_VALIDO.test(nuevo.correoElectronico.trim())) return 'El correo electrónico no es válido.';
-    if (pideActividad && nuevo.codigoActividad && !/^\d{6}$/.test(nuevo.codigoActividad)) return 'La actividad económica debe tener 6 dígitos.';
+    if (pideActividad && nuevo.codigoActividad && !normalizarCodigoActividad(nuevo.codigoActividad)) return 'La actividad económica debe tener el formato 8610.0.';
     return null;
   };
 
@@ -146,7 +147,7 @@ export default function FacturacionDirectaModal({
         tipoIdentificacion: nuevo.tipoIdentificacion,
         identificacion: nuevo.identificacion.trim(),
         correoElectronico: nuevo.correoElectronico.trim(),
-        codigoActividad: pideActividad && /^\d{6}$/.test(nuevo.codigoActividad ?? '') ? nuevo.codigoActividad : null
+        codigoActividad: pideActividad ? normalizarCodigoActividad(nuevo.codigoActividad) : null
       });
       setElegido(creado);
     } catch (err) {
@@ -233,7 +234,7 @@ export default function FacturacionDirectaModal({
                 identificacion={nuevo.identificacion}
                 value={nuevo.codigoActividad ?? ''}
                 onChange={codigo => setNuevo(prev => ({ ...prev, codigoActividad: codigo }))}
-                label="Actividad económica (6 dígitos, opcional)"
+                label="Actividad económica (formato 8610.0, opcional)"
               />
             )}
             {sinIdentificacionValida && (

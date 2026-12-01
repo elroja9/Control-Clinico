@@ -26,7 +26,6 @@ import { verificarLlaveP12, firmarXadesEpes, type PoliticaFirma } from "./server
 import {
   calcularLineas,
   calcularResumen,
-  limpiarCodigoActividad,
   limpiarIdentificacion,
   codigoActividadValido,
   generarConsecutivo,
@@ -53,6 +52,7 @@ import { calcularProximoIntento, decidirAccionCola, clasificarRespuestaEnvio, es
 import { cabys as buscarCabysHacienda, contribuyente as consultarContribuyente, tipoCambio as consultarTipoCambio, exoneracion as consultarExoneracion, HaciendaPublicaError, type TipoCambio } from "./server/haciendaPublica";
 import { fechaCR, fechaHoraCR, sumarDiasCR } from "./src/utils/fechaCR";
 import { errorIdentificacion, soloDigitosIdentificacion } from "./src/utils/identificacion";
+import { normalizarCodigoActividad } from "./src/utils/codigoActividad";
 import { errorDatosFiscalesAlta } from "./src/utils/datosFiscales";
 import { ivaEfectivo, precioConIva } from "./src/utils/precios";
 import { normalizarWhatsapp, normalizarMensajeWhatsapp, WhatsappInvalidoError } from "./src/utils/whatsapp";
@@ -2350,7 +2350,7 @@ async function startServer() {
       const provinciaDb = enteroONull(p.provinciaId);
       const cantonDb = enteroONull(p.cantonId);
       const distritoDb = enteroONull(p.distritoId);
-      // Actividad económica del cliente (para facturarle): 6 dígitos o null. Si el cliente no la envía
+      // Actividad económica del cliente (para facturarle): formato 8610.0 o null. Si el cliente no la envía
       // (undefined) se conserva la guardada; si viene vacía/null se borra.
       const actividadEnviada = p.codigoActividad !== undefined;
       const actividadDb = normalizarCodigoActividadReceptor(p.codigoActividad);
@@ -4164,7 +4164,7 @@ async function startServer() {
       tipoIdentificacion: String(r.tipoIdentificacion),
       identificacion: limpiarIdentificacion(String(r.identificacion)),
       correoElectronico: r.correo || undefined,
-      codigoActividad: r.codigoActividad && /^\d{6}$/.test(r.codigoActividad) ? r.codigoActividad : undefined
+      codigoActividad: normalizarCodigoActividad(r.codigoActividad) ?? undefined
     };
   }
 
@@ -4174,9 +4174,9 @@ async function startServer() {
       tipoIdentificacion: company.tipoIdentificacion, identificacion: company.identificacion,
       correoElectronico: company.correoEmisor, provincia: company.provincia, canton: company.canton,
       distrito: company.distrito, otrasSenas: company.otrasSenas,
-      // Solo un comprobante que NO se transmite (SIMULADA) puede llegar aquí sin código válido: las
-      // validaciones previas (problemasEmisor) lo exigen antes de numerar uno real.
-      codigoActividad: codigoActividadValido(company.actividadEconomica) ?? limpiarCodigoActividad(company.actividadEconomica)
+      // Nunca se inventa un código: las validaciones previas (problemasEmisor) lo exigen antes de
+      // numerar un comprobante real. Solo uno que NO se transmite (SIMULADA) puede llegar sin código.
+      codigoActividad: codigoActividadValido(company.actividadEconomica) ?? ""
     };
   }
 
