@@ -111,8 +111,8 @@ export interface Patient {
   id: number;
   idCompania: number;
   nombreCompleto: string;
-  fechaNacimiento: string;
-  edad: number;
+  fechaNacimiento: string | null; // null en clientes creados desde Facturación directa
+  edad: number | null;
   sexo?: 'M' | 'F'; // opcional en ficha; requerido para calcular TMB (Harris Benedict/Mifflin/Muller)
   ocupacion: string;
   correoElectronico: string;

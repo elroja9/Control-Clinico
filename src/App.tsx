@@ -628,6 +628,53 @@ export default function App() {
     setEditingPatient(null);
   };
 
+  // Alta rápida de cliente desde Facturación directa. Usa el mismo POST /api/patients que la ficha,
+  // pero propaga el error (handleSavePatient lo traga) para no facturar a un cliente inexistente.
+  // La fecha de nacimiento y la edad se envían null (no se inventan: la edad alimenta cálculos clínicos);
+  // se completan desde la ficha. La ubicación usa el mismo valor por defecto del alta pública y no se envía a Hacienda.
+  const handleCrearCliente = async (datos: {
+    nombreCompleto: string;
+    tipoIdentificacion: Patient['tipoIdentificacion'];
+    identificacion: string;
+    correoElectronico: string;
+  }): Promise<Patient> => {
+    const nuevo: Omit<Patient, 'id'> = {
+      idCompania: selectedCompanyId,
+      nombreCompleto: datos.nombreCompleto,
+      fechaNacimiento: null,
+      edad: null,
+      ocupacion: '',
+      correoElectronico: datos.correoElectronico,
+      situacionVivienda: 'ACOMPAÑADO',
+      tipoIdentificacion: datos.tipoIdentificacion,
+      identificacion: datos.identificacion,
+      telefono: '',
+      provinciaId: 1,
+      cantonId: 101,
+      distritoId: 10101,
+      otrasSenas: '',
+      diabetes: false,
+      hipertension: false,
+      gastritis: false,
+      estrenimiento: false,
+      alergiasAlimentarias: '',
+      fracturas: '',
+      esguinces: '',
+      cirugiasOrtopedicas: '',
+      actividadFisica: ''
+    };
+    const res = await fetch('/api/patients', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nuevo)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo crear el cliente.');
+    const creado = data as Patient;
+    setPatients(prev => [...prev, creado]);
+    return creado;
+  };
+
   const handleDeletePatient = async (id: number) => {
     const paciente = patients.find(p => p.id === id);
     const ok = await confirmar({
@@ -2159,6 +2206,8 @@ export default function App() {
                   onReintentarClaveNueva={handleReintentarClaveNueva}
                   onReintentarEnvio={handleReintentarEnvio}
                   onRecargar={recargarFacturas}
+                  onCrearFactura={handleCrearFactura}
+                  onCrearCliente={handleCrearCliente}
                 />
                 <CxCManager
                   cxc={cxc.filter(c => c.idCompania === selectedCompanyId)}

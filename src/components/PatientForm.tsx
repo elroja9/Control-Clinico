@@ -60,7 +60,7 @@ export default function PatientForm({
   // Setup fields with default or editing values
   const [nombre, setNombre] = useState('');
   const [fechaNac, setFechaNac] = useState('1995-01-01');
-  const [edad, setEdad] = useState(30);
+  const [edad, setEdad] = useState<number | null>(30);
   const [sexo, setSexo] = useState<'M' | 'F' | ''>('');
   const [ocupacion, setOcupacion] = useState('');
   const [correo, setCorreo] = useState('');
@@ -88,8 +88,9 @@ export default function PatientForm({
   useEffect(() => {
     if (editingPatient) {
       setNombre(editingPatient.nombreCompleto);
-      setFechaNac(editingPatient.fechaNacimiento);
-      setEdad(editingPatient.edad);
+      // Clientes de Facturación directa llegan sin fecha/edad: se dejan vacías para que se completen.
+      setFechaNac(editingPatient.fechaNacimiento ?? '');
+      setEdad(editingPatient.edad ?? null);
       setSexo(editingPatient.sexo || '');
       setOcupacion(editingPatient.ocupacion);
       setCorreo(editingPatient.correoElectronico);
@@ -116,6 +117,7 @@ export default function PatientForm({
   // Compute age from birthdate
   const handleBirthdateChange = (dateStr: string) => {
     setFechaNac(dateStr);
+    if (!dateStr) { setEdad(null); return; }
     try {
       const birth = new Date(dateStr);
       const today = new Date();
@@ -124,7 +126,7 @@ export default function PatientForm({
       if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birth.getDate())) {
         ageCalculated--;
       }
-      setEdad(isNaN(ageCalculated) ? 30 : ageCalculated);
+      setEdad(isNaN(ageCalculated) ? null : ageCalculated);
     } catch (e) {
       // Ignore
     }
@@ -134,6 +136,10 @@ export default function PatientForm({
     e.preventDefault();
     if (!nombre.trim() || !identificacion.trim()) {
       notify.warning(`Complete el nombre y la identificación del ${persona.minuscula}.`);
+      return;
+    }
+    if (!esLegal && (!fechaNac || edad == null)) {
+      notify.warning(`Indique la fecha de nacimiento del ${persona.minuscula}.`);
       return;
     }
 
@@ -242,11 +248,12 @@ export default function PatientForm({
                   type="date"
                   className="px-2.5!"
                   value={fechaNac}
+                  required
                   onChange={(e: any) => handleBirthdateChange(e.target.value)}
                 />
               </Field>
               <Field label="Edad calculada">
-                <Input type="number" value={edad} disabled readOnly className="font-semibold" />
+                <Input type="number" value={edad ?? ''} disabled readOnly className="font-semibold" />
               </Field>
               <Field label="Sexo">
                 <Select

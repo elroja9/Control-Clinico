@@ -268,7 +268,7 @@ export default function ReportView({ consultation, patient, company, servicios, 
             </div>
             <div>
               <span className="text-fg-muted block text-caption">Edad / Contacto:</span>
-              <span className="font-semibold text-fg block">{patient.edad} años | Tel: {patient.telefono}</span>
+              <span className="font-semibold text-fg block">{patient.edad != null ? `${patient.edad} años` : 'Edad no registrada'} | Tel: {patient.telefono}</span>
             </div>
             <div>
               <span className="text-fg-muted block text-caption">Dirección:</span>

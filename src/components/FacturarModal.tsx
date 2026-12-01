@@ -83,6 +83,7 @@ export default function FacturarModal({
   const { catalogos, error: errorCatalogos } = useCatalogosHacienda();
   const [cantidades, setCantidades] = useState<Record<number, number>>(cantidadesIniciales || {});
   const [descuentos, setDescuentos] = useState<Record<number, string>>({});
+  const [busquedaServicio, setBusquedaServicio] = useState('');
   const [codigoDescuento, setCodigoDescuento] = useState('');
   // Con el código 99 ("otros") Hacienda exige describir la naturaleza del descuento (máx. 80).
   const [naturalezaDescuento, setNaturalezaDescuento] = useState('');
@@ -162,6 +163,20 @@ export default function FacturarModal({
   const saleTiquete = conocerReceptor && !identificacionValidaParaFactura(receptorEfectivo.tipo, receptorEfectivo.numero);
   const exigeReceptor = (catalogos?.condicionesExigenReceptor ?? ['02']).includes(condicion);
   const tipoComprobante = saleTiquete ? 'Tiquete' : 'Factura';
+
+  // Lista visible: solo servicios activos que coincidan con la búsqueda (nombre, CABYS o código de
+  // barras). Los que ya tienen cantidad siempre se muestran, aunque no coincidan o estén inactivos.
+  const serviciosVisibles = useMemo(() => {
+    const q = busquedaServicio.trim().toLowerCase();
+    return servicios.filter(s => {
+      if ((cantidades[s.id] || 0) > 0) return true;
+      if (s.activo === false) return false;
+      if (!q) return true;
+      return s.nombre.toLowerCase().includes(q)
+        || (s.codigoCabys ?? '').toLowerCase().includes(q)
+        || (s.codigoBarras ?? '').toLowerCase().includes(q);
+    });
+  }, [servicios, cantidades, busquedaServicio]);
 
   // --- Totales (vista previa; el servidor recalcula) ---
   const lineasActivas = useMemo(() => (Object.entries(cantidades) as [string, number][])
@@ -416,8 +431,22 @@ export default function FacturarModal({
               <p className="text-sm text-fg-muted">Esta empresa no tiene servicios configurados. Agréguelos primero en Configuración de Empresa.</p>
             ) : (
               // En móvil el modal ya tiene scroll propio: sin scroll anidado en la lista
-              <div className="space-y-2 sm:max-h-72 sm:overflow-y-auto">
-                {servicios.map(s => {
+              <div className="space-y-2">
+                <label htmlFor="facturarmo-buscar-servicio" className="sr-only">Buscar servicio</label>
+                <Input
+                  id="facturarmo-buscar-servicio"
+                  type="search"
+                  value={busquedaServicio}
+                  onChange={(e: any) => setBusquedaServicio(e.target.value)}
+                  placeholder="Buscar por nombre, CABYS o código de barras"
+                  leadingIcon={<Search />}
+                  autoComplete="off"
+                />
+                {serviciosVisibles.length === 0 && (
+                  <p className="text-sm text-fg-muted">Ningún servicio coincide con «{busquedaServicio.trim()}».</p>
+                )}
+                <div className="space-y-2 sm:max-h-72 sm:overflow-y-auto">
+                {serviciosVisibles.map(s => {
                   const cantidad = cantidades[s.id] || 0;
                   return (
                     <div key={s.id} className="p-3 bg-surface-muted border border-border rounded-control space-y-2">
@@ -451,6 +480,7 @@ export default function FacturarModal({
                     </div>
                   );
                 })}
+                </div>
               </div>
             )}
 

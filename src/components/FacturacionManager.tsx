@@ -10,6 +10,9 @@ import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { EmptyState } from './ui/EmptyState';
 import FacturaDetailView from './FacturaDetailView';
+import FacturacionDirectaModal, { type DatosClienteRapido } from './FacturacionDirectaModal';
+import type { PayloadCrearFactura } from './FacturarModal';
+import { terminoPersona } from '../utils/terminoPersona';
 import AjusteFacturaModal from './AjusteFacturaModal';
 import { notify, confirmar } from './ui/Feedback';
 import { colones, useCatalogosHacienda, textoMediosPago, nombreComprobante } from '../utils/facturacion';
@@ -33,6 +36,9 @@ interface FacturacionManagerProps {
   onReintentarEnvio?: (idFactura: number) => Promise<Factura>;
   // Recarga la lista (mientras haya comprobantes en cola o en proceso se refresca sola).
   onRecargar?: () => Promise<void>;
+  // Facturación directa (sin cita ni consulta). Si falta onCrearFactura no se muestra "Nueva factura".
+  onCrearFactura?: (payload: PayloadCrearFactura) => Promise<Factura>;
+  onCrearCliente?: (datos: DatosClienteRapido) => Promise<Patient>;
 }
 
 const ESTADO_TONO: Record<string, BadgeTone> = {
@@ -111,8 +117,10 @@ function explicacionAnulacion(f: Factura, acreditado: Record<number, number>): s
 // Es solo de la pantalla (la cola real corre en el servidor con su intervalo de parametros_sistema).
 const REFRESCO_PANTALLA_MS = 30_000;
 
-export default function FacturacionManager({ facturas, patients, company, servicios, puedeAnular, soloLectura = false, onAnularFactura, onEmitirNotaCredito, onEmitirNotaDebito, onVerificarEstadoFactura, onReenviarCorreo, onReintentarClaveNueva, onReintentarEnvio, onRecargar }: FacturacionManagerProps) {
+export default function FacturacionManager({ facturas, patients, company, servicios, puedeAnular, soloLectura = false, onAnularFactura, onEmitirNotaCredito, onEmitirNotaDebito, onVerificarEstadoFactura, onReenviarCorreo, onReintentarClaveNueva, onReintentarEnvio, onRecargar, onCrearFactura, onCrearCliente }: FacturacionManagerProps) {
   const { catalogos } = useCatalogosHacienda();
+  const [facturandoDirecto, setFacturandoDirecto] = useState(false);
+  const persona = terminoPersona(company.perfilCompania);
   const [reintentandoId, setReintentandoId] = useState<number | null>(null);
   const hayEnProceso = facturas.some(f => f.estado === 'PENDIENTE' || f.estado === 'ENVIADA');
   // Ref: el padre crea la función en cada render y eso reiniciaría el intervalo.
@@ -259,7 +267,28 @@ export default function FacturacionManager({ facturas, patients, company, servic
       <PageHeader
         title="Facturación electrónica"
         description="Facturas y notas de crédito y débito transmitidas a Hacienda"
+        actions={!soloLectura && onCrearFactura && onCrearCliente ? (
+          <Button icon={<FilePlus className="w-4 h-4" aria-hidden="true" />} onClick={() => setFacturandoDirecto(true)}>
+            Nueva factura
+          </Button>
+        ) : undefined}
       />
+
+      {facturandoDirecto && onCrearFactura && onCrearCliente && (
+        <FacturacionDirectaModal
+          idCompania={company.id}
+          clientes={patients}
+          servicios={servicios.filter(s => s.idCompania === company.id)}
+          ivaPorDefecto={company.ivaPorDefecto}
+          plazoCreditoDefecto={company.plazoCreditoClientesDias}
+          onCrearCliente={onCrearCliente}
+          onCrearFactura={onCrearFactura}
+          onVerificarEstadoFactura={onVerificarEstadoFactura}
+          onClose={() => setFacturandoDirecto(false)}
+          themeColor={company.colorPrimario}
+          etiquetaPersona={persona.singular}
+        />
+      )}
 
       {/* minmax(0,1fr) + montos que pueden bajar de línea: sin scroll horizontal a 360px */}
       <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] lg:grid-cols-4 gap-3 mb-5">

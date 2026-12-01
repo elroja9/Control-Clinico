@@ -210,7 +210,8 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
     setPrescripcionAplicada(false);
   };
 
-  const tmbPorFormula = patient.sexo ? {
+  // Sin sexo o sin edad registrada no se calcula TMB (no se usan valores inventados).
+  const tmbPorFormula = patient.sexo && patient.edad != null ? {
     HARRIS_BENEDICT_OBESOS: calcularTMB('HARRIS_BENEDICT_OBESOS', patient.sexo, peso, talla, patient.edad),
     MIFFLIN_ST_JEOR: calcularTMB('MIFFLIN_ST_JEOR', patient.sexo, peso, talla, patient.edad),
     MULLER: calcularTMB('MULLER', patient.sexo, peso, talla, patient.edad),
@@ -1817,6 +1818,10 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   {!patient.sexo ? (
                     <p className="text-danger bg-danger-soft border border-danger/20 rounded-control p-3">
                       Complete el sexo del paciente en su ficha para poder calcular la prescripción calórica.
+                    </p>
+                  ) : patient.edad == null ? (
+                    <p className="text-danger bg-danger-soft border border-danger/20 rounded-control p-3">
+                      Registre la fecha de nacimiento del paciente en su ficha para poder calcular la prescripción calórica.
                     </p>
                   ) : (
                     <>
