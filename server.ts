@@ -48,7 +48,7 @@ import {
 } from "./server/haciendaFactura";
 import { obtenerTokenHaciendaConVigencia, enviarFacturaHacienda, consultarEstadoHacienda, esperarResolucionHacienda, resolverEndpointsHacienda, listarComprobantesEmitidos, formatoEmisorHacienda, crearCacheTokensHacienda, claveCacheToken } from "./server/haciendaApi";
 import type { AmbienteHacienda, EstadoHaciendaResultado, EndpointsHacienda, ParametrosSondeo } from "./server/haciendaApi";
-import { identificacionReceptorValida, decidirTipoComprobante, tipoDocReferencia, codigoEnCatalogo, codigosDe, CATALOGOS_SIN_BD, problemasEmisor, problemasTransmision, errorDetalle, validarTercero, errorLongitudReceptor, LARGOS_RECEPTOR, type EntradaCatalogo, type TipoCatalogo } from "./server/haciendaReglas";
+import { identificacionReceptorValida, decidirTipoComprobante, tipoDocReferencia, codigoEnCatalogo, codigosDe, CATALOGOS_SIN_BD, problemasEmisor, problemasTransmision, errorDetalle, validarTercero, errorLongitudReceptor, LARGOS_RECEPTOR, exigeActividadReceptor, normalizarCodigoActividadReceptor, type EntradaCatalogo, type TipoCatalogo } from "./server/haciendaReglas";
 import { calcularProximoIntento, decidirAccionCola, clasificarRespuestaEnvio, estadoTrasConsultaCola, estadoSinRespuesta, bloqueoMinimoSeg, correoReclamable, type ParametrosCola } from "./server/haciendaCola";
 import { cabys as buscarCabysHacienda, contribuyente as consultarContribuyente, tipoCambio as consultarTipoCambio, exoneracion as consultarExoneracion, HaciendaPublicaError, type TipoCambio } from "./server/haciendaPublica";
 import { fechaCR, fechaHoraCR, sumarDiasCR } from "./src/utils/fechaCR";
@@ -2350,15 +2350,21 @@ async function startServer() {
       const provinciaDb = enteroONull(p.provinciaId);
       const cantonDb = enteroONull(p.cantonId);
       const distritoDb = enteroONull(p.distritoId);
+      // Actividad económica del cliente (para facturarle): 6 dígitos o null. Si el cliente no la envía
+      // (undefined) se conserva la guardada; si viene vacía/null se borra.
+      const actividadEnviada = p.codigoActividad !== undefined;
+      const actividadDb = normalizarCodigoActividadReceptor(p.codigoActividad);
+      if (actividadEnviada) p.codigoActividad = actividadDb;
       if (dbConnected && pool) {
         if (p.id) {
           // Scoped by idCompania too — see comment on the equivalent usuarios check above.
           const [exists] = await pool.query("SELECT * FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [p.id, parseInt(p.idCompania)]);
           if ((exists as any).length > 0) {
             await pool.query(
-              "UPDATE pacientes SET idCompania = ?, nombreCompleto = ?, fechaNacimiento = ?, edad = ?, sexo = ?, ocupacion = ?, correoElectronico = ?, situacionVivienda = ?, tipoIdentificacion = ?, identificacion = ?, telefono = ?, provinciaId = ?, cantonId = ?, distritoId = ?, otrasSenas = ?, diabetes = ?, hipertension = ?, gastritis = ?, estrenimiento = ?, alergiasAlimentarias = ?, fracturas = ?, esguinces = ?, cirugiasOrtopedicas = ?, actividadFisica = ? WHERE id_paciente = ?",
+              "UPDATE pacientes SET idCompania = ?, nombreCompleto = ?, fechaNacimiento = ?, edad = ?, sexo = ?, ocupacion = ?, correoElectronico = ?, situacionVivienda = ?, tipoIdentificacion = ?, identificacion = ?, telefono = ?, provinciaId = ?, cantonId = ?, distritoId = ?, otrasSenas = ?, diabetes = ?, hipertension = ?, gastritis = ?, estrenimiento = ?, alergiasAlimentarias = ?, fracturas = ?, esguinces = ?, cirugiasOrtopedicas = ?, actividadFisica = ?" + (actividadEnviada ? ", codigoActividad = ?" : "") + " WHERE id_paciente = ?",
               [
                 parseInt(p.idCompania), p.nombreCompleto, fechaNacimientoDb, edadDb, p.sexo || null, p.ocupacion, p.correoElectronico, p.situacionVivienda, p.tipoIdentificacion, p.identificacion, p.telefono, provinciaDb, cantonDb, distritoDb, p.otrasSenas, p.diabetes ? 1 : 0, p.hipertension ? 1 : 0, p.gastritis ? 1 : 0, p.estrenimiento ? 1 : 0, p.alergiasAlimentarias, p.fracturas, p.esguinces, p.cirugiasOrtopedicas, p.actividadFisica,
+                ...(actividadEnviada ? [actividadDb] : []),
                 p.id
               ]
             );
@@ -2366,16 +2372,20 @@ async function startServer() {
           }
         }
         const [result] = await pool.query(
-          "INSERT INTO pacientes (idCompania, nombreCompleto, fechaNacimiento, edad, sexo, ocupacion, correoElectronico, situacionVivienda, tipoIdentificacion, identificacion, telefono, provinciaId, cantonId, distritoId, otrasSenas, diabetes, hipertension, gastritis, estrenimiento, alergiasAlimentarias, fracturas, esguinces, cirugiasOrtopedicas, actividadFisica) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO pacientes (idCompania, nombreCompleto, fechaNacimiento, edad, sexo, ocupacion, correoElectronico, situacionVivienda, tipoIdentificacion, identificacion, telefono, provinciaId, cantonId, distritoId, otrasSenas, diabetes, hipertension, gastritis, estrenimiento, alergiasAlimentarias, fracturas, esguinces, cirugiasOrtopedicas, actividadFisica, codigoActividad) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           [
-            parseInt(p.idCompania), p.nombreCompleto, fechaNacimientoDb, edadDb, p.sexo || null, p.ocupacion, p.correoElectronico, p.situacionVivienda, p.tipoIdentificacion, p.identificacion, p.telefono, provinciaDb, cantonDb, distritoDb, p.otrasSenas, p.diabetes ? 1 : 0, p.hipertension ? 1 : 0, p.gastritis ? 1 : 0, p.estrenimiento ? 1 : 0, p.alergiasAlimentarias, p.fracturas, p.esguinces, p.cirugiasOrtopedicas, p.actividadFisica
+            parseInt(p.idCompania), p.nombreCompleto, fechaNacimientoDb, edadDb, p.sexo || null, p.ocupacion, p.correoElectronico, p.situacionVivienda, p.tipoIdentificacion, p.identificacion, p.telefono, provinciaDb, cantonDb, distritoDb, p.otrasSenas, p.diabetes ? 1 : 0, p.hipertension ? 1 : 0, p.gastritis ? 1 : 0, p.estrenimiento ? 1 : 0, p.alergiasAlimentarias, p.fracturas, p.esguinces, p.cirugiasOrtopedicas, p.actividadFisica, actividadDb
           ]
         );
         p.id = (result as any).insertId;
         res.json(p);
       } else {
         if (p.id) {
-          localPatients = localPatients.map(item => item.id === p.id ? p : item);
+          localPatients = localPatients.map(item => {
+            if (item.id !== p.id) return item;
+            if (!actividadEnviada) p.codigoActividad = item.codigoActividad ?? null;
+            return p;
+          });
         } else {
           p.id = Math.max(0, ...localPatients.map(item => item.id)) + 1;
           localPatients.push(p);
@@ -3935,6 +3945,8 @@ async function startServer() {
     detalleMin: number;
     detalleMax: number;
     condicionesExigenReceptor: string[];
+    /** Tipos de identificación del receptor que exigen código de actividad económica (cédula jurídica). */
+    tiposIdExigenActividadReceptor: string[];
     /** Reintentos de una transacción de emisión ante un interbloqueo de MySQL (ER_LOCK_DEADLOCK). */
     transaccionReintentos: number;
     /** Segundos tras los cuales un envío automático de correo "en curso" se considera caído. */
@@ -3959,6 +3971,7 @@ async function startServer() {
     detalleMin: 3,
     detalleMax: 200,
     condicionesExigenReceptor: ["02"],
+    tiposIdExigenActividadReceptor: ["02"],
     transaccionReintentos: 3,
     correoBloqueoSeg: 600
   };
@@ -3976,7 +3989,7 @@ async function startServer() {
     if (!dbConnected || !pool) return PARAMETROS_FACTURACION_SIN_BD;
     const [intentos, esperaMs, plazoMs, consultaTimeoutMs, fetchTimeoutMs, url, hash, intervaloSeg, lote, bloqueoConfigurado, backoffBaseSeg, backoffMaxSeg, maxIntentos,
       tokenMargenSeg, unidadServicio, unidadMercancia, codigoDescuentoDefecto, toleranciaMedioPago, mediosPagoMax, detalleMin, detalleMax, condiciones,
-      transaccionReintentos, correoBloqueoSeg] = await Promise.all([
+      transaccionReintentos, correoBloqueoSeg, tiposActividad] = await Promise.all([
       parametroEntero("hacienda_sondeo_intentos"), parametroEntero("hacienda_sondeo_espera_ms"), parametroEntero("hacienda_sondeo_plazo_ms"),
       parametroEntero("hacienda_consulta_timeout_ms"), parametroEntero("hacienda_fetch_timeout_ms"),
       parametroRequerido("hacienda_politica_firma_url"), parametroRequerido("hacienda_politica_firma_hash"),
@@ -3985,7 +3998,8 @@ async function startServer() {
       parametroEntero("hacienda_token_margen_seg"), parametroRequerido("hacienda_unidad_medida_servicio"), parametroRequerido("hacienda_unidad_medida_mercancia"),
       parametroRequerido("hacienda_codigo_descuento_defecto"), parametroDecimal("hacienda_medio_pago_tolerancia"), parametroEntero("hacienda_medios_pago_max"),
       parametroEntero("hacienda_detalle_min"), parametroEntero("hacienda_detalle_max"), parametroRequerido("hacienda_condiciones_exigen_receptor"),
-      parametroEntero("hacienda_transaccion_reintentos"), parametroEntero("hacienda_correo_bloqueo_seg")
+      parametroEntero("hacienda_transaccion_reintentos"), parametroEntero("hacienda_correo_bloqueo_seg"),
+      parametroRequerido("hacienda_tipos_id_exigen_actividad_receptor")
     ]);
     margenTokenSeg = tokenMargenSeg;
     // El reclamo de un comprobante debe durar más que un ciclo completo (token + envío + sondeo +
@@ -4003,6 +4017,7 @@ async function startServer() {
       cola: { intervaloSeg, lote, bloqueoSeg, backoffBaseSeg, backoffMaxSeg, maxIntentos },
       tokenMargenSeg, unidadServicio, unidadMercancia, codigoDescuentoDefecto, toleranciaMedioPago, mediosPagoMax, detalleMin, detalleMax,
       condicionesExigenReceptor: condiciones.split(",").map(c => c.trim()).filter(Boolean),
+      tiposIdExigenActividadReceptor: tiposActividad.split(",").map(c => c.trim()).filter(Boolean),
       transaccionReintentos, correoBloqueoSeg
     };
   }
@@ -4120,7 +4135,7 @@ async function startServer() {
       identificacion: p?.identificacion ? String(p.identificacion) : null,
       nombre: String(p?.nombreCompleto ?? ""),
       correo: p?.correoElectronico || null,
-      codigoActividad: null,
+      codigoActividad: normalizarCodigoActividadReceptor(p?.codigoActividad),
       esTercero: false
     };
   }
@@ -5126,7 +5141,8 @@ async function startServer() {
         codigoDescuentoDefecto: p.codigoDescuentoDefecto,
         toleranciaMedioPago: p.toleranciaMedioPago,
         mediosPagoMax: p.mediosPagoMax,
-        condicionesExigenReceptor: p.condicionesExigenReceptor
+        condicionesExigenReceptor: p.condicionesExigenReceptor,
+        tiposIdExigenActividadReceptor: p.tiposIdExigenActividadReceptor
       });
     } catch (err: any) {
       responderErrorHacienda(res, err, "Catálogos de Hacienda");
@@ -5251,8 +5267,19 @@ async function startServer() {
    * Receptor del comprobante: el paciente (por omisión) o un tercero (nuevo o guardado). El paciente
    * sigue ligado al comprobante (idPaciente) por el expediente clínico; el receptor se copia.
    */
-  async function resolverReceptor(entrada: any, paciente: Patient, idCompania: number): Promise<{ error: string } | { snapshot: ReceptorSnapshot; guardarTercero: TerceroParaGuardar | null }> {
-    if (!entrada || entrada.modo !== "TERCERO") return { snapshot: receptorDesdePaciente(paciente), guardarTercero: null };
+  async function resolverReceptor(entrada: any, paciente: Patient, idCompania: number): Promise<{ error: string } | { snapshot: ReceptorSnapshot; guardarTercero: TerceroParaGuardar | null; guardarActividadPaciente: string | null }> {
+    if (!entrada || entrada.modo !== "TERCERO") {
+      // Cliente como receptor: el código de actividad es el enviado (si es válido) o el guardado en el
+      // cliente; si el enviado es nuevo se guarda en el cliente para la próxima vez.
+      const snapshot = receptorDesdePaciente(paciente);
+      const enviado = normalizarCodigoActividadReceptor(entrada?.codigoActividad);
+      if (enviado) snapshot.codigoActividad = enviado;
+      return {
+        snapshot,
+        guardarTercero: null,
+        guardarActividadPaciente: enviado && enviado !== normalizarCodigoActividadReceptor(paciente.codigoActividad) ? enviado : null
+      };
+    }
     let datos: any = entrada;
     if (entrada.idReceptorGuardado != null && String(entrada.idReceptorGuardado) !== "") {
       const guardado = (await receptoresDePaciente(idCompania, paciente.id)).find(r => r.id === parseInt(entrada.idReceptorGuardado));
@@ -5265,7 +5292,8 @@ async function startServer() {
     const t = v.tercero;
     return {
       snapshot: { tipoIdentificacion: t.tipoIdentificacion, identificacion: t.numero || null, nombre: t.nombre, correo: t.correo, codigoActividad: t.codigoActividad, esTercero: true },
-      guardarTercero: entrada.guardar === true && entrada.idReceptorGuardado == null ? t : null
+      guardarTercero: entrada.guardar === true && entrada.idReceptorGuardado == null ? t : null,
+      guardarActividadPaciente: null
     };
   }
   type TerceroParaGuardar = { tipoIdentificacion: string; numero: string; nombre: string; correo: string | null; telefono: string | null; codigoActividad: string | null };
@@ -5339,6 +5367,14 @@ async function startServer() {
       if (errLargo) return res.status(400).json({ error: errLargo });
       const decision = decidirTipoComprobante(receptor, condicionVenta, p.condicionesExigenReceptor);
       if (decision.error) return res.status(400).json({ error: decision.error });
+      // Hacienda exige <CodigoActividadReceptor> a ciertos receptores (cédula jurídica) en una Factura.
+      if (exigeActividadReceptor(receptor.tipoIdentificacion, decision.tipoDocumento, p.tiposIdExigenActividadReceptor) && !receptor.codigoActividad) {
+        return res.status(400).json({
+          error: receptor.tipoIdentificacion === "02"
+            ? "El cliente con cédula jurídica requiere el código de actividad económica para facturar."
+            : "El receptor requiere el código de actividad económica para facturar."
+        });
+      }
       const tipoDocumento = decision.tipoDocumento;
       const nombreComprobante = tipoDocumento === "04" ? "Tiquete" : "Factura";
       const correoCopiaPaciente = receptor.esTercero && body.copiaPaciente === true;
@@ -5507,6 +5543,15 @@ async function startServer() {
           }
         }
         if (receptorResuelto.guardarTercero) await guardarReceptorDePaciente(connection, idCompania, idPaciente, receptorResuelto.guardarTercero);
+        // Código de actividad nuevo del cliente: queda guardado para la próxima factura.
+        if (receptorResuelto.guardarActividadPaciente) {
+          if (connection) {
+            await connection.query("UPDATE pacientes SET codigoActividad = ? WHERE id_paciente = ? AND idCompania = ?", [receptorResuelto.guardarActividadPaciente, idPaciente, idCompania]);
+          } else {
+            const local = localPatients.find(x => x.id === idPaciente && x.idCompania === idCompania);
+            if (local) local.codigoActividad = receptorResuelto.guardarActividadPaciente;
+          }
+        }
         return id;
       };
 

@@ -637,6 +637,7 @@ export default function App() {
     tipoIdentificacion: Patient['tipoIdentificacion'];
     identificacion: string;
     correoElectronico: string;
+    codigoActividad?: string | null;
   }): Promise<Patient> => {
     const nuevo: Omit<Patient, 'id'> = {
       idCompania: selectedCompanyId,
@@ -653,6 +654,7 @@ export default function App() {
       cantonId: 101,
       distritoId: 10101,
       otrasSenas: '',
+      codigoActividad: datos.codigoActividad || null,
       diabetes: false,
       hipertension: false,
       gastritis: false,

@@ -10,6 +10,8 @@ import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { Field } from './ui/Field';
 import { cx } from './ui/cx';
+import { tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
+import ActividadReceptorField from './ActividadReceptorField';
 
 interface PatientFormProps {
   companyId: number;
@@ -72,6 +74,10 @@ export default function PatientForm({
   const [cantonId, setCantonId] = useState(101);
   const [distritoId, setDistritoId] = useState(10101);
   const [otrasSenas, setOtrasSenas] = useState('');
+  // Actividad económica del cliente (Hacienda la exige a la cédula jurídica al facturarle).
+  const [codigoActividadCliente, setCodigoActividadCliente] = useState('');
+  const { catalogos } = useCatalogosHacienda();
+  const pideActividadCliente = tipoExigeActividad(catalogos, tipoId);
 
   // Medical Histories
   const [diabetes, setDiabetes] = useState(false);
@@ -102,6 +108,7 @@ export default function PatientForm({
       setCantonId(editingPatient.cantonId);
       setDistritoId(editingPatient.distritoId);
       setOtrasSenas(editingPatient.otrasSenas);
+      setCodigoActividadCliente(editingPatient.codigoActividad ?? '');
       setDiabetes(editingPatient.diabetes);
       setHipertension(editingPatient.hipertension);
       setGastritis(editingPatient.gastritis);
@@ -143,6 +150,11 @@ export default function PatientForm({
       return;
     }
 
+    if (pideActividadCliente && codigoActividadCliente && !/^\d{6}$/.test(codigoActividadCliente)) {
+      notify.warning('La actividad económica debe tener 6 dígitos.');
+      return;
+    }
+
     const patientData: Patient = {
       id: editingPatient ? editingPatient.id : Math.max(0, ...patients.map(p => p.id)) + 1,
       idCompania: companyId,
@@ -160,6 +172,8 @@ export default function PatientForm({
       cantonId: cantonId,
       distritoId: distritoId,
       otrasSenas: otrasSenas,
+      // Sin el campo visible se conserva lo guardado (no se borra al cambiar el tipo de cédula).
+      codigoActividad: pideActividadCliente ? (codigoActividadCliente || null) : (editingPatient?.codigoActividad ?? null),
       diabetes,
       hipertension,
       gastritis,
@@ -293,6 +307,16 @@ export default function PatientForm({
                 required
               />
             </Field>
+            {pideActividadCliente && (
+              <ActividadReceptorField
+                id="pf-actividad-economica"
+                tipoIdentificacion={tipoId}
+                identificacion={identificacion}
+                value={codigoActividadCliente}
+                onChange={setCodigoActividadCliente}
+                label="Actividad económica (6 dígitos, para facturarle)"
+              />
+            )}
             <Field label="Teléfono móvil (Costa Rica)">
               <Input
                 type="text"

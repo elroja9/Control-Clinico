@@ -54,6 +54,24 @@ export function decidirTipoComprobante(receptor: ReceptorPropuesto | null, condi
   return { tipoDocumento: "04", receptorValido: false };
 }
 
+/**
+ * Código de actividad económica del receptor: exactamente 6 dígitos (se ignoran espacios y otros
+ * caracteres no numéricos) o null. Nunca rellena con ceros.
+ */
+export function normalizarCodigoActividadReceptor(valor: unknown): string | null {
+  const digitos = String(valor ?? "").replace(/\D/g, "");
+  return /^\d{6}$/.test(digitos) ? digitos : null;
+}
+
+/**
+ * true si el receptor debe llevar <CodigoActividadReceptor>: solo en Factura (01; el Tiquete no
+ * lleva receptor) y cuando su tipo de identificación está en `tiposQueExigen` (parametros_sistema;
+ * p. ej. cédula jurídica).
+ */
+export function exigeActividadReceptor(tipoIdentificacion: string | null | undefined, tipoDocumento: string, tiposQueExigen: string[]): boolean {
+  return tipoDocumento === "01" && tiposQueExigen.includes(String(tipoIdentificacion ?? ""));
+}
+
 /** Tipo de documento de referencia (<TipoDocIR>) para una nota sobre `tipoDocumentoOriginal`. */
 export function tipoDocReferencia(tipoDocumentoOriginal: string | null | undefined): string {
   return tipoDocumentoOriginal === "04" ? "04" : "01";

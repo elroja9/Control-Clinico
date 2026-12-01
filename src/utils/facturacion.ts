@@ -23,6 +23,29 @@ export interface CatalogosHacienda {
   toleranciaMedioPago: number;
   mediosPagoMax: number;
   condicionesExigenReceptor: string[];
+  /** Tipos de identificación del receptor que exigen código de actividad económica (cédula jurídica). */
+  tiposIdExigenActividadReceptor: string[];
+}
+
+/** true si a este tipo de identificación hay que indicarle la actividad económica para facturarle. */
+export function tipoExigeActividad(catalogos: CatalogosHacienda | null, tipo: string | null | undefined): boolean {
+  return !!tipo && (catalogos?.tiposIdExigenActividadReceptor ?? ['02']).includes(tipo);
+}
+
+export interface ActividadContribuyente { codigo: string; descripcion: string }
+
+/**
+ * Consulta un contribuyente en Hacienda (vía el servidor) y devuelve su nombre y sus actividades
+ * económicas activas (6 dígitos). Lanza Error con un mensaje en español si no se encuentra.
+ */
+export async function consultarContribuyente(numero: string): Promise<{ nombre: string; actividades: ActividadContribuyente[] }> {
+  const res = await fetch(`/api/hacienda/contribuyente/${numero.replace(/\D/g, '')}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'No se encontró en Hacienda.');
+  const actividades = ((data.actividades || []) as Array<{ codigo: string; descripcion: string; estado: string | null }>)
+    .filter(a => /^\d{6}$/.test(a.codigo) && (!a.estado || a.estado === 'A'))
+    .map(a => ({ codigo: a.codigo, descripcion: a.descripcion }));
+  return { nombre: String(data.nombre ?? ''), actividades };
 }
 
 let catalogosEnCurso: Promise<CatalogosHacienda> | null = null;

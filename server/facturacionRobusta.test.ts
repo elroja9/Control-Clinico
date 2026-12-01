@@ -6,7 +6,7 @@ import {
 } from './haciendaFactura';
 import {
   identificacionReceptorValida, decidirTipoComprobante, tipoDocReferencia, codigoEnCatalogo, codigosDe, CATALOGOS_SIN_BD,
-  problemasEmisor, problemasTransmision, errorDetalle, validarTercero, type EntradaCatalogo
+  problemasEmisor, problemasTransmision, errorDetalle, validarTercero, exigeActividadReceptor, normalizarCodigoActividadReceptor, type EntradaCatalogo
 } from './haciendaReglas';
 import { calcularProximoIntento, decidirAccionCola, clasificarRespuestaEnvio, esClaveYaRecibida, estadoTrasConsultaCola } from './haciendaCola';
 import { crearCacheTokensHacienda, claveCacheToken, obtenerTokenHaciendaConVigencia, enviarFacturaHacienda, consultarEstadoHacienda, type EndpointsHacienda } from './haciendaApi';
@@ -95,6 +95,23 @@ describe('Regla de selección del receptor (Factura 01 vs Tiquete 04)', () => {
   it('una venta a crédito sin receptor identificado se rechaza', () => {
     const d = decidirTipoComprobante({ tipoIdentificacion: 'EXT', identificacion: 'AB123456' }, '02', exigen);
     expect(d.error).toMatch(/crédito/);
+  });
+
+  it('la actividad del receptor se exige solo en Factura y para los tipos configurados', () => {
+    expect(exigeActividadReceptor('02', '01', ['02'])).toBe(true);
+    expect(exigeActividadReceptor('02', '04', ['02'])).toBe(false);
+    expect(exigeActividadReceptor('01', '01', ['02'])).toBe(false);
+    expect(exigeActividadReceptor(null, '01', ['02'])).toBe(false);
+    expect(exigeActividadReceptor('02', '01', [])).toBe(false);
+  });
+
+  it('el código de actividad del receptor son exactamente 6 dígitos o null', () => {
+    expect(normalizarCodigoActividadReceptor('869001')).toBe('869001');
+    expect(normalizarCodigoActividadReceptor(' 869 001 ')).toBe('869001');
+    expect(normalizarCodigoActividadReceptor('8690')).toBeNull();
+    expect(normalizarCodigoActividadReceptor('8690011')).toBeNull();
+    expect(normalizarCodigoActividadReceptor('')).toBeNull();
+    expect(normalizarCodigoActividadReceptor(undefined)).toBeNull();
   });
 
   it('largos por tipo: física 9, jurídica 10, DIMEX 11-12, NITE 10', () => {

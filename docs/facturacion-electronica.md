@@ -132,6 +132,7 @@ Los cambia el SaaS admin en la base de datos. Se aplican en menos de 60 segundos
 | `hacienda_medio_pago_tolerancia` / `hacienda_medios_pago_max` | 0.01 / 4 | Medios de pago. |
 | `hacienda_detalle_min` / `_max` | 3 / 200 | Largo del detalle de cada línea. |
 | `hacienda_condiciones_exigen_receptor` | 02 | Condiciones de venta que exigen factura con receptor. |
+| `hacienda_tipos_id_exigen_actividad_receptor` | 02 | Tipos de identificación del receptor (coma) que exigen código de actividad económica en la Factura (cédula jurídica). Sembrado por `docs/sql/2026-12-01-pacientes-actividad-receptor.sql`. |
 | `hacienda_tipo_cambio_cache_min` | 30 | Minutos que se guarda el tipo de cambio. |
 
 Las URLs de Hacienda (IdP, recepción, `client_id` por ambiente, API pública) están en `parametros_sistema`, con las claves `hacienda_*` sembradas el 2026-11-26.

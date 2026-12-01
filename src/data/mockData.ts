@@ -124,6 +124,8 @@ export interface Patient {
   cantonId: number;
   distritoId: number;
   otrasSenas: string;
+  /** Actividad económica (6 dígitos) del cliente; Hacienda la exige a la cédula jurídica al facturarle. */
+  codigoActividad?: string | null;
   // Antecedentes nutricionales
   diabetes: boolean;
   hipertension: boolean;

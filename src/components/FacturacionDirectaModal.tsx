@@ -2,7 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { Patient, Servicio, Factura } from '../data/mockData';
 import { Receipt, Search, UserPlus, Loader2, Check, AlertCircle, ChevronRight } from 'lucide-react';
 import FacturarModal, { PayloadCrearFactura } from './FacturarModal';
-import { identificacionValidaParaFactura } from '../utils/facturacion';
+import { identificacionValidaParaFactura, tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
+import ActividadReceptorField from './ActividadReceptorField';
 import { errorIdentificacion } from '../utils/identificacion';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
@@ -17,6 +18,8 @@ export interface DatosClienteRapido {
   tipoIdentificacion: TipoIdentificacion;
   identificacion: string;
   correoElectronico: string;
+  /** Actividad económica (6 dígitos); opcional aquí, pero Hacienda la exige a la cédula jurídica al facturar. */
+  codigoActividad?: string | null;
 }
 
 interface FacturacionDirectaModalProps {
@@ -71,7 +74,9 @@ export default function FacturacionDirectaModal({
   const [guardando, setGuardando] = useState(false);
   const [error, setError] = useState('');
   const [duplicado, setDuplicado] = useState<Patient | null>(null);
-  const [nuevo, setNuevo] = useState<DatosClienteRapido>({ nombreCompleto: '', tipoIdentificacion: '01', identificacion: '', correoElectronico: '' });
+  const [nuevo, setNuevo] = useState<DatosClienteRapido>({ nombreCompleto: '', tipoIdentificacion: '01', identificacion: '', correoElectronico: '', codigoActividad: '' });
+  const { catalogos } = useCatalogosHacienda();
+  const pideActividad = tipoExigeActividad(catalogos, nuevo.tipoIdentificacion);
 
   const activos = useMemo(() => clientes.filter(c => c.activo !== false), [clientes]);
   const resultados = useMemo(() => {
@@ -117,6 +122,7 @@ export default function FacturacionDirectaModal({
       }
     }
     if (nuevo.correoElectronico.trim() && !CORREO_VALIDO.test(nuevo.correoElectronico.trim())) return 'El correo electrónico no es válido.';
+    if (pideActividad && nuevo.codigoActividad && !/^\d{6}$/.test(nuevo.codigoActividad)) return 'La actividad económica debe tener 6 dígitos.';
     return null;
   };
 
@@ -139,7 +145,8 @@ export default function FacturacionDirectaModal({
         nombreCompleto: nuevo.nombreCompleto.trim(),
         tipoIdentificacion: nuevo.tipoIdentificacion,
         identificacion: nuevo.identificacion.trim(),
-        correoElectronico: nuevo.correoElectronico.trim()
+        correoElectronico: nuevo.correoElectronico.trim(),
+        codigoActividad: pideActividad && /^\d{6}$/.test(nuevo.codigoActividad ?? '') ? nuevo.codigoActividad : null
       });
       setElegido(creado);
     } catch (err) {
@@ -219,6 +226,16 @@ export default function FacturacionDirectaModal({
                 value={nuevo.correoElectronico}
                 onChange={(e: any) => setNuevo(prev => ({ ...prev, correoElectronico: e.target.value }))} />
             </div>
+            {pideActividad && (
+              <ActividadReceptorField
+                id="factdir-actividad"
+                tipoIdentificacion={nuevo.tipoIdentificacion}
+                identificacion={nuevo.identificacion}
+                value={nuevo.codigoActividad ?? ''}
+                onChange={codigo => setNuevo(prev => ({ ...prev, codigoActividad: codigo }))}
+                label="Actividad económica (6 dígitos, opcional)"
+              />
+            )}
             {sinIdentificacionValida && (
               <p className="text-xs text-info" aria-live="polite">
                 Sin identificación costarricense válida se emitirá un Tiquete Electrónico en vez de una Factura.

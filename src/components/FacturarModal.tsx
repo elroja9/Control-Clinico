@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Servicio, Factura, ReceptorFacturaGuardado } from '../data/mockData';
 import { Receipt, AlertCircle, Check, Loader2, Plus, Trash2, Search, Clock } from 'lucide-react';
-import { colones, useCatalogosHacienda, identificacionValidaParaFactura, nombreComprobante } from '../utils/facturacion';
+import { colones, useCatalogosHacienda, identificacionValidaParaFactura, nombreComprobante, consultarContribuyente, tipoExigeActividad } from '../utils/facturacion';
 import { errorIdentificacion } from '../utils/identificacion';
+import ActividadReceptorField from './ActividadReceptorField';
 import { Button } from './ui/Button';
 import { ResponsiveModal } from './ui/ResponsiveModal';
 import { Input } from './ui/Input';
@@ -11,7 +12,7 @@ import { SegmentedControl } from './ui/SegmentedControl';
 
 /** Receptor que va en la solicitud: el paciente o un tercero (nuevo o guardado). */
 export type ReceptorSolicitud =
-  | { modo: 'PACIENTE' }
+  | { modo: 'PACIENTE'; codigoActividad?: string }
   | { modo: 'TERCERO'; idReceptorGuardado?: number; tipoIdentificacion?: string; numero?: string; nombre?: string; correo?: string; telefono?: string; codigoActividad?: string; guardar?: boolean };
 
 export interface PayloadCrearFactura {
@@ -39,7 +40,7 @@ interface FacturarModalProps {
   idConsulta?: number | null;
   nombrePaciente: string;
   // Identificación y correo del paciente: solo para avisar si saldrá Tiquete (el servidor decide).
-  paciente?: { tipoIdentificacion?: string | null; identificacion?: string | null; correoElectronico?: string | null } | null;
+  paciente?: { tipoIdentificacion?: string | null; identificacion?: string | null; correoElectronico?: string | null; codigoActividad?: string | null } | null;
   servicios: Servicio[];
   ivaPorDefecto: number;
   plazoCreditoDefecto?: number; // Personalizar › Parámetros contables; editable en cada factura
@@ -103,6 +104,8 @@ export default function FacturarModal({
   const [tercero, setTercero] = useState({ tipoIdentificacion: '02', numero: '', nombre: '', correo: '', telefono: '', codigoActividad: '' });
   const [guardarTercero, setGuardarTercero] = useState(true);
   const [copiaPaciente, setCopiaPaciente] = useState(false);
+  // Actividad económica del cliente cuando él es el receptor (precargada con la guardada en su ficha).
+  const [actividadPaciente, setActividadPaciente] = useState(paciente?.codigoActividad ?? '');
   const [actividades, setActividades] = useState<Array<{ codigo: string; descripcion: string }>>([]);
   const [buscandoContribuyente, setBuscandoContribuyente] = useState(false);
   const [avisoContribuyente, setAvisoContribuyente] = useState('');
@@ -134,15 +137,10 @@ export default function FacturarModal({
       ultimaBusqueda.current = numero;
       setBuscandoContribuyente(true);
       setAvisoContribuyente('');
-      fetch(`/api/hacienda/contribuyente/${numero}`)
-        .then(async r => {
-          const data = await r.json().catch(() => ({}));
-          if (!r.ok) throw new Error(data.error || 'No se encontró en Hacienda.');
-          return data;
-        })
-        .then((c: { nombre: string; actividades: Array<{ codigo: string; descripcion: string; estado: string | null }> }) => {
+      consultarContribuyente(numero)
+        .then(c => {
           setTercero(prev => ({ ...prev, nombre: prev.nombre.trim() ? prev.nombre : c.nombre }));
-          const activas = (c.actividades || []).filter(a => /^\d{6}$/.test(a.codigo) && (!a.estado || a.estado === 'A'));
+          const activas = c.actividades;
           setActividades(activas);
           if (activas.length === 1) setTercero(prev => ({ ...prev, codigoActividad: prev.codigoActividad || activas[0].codigo }));
         })
@@ -163,6 +161,13 @@ export default function FacturarModal({
   const saleTiquete = conocerReceptor && !identificacionValidaParaFactura(receptorEfectivo.tipo, receptorEfectivo.numero);
   const exigeReceptor = (catalogos?.condicionesExigenReceptor ?? ['02']).includes(condicion);
   const tipoComprobante = saleTiquete ? 'Tiquete' : 'Factura';
+  // Receptor que Hacienda obliga a identificar con su actividad económica (cédula jurídica): solo en Factura.
+  const actividadReceptorActual = modoReceptor === 'PACIENTE' ? actividadPaciente : receptorGuardado ? (receptorGuardado.codigoActividad ?? '') : tercero.codigoActividad;
+  const exigeActividad = !saleTiquete && conocerReceptor && tipoExigeActividad(catalogos, receptorEfectivo.tipo);
+  const faltaActividad = exigeActividad && !/^\d{6}$/.test(actividadReceptorActual);
+  const mensajeActividad = faltaActividad
+    ? `Indique la actividad económica (6 dígitos) ${modoReceptor === 'PACIENTE' ? 'del cliente' : 'del tercero'}: Hacienda la exige para facturar a una cédula jurídica.`
+    : null;
 
   // Lista visible: solo servicios activos que coincidan con la búsqueda (nombre, CABYS o código de
   // barras). Los que ya tienen cantidad siempre se muestran, aunque no coincidan o estén inactivos.
@@ -219,6 +224,7 @@ export default function FacturarModal({
     }
     if (hayDescuentos && codigoDescuento === '99' && naturalezaDescuento.trim().length < 3) return 'Con el tipo de descuento «Otros» describa la naturaleza del descuento (3 a 80 caracteres).';
     if (saleTiquete && exigeReceptor) return 'Una venta a crédito necesita una Factura con receptor identificado (cédula física, jurídica, DIMEX o NITE).';
+    if (mensajeActividad) return mensajeActividad;
     if (modoReceptor === 'TERCERO' && !receptorGuardado) {
       if (tercero.nombre.trim().length < 3) return 'Indique el nombre o razón social del tercero.';
       if (tercero.tipoIdentificacion !== 'EXT') {
@@ -237,7 +243,7 @@ export default function FacturarModal({
     if (problema) { setError(problema); return; }
     const lineas = lineasActivas.map(l => ({ idServicio: l.servicio.id, cantidad: l.cantidad, ...(l.desc > 0 ? { descuento: redondear2(l.desc) } : {}) }));
     const receptor: ReceptorSolicitud = modoReceptor === 'PACIENTE'
-      ? { modo: 'PACIENTE' }
+      ? { modo: 'PACIENTE', ...(/^\d{6}$/.test(actividadPaciente) ? { codigoActividad: actividadPaciente } : {}) }
       : receptorGuardado
       ? { modo: 'TERCERO', idReceptorGuardado: receptorGuardado.id }
       : { modo: 'TERCERO', ...tercero, guardar: guardarTercero };
@@ -295,7 +301,7 @@ export default function FacturarModal({
         <>
           <Button variant="secondary" onClick={onClose} disabled={enviando}>Cancelar</Button>
           <Button
-            disabled={enviando}
+            disabled={enviando || faltaActividad}
             onClick={handleEmitir}
             icon={enviando ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Check className="w-4 h-4" aria-hidden="true" />}
           >
@@ -350,6 +356,17 @@ export default function FacturarModal({
                 onChange={(v: 'PACIENTE' | 'TERCERO') => setModoReceptor(v)}
                 options={[{ value: 'PACIENTE', label: etiquetaPersona }, { value: 'TERCERO', label: 'Un tercero (empresa u otra persona)' }]}
               />
+              {modoReceptor === 'PACIENTE' && exigeActividad && (
+                <ActividadReceptorField
+                  id="facturarmo-p-actividad"
+                  tipoIdentificacion={paciente?.tipoIdentificacion}
+                  identificacion={paciente?.identificacion}
+                  value={actividadPaciente}
+                  onChange={setActividadPaciente}
+                  label="Actividad económica del cliente (obligatoria)"
+                  invalid={faltaActividad}
+                />
+              )}
               {modoReceptor === 'TERCERO' && (
                 <div className="space-y-3 p-3 rounded-control border border-border bg-surface-muted/50">
                   {guardados.length > 0 && (
@@ -395,7 +412,7 @@ export default function FacturarModal({
                       </div>
                       {tercero.tipoIdentificacion !== 'EXT' && (
                         <div className="sm:col-span-2">
-                          <label htmlFor="facturarmo-t-actividad" className={etiqueta}>Actividad económica del receptor (opcional)</label>
+                          <label htmlFor="facturarmo-t-actividad" className={etiqueta}>Actividad económica del receptor{exigeActividad ? ' (obligatoria)' : ' (opcional)'}</label>
                           {actividades.length > 0 ? (
                             <Select id="facturarmo-t-actividad" value={tercero.codigoActividad} onChange={(e: any) => setTercero(prev => ({ ...prev, codigoActividad: e.target.value }))}>
                               <option value="">Sin indicar</option>
@@ -417,6 +434,9 @@ export default function FacturarModal({
                     Enviar copia del comprobante al {etiquetaPersona.toLowerCase()}{paciente && !paciente.correoElectronico ? ' (no tiene correo registrado)' : ''}
                   </label>
                 </div>
+              )}
+              {mensajeActividad && (
+                <p className="text-xs text-danger" aria-live="polite">{mensajeActividad}</p>
               )}
               {saleTiquete && (
                 <p className={`text-xs ${exigeReceptor ? 'text-danger' : 'text-info'}`} aria-live="polite">
