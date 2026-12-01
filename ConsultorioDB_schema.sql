@@ -523,8 +523,8 @@ CREATE TABLE `compania_telefonos` (
 -- --------------------------------------------------------
 CREATE TABLE `compania_hacienda_config` (
   `id_compania` int(11) NOT NULL PRIMARY KEY,
-  `ambiente` enum('SANDBOX','PRODUCCION') NOT NULL DEFAULT 'SANDBOX',
-  `usuario_atv` varchar(50) DEFAULT NULL,
+  `ambiente` enum('SANDBOX','PRODUCCION','PRUEBAS_LOCAL') NOT NULL DEFAULT 'SANDBOX',
+  `usuario_atv` varchar(100) DEFAULT NULL,
   `password_atv_enc` varbinary(512) DEFAULT NULL,
   `certificado_p12_enc` longblob DEFAULT NULL,
   `certificado_password_enc` varbinary(512) DEFAULT NULL,

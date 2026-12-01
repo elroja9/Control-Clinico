@@ -512,7 +512,7 @@ export default function CompanySettings({
       const payload: HaciendaConfigInput = {
         idCompania: selectedCompanyId,
         ambiente: haciendaAmbiente,
-        usuarioAtv: haciendaUsuarioAtv,
+        usuarioAtv: haciendaUsuarioAtv.trim(),
         ...(haciendaPasswordAtv.trim() ? { passwordAtv: haciendaPasswordAtv.trim() } : {}),
         ...(haciendaCertificadoBase64 ? { certificadoP12Base64: haciendaCertificadoBase64, certificadoNombreArchivo: haciendaCertificadoNombreNuevo } : {}),
         ...(haciendaCertificadoPin.trim() ? { certificadoPin: haciendaCertificadoPin.trim() } : {}),
@@ -563,6 +563,8 @@ export default function CompanySettings({
       setHaciendaMensaje({ tipo: 'ok', texto: 'Configuración de Hacienda guardada con éxito.' });
     } catch (err: any) {
       setHaciendaMensaje({ tipo: 'error', texto: err.message });
+      // En móvil el mensaje queda fuera de pantalla (el botón Guardar es fijo abajo): se avisa también con notify.
+      notify.error(err.message);
     } finally {
       setHaciendaGuardando(false);
     }
@@ -599,7 +601,11 @@ export default function CompanySettings({
     setHaciendaInfoCertificado(null);
     setHaciendaPrueba(null);
     try {
-      const res = await fetch('/api/hacienda/probar-configuracion', { method: 'POST' });
+      const res = await fetch('/api/hacienda/probar-configuracion', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idCompania: selectedCompanyId })
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'No se pudo probar la configuración.');
       setHaciendaPrueba(data);
@@ -1112,7 +1118,7 @@ export default function CompanySettings({
     || !mismoHorarioDomicilio(horarioDomEfectivo, horarioDomicilioDesdeEmpresa(currentCompany.horarioDomicilio));
   const haciendaSinGuardar = haciendaPasswordAtv.trim() !== '' || haciendaCertificadoBase64 !== '' || haciendaCertificadoPin.trim() !== ''
     || CAMPOS_CONSECUTIVO.some(({ campo }) => haciendaCorreccion[campo].trim() !== '')
-    || (haciendaGuardada !== null && (haciendaAmbiente !== haciendaGuardada.ambiente || haciendaUsuarioAtv !== haciendaGuardada.usuarioAtv));
+    || (haciendaGuardada !== null && (haciendaAmbiente !== haciendaGuardada.ambiente || haciendaUsuarioAtv.trim() !== haciendaGuardada.usuarioAtv));
   const seccionBloqueada: Partial<Record<SeccionId, boolean>> = {
     horarios: hayErroresDomicilio || horariosSinGuardar,
     servicios: isServicioFormOpen || ajustandoStockId !== null,
@@ -2116,7 +2122,7 @@ export default function CompanySettings({
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                         <Field label="Usuario ATV">
-                          <Input type="text" autoCapitalize="none" value={haciendaUsuarioAtv} onChange={(e) => setHaciendaUsuarioAtv(e.target.value)} placeholder="ej: cpf-01-1234-5678" />
+                          <Input type="text" autoCapitalize="none" value={haciendaUsuarioAtv} onChange={(e) => setHaciendaUsuarioAtv(e.target.value)} maxLength={100} placeholder="ej: cpf-01-1234-5678" />
                         </Field>
                         <Field label="Contraseña ATV" hint={haciendaTienePasswordAtv ? 'Déjela en blanco para mantener la actual.' : undefined}>
                           <Input
@@ -2233,7 +2239,8 @@ export default function CompanySettings({
                       <Button
                         variant="outline"
                         onClick={handleProbarCertificado}
-                        disabled={haciendaProbando}
+                        disabled={haciendaProbando || haciendaSinGuardar}
+                        title={haciendaSinGuardar ? 'Guarde los cambios antes de probar' : undefined}
                         loading={haciendaProbando}
                         icon={<ShieldCheck className="w-4 h-4" aria-hidden="true" />}
                       >

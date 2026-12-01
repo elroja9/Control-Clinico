@@ -3560,6 +3560,8 @@ async function startServer() {
   });
 
   const AMBIENTES_HACIENDA = ["SANDBOX", "PRODUCCION", "PRUEBAS_LOCAL"];
+  // Límite técnico de la columna compania_hacienda_config.usuario_atv (varchar(100)).
+  const USUARIO_ATV_MAX_LARGO = 100;
 
   app.post("/api/hacienda-config", requireAuth, async (req, res) => {
     try {
@@ -3576,6 +3578,11 @@ async function startServer() {
       }
       if (!AMBIENTES_HACIENDA.includes(b.ambiente)) {
         return res.status(400).json({ error: "Ambiente de Hacienda inválido." });
+      }
+      // El usuario ATV se recorta: un espacio al copiar/pegar hace que Hacienda lo rechace (401).
+      const usuarioAtv = String(b.usuarioAtv ?? "").trim();
+      if (usuarioAtv.length > USUARIO_ATV_MAX_LARGO) {
+        return res.status(400).json({ error: `El usuario ATV no puede superar los ${USUARIO_ATV_MAX_LARGO} caracteres.` });
       }
 
       // Corrección manual de numeración (del POS): fijar el último consecutivo YA emitido ante
@@ -3671,25 +3678,25 @@ async function startServer() {
           const info = verificarLlaveP12(p12Base64, pin);
           certificadoVenceEn = info.validoHasta.split('T')[0];
         } catch (err: any) {
-          return res.status(400).json({ error: err.message });
+          return res.status(400).json({ error: `${err.message} No se guardó ningún cambio.` });
         }
       }
 
       // Cambió algo de lo que comprueba «Probar configuración»: la verificación anterior ya no vale.
       const reiniciaVerificacion = !existing || cambiaPassword || cambiaCertificado || cambiaPin
-        || existing.ambiente !== b.ambiente || (existing.usuarioAtv || '') !== (b.usuarioAtv || '');
+        || existing.ambiente !== b.ambiente || (existing.usuarioAtv || '') !== usuarioAtv;
 
       if (dbConnected && pool) {
         const [exists] = await pool.query("SELECT id_compania FROM compania_hacienda_config WHERE id_compania = ?", [idCompania]);
         if ((exists as any).length > 0) {
           await pool.query(
             "UPDATE compania_hacienda_config SET ambiente = ?, usuario_atv = ?, password_atv_enc = ?, certificado_p12_enc = ?, certificado_password_enc = ?, certificado_nombre_archivo = ?, certificado_vence_en = ? WHERE id_compania = ?",
-            [b.ambiente, b.usuarioAtv || '', passwordAtvCifrado, certificadoP12Cifrado, certificadoPinCifrado, certificadoNombreArchivo, certificadoVenceEn, idCompania]
+            [b.ambiente, usuarioAtv, passwordAtvCifrado, certificadoP12Cifrado, certificadoPinCifrado, certificadoNombreArchivo, certificadoVenceEn, idCompania]
           );
         } else {
           await pool.query(
             "INSERT INTO compania_hacienda_config (id_compania, ambiente, usuario_atv, password_atv_enc, certificado_p12_enc, certificado_password_enc, certificado_nombre_archivo, certificado_vence_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, b.ambiente, b.usuarioAtv || '', passwordAtvCifrado, certificadoP12Cifrado, certificadoPinCifrado, certificadoNombreArchivo, certificadoVenceEn]
+            [idCompania, b.ambiente, usuarioAtv, passwordAtvCifrado, certificadoP12Cifrado, certificadoPinCifrado, certificadoNombreArchivo, certificadoVenceEn]
           );
         }
         if (sucursal != null) await pool.query("UPDATE compania_hacienda_config SET sucursal = ? WHERE id_compania = ?", [sucursal, idCompania]);
@@ -3703,7 +3710,7 @@ async function startServer() {
       } else {
         const cfg = configLocalHacienda(idCompania);
         Object.assign(cfg, {
-          ambiente: b.ambiente, usuarioAtv: b.usuarioAtv || '',
+          ambiente: b.ambiente, usuarioAtv,
           passwordAtvCifrado, certificadoP12Cifrado, certificadoPinCifrado,
           certificadoNombreArchivo, certificadoVenceEn
         });
@@ -6569,7 +6576,13 @@ async function startServer() {
       if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
         return res.status(403).json({ error: "Solo un usuario Administrador puede probar la configuración de Hacienda." });
       }
-      const idCompania = session.idCompania;
+      // La clínica elegida en pantalla (la misma donde se guardó); sin ella, la de la sesión.
+      const idCompania = req.body?.idCompania != null && String(req.body.idCompania).trim() !== ""
+        ? parseInt(req.body.idCompania)
+        : session.idCompania;
+      if (!Number.isInteger(idCompania) || !canAccessCompany(session, idCompania)) {
+        return res.status(403).json({ error: "No autorizado." });
+      }
       if (esCompaniaPlataforma(idCompania)) return res.status(403).json({ error: MENSAJE_PLATAFORMA_SIN_COMPROBANTES });
       const problemas: string[] = [];
       const avisos: string[] = [];

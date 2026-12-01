@@ -22,7 +22,7 @@ export function encryptSecret(plain: string): string {
 export function decryptSecret(cipherText: string): string {
   const parts = cipherText.split(":");
   if (parts.length !== 3) {
-    throw new Error("Configura una contraseña SMTP real desde Ajustes de Empresa.");
+    throw new Error("El secreto guardado no tiene el formato cifrado esperado; vuelva a ingresarlo en la configuración.");
   }
   const [ivHex, authTagHex, dataHex] = parts;
   const key = getKey();
