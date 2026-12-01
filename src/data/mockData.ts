@@ -852,10 +852,9 @@ export interface CompanyPayment {
 
 export const defaultCompanyPayments: CompanyPayment[] = [];
 
-// Códigos de Unidad de Medida de Hacienda. "Sp" = Servicios Profesionales, "Spe" = Servicios
-// Personales, "St" = Servicios Técnicos, "Os" = Otros Servicios, "h" = horas — para SERVICIO.
-// "Unid" = Unidad — para ARTICULO (venta de bienes con existencias).
-export type UnidadMedidaServicio = 'Sp' | 'Spe' | 'St' | 'Os' | 'h' | 'Unid';
+// Código de Unidad de Medida de Hacienda. Los valores válidos viven en la BD (hacienda_catalogos,
+// tipo UNIDAD_MEDIDA; GET /api/hacienda/catalogos), por eso aquí es un texto y no una lista fija.
+export type UnidadMedidaServicio = string;
 
 // Catálogo único de items facturables: cubre tanto SERVICIO (sesiones/citas, sin existencias)
 // como ARTICULO (bienes físicos con control de stock — suplementos, cremas, equipo de venta).

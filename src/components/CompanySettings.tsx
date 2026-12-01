@@ -6,6 +6,7 @@ import { COSTA_RICA_PROVINCIAS } from '../data/costaRicaLocations';
 import { Plus, Check, Settings, Sparkles, Building, Mail, ShieldCheck, Upload, AlertCircle, Users as UsersIcon, UserPlus, Power, Clock, Receipt, Edit, X, Palette, CalendarCheck } from 'lucide-react';
 import { notify, confirmar } from './ui/Feedback';
 import { baseDesdePrecioConIva, formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
+import { useCatalogosHacienda } from '../utils/facturacion';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
 
@@ -157,7 +158,8 @@ interface CompanySettingsProps {
   currentUser: User;
   onSaveUser: (user: User) => void;
   servicios: Servicio[];
-  onSaveServicio: (servicio: Servicio) => void;
+  /** Devuelve true si se guardó (false = el servidor lo rechazó y el formulario debe seguir abierto). */
+  onSaveServicio: (servicio: Servicio) => Promise<boolean> | void;
   onCargarServiciosDefecto: (idCompania: number) => Promise<Servicio[]>;
   onAjustarStock: (idServicio: number, nuevoStock: number, notas: string) => Promise<void>;
   porcentajesDieta: PorcentajeDieta[];
@@ -243,7 +245,11 @@ export default function CompanySettings({
   const [servicioIva, setServicioIva] = useState('');
   const [servicioDuracion, setServicioDuracion] = useState('30');
   const [servicioCabys, setServicioCabys] = useState('');
-  const [servicioUnidadMedida, setServicioUnidadMedida] = useState<'Sp' | 'Spe' | 'St' | 'Os' | 'h' | 'Unid'>('Sp');
+  // Vacío = la unidad por omisión del catálogo (según sea servicio o mercancía); ver unidadEfectiva.
+  const [servicioUnidadMedida, setServicioUnidadMedida] = useState('');
+  const { catalogos: catalogosHacienda } = useCatalogosHacienda();
+  // Resultado de verificar el CABYS (13 dígitos) contra el catálogo de Hacienda.
+  const [verificacionCabys, setVerificacionCabys] = useState<{ codigo: string; estado: 'EXISTE' | 'NO_EXISTE' | 'SIN_RESPUESTA'; descripcion: string } | null>(null);
   const [servicioStock, setServicioStock] = useState('0');
   const [servicioStockMinimo, setServicioStockMinimo] = useState('');
   const [servicioCostoUnitario, setServicioCostoUnitario] = useState('');
@@ -258,6 +264,35 @@ export default function CompanySettings({
   const [ajusteStockValor, setAjusteStockValor] = useState('');
   const [ajusteStockNotas, setAjusteStockNotas] = useState('');
   const [ajusteStockGuardando, setAjusteStockGuardando] = useState(false);
+
+  // CABYS de 13 dígitos (escrito o elegido del buscador): se verifica contra Hacienda.
+  const cabysCompleto = /^\d{13}$/.test(servicioCabys.trim()) ? servicioCabys.trim() : null;
+  useEffect(() => {
+    if (!cabysCompleto) { setVerificacionCabys(null); return; }
+    let vigente = true;
+    setVerificacionCabys(null);
+    fetch(`/api/hacienda/cabys/verificar?codigo=${cabysCompleto}`)
+      .then(async res => {
+        const data = await res.json().catch(() => ({}));
+        if (!vigente) return;
+        setVerificacionCabys(res.ok
+          ? { codigo: cabysCompleto, estado: data.estado, descripcion: data.descripcion || '' }
+          : { codigo: cabysCompleto, estado: 'SIN_RESPUESTA', descripcion: '' });
+      })
+      .catch(() => { if (vigente) setVerificacionCabys({ codigo: cabysCompleto, estado: 'SIN_RESPUESTA', descripcion: '' }); });
+    return () => { vigente = false; };
+  }, [cabysCompleto]);
+  const cabysInexistente = verificacionCabys?.codigo === cabysCompleto && verificacionCabys?.estado === 'NO_EXISTE';
+
+  // Unidades del catálogo de Hacienda (BD). Con CABYS válido el tipo sale del CABYS (0-4 mercancía,
+  // 5-9 servicio); si no, del tipo del servicio. Un servicio admite unidades de servicio o la genérica
+  // (la de mercancía por omisión); una mercancía, solo unidades que no sean de servicio.
+  const esMercanciaForm = cabysCompleto ? /^[0-4]/.test(cabysCompleto) : servicioTipo === 'ARTICULO';
+  const unidadesDisponibles = (catalogosHacienda?.unidadesMedida ?? []).filter(u =>
+    esMercanciaForm ? !u.esServicio : (u.esServicio || u.codigo === catalogosHacienda?.unidadMedidaMercancia)
+  );
+  const unidadDefecto = (esMercanciaForm ? catalogosHacienda?.unidadMedidaMercancia : catalogosHacienda?.unidadMedidaServicio) ?? '';
+  const unidadEfectiva = unidadesDisponibles.some(u => u.codigo === servicioUnidadMedida) ? servicioUnidadMedida : unidadDefecto;
 
   // Índice de secciones: sección resaltada en el índice (solo navegación, no afecta datos).
   const [seccionActiva, setSeccionActiva] = useState<SeccionId>('empresa');
@@ -869,7 +904,7 @@ export default function CompanySettings({
     setServicioIva('');
     setServicioDuracion('30');
     setServicioCabys('');
-    setServicioUnidadMedida('Sp');
+    setServicioUnidadMedida('');
     setServicioStock('0');
     setServicioStockMinimo('');
     setServicioCostoUnitario('');
@@ -890,7 +925,7 @@ export default function CompanySettings({
     setServicioIva(s.porcentajeIva != null ? s.porcentajeIva.toString() : '');
     setServicioDuracion(s.duracionMinutos.toString());
     setServicioCabys(s.codigoCabys || '');
-    setServicioUnidadMedida(s.unidadMedida || 'Sp');
+    setServicioUnidadMedida(s.unidadMedida || '');
     setServicioStock(s.stock != null ? s.stock.toString() : '0');
     setServicioStockMinimo(s.stockMinimo != null ? s.stockMinimo.toString() : '');
     setServicioCostoUnitario(s.costoUnitario != null ? s.costoUnitario.toString() : '');
@@ -946,6 +981,14 @@ export default function CompanySettings({
       notify.warning('El precio, el IVA, la duración y los campos de inventario deben ser valores numéricos válidos.');
       return;
     }
+    if (cabysInexistente) {
+      notify.warning('El código CABYS no existe en el catálogo de Hacienda. Búsquelo por descripción.');
+      return;
+    }
+    if (!unidadEfectiva) {
+      notify.warning('No se pudo determinar la unidad de medida: espere a que carguen los catálogos de Hacienda o elija una.');
+      return;
+    }
     const servicioExistente = servicioEditId != null ? servicios.find(s => s.id === servicioEditId) : undefined;
     const servicio: Servicio = {
       id: servicioEditId ?? Math.max(0, ...servicios.map(s => s.id)) + 1,
@@ -956,7 +999,7 @@ export default function CompanySettings({
       porcentajeIva: ivaParsed,
       duracionMinutos: duracionParsed,
       codigoCabys: servicioCabys.trim() || null,
-      unidadMedida: servicioUnidadMedida,
+      unidadMedida: unidadEfectiva,
       activo: servicioExistente ? servicioExistente.activo : true,
       modalidad: esArticulo ? 'AMBOS' : servicioModalidad,
       precioVariable,
@@ -968,8 +1011,10 @@ export default function CompanySettings({
       costoUnitario: costoParsed,
       codigoBarras: esArticulo ? (servicioCodigoBarras.trim() || null) : null
     };
-    onSaveServicio(servicio);
-    setIsServicioFormOpen(false);
+    // Si el servidor lo rechaza (CABYS o unidad inválidos) el formulario queda abierto con el mensaje.
+    Promise.resolve(onSaveServicio(servicio)).then(guardado => {
+      if (guardado !== false) setIsServicioFormOpen(false);
+    });
   };
 
   const handleToggleServicioActivo = (s: Servicio) => {
@@ -1559,11 +1604,10 @@ export default function CompanySettings({
                           ariaLabel="Tipo"
                           value={servicioTipo}
                           onChange={(v: 'SERVICIO' | 'ARTICULO') => {
-                            // Mismos efectos que los botones anteriores: la unidad acompaña al tipo.
+                            // La unidad acompaña al tipo: se recalcula desde el catálogo (unidadEfectiva).
                             setServicioTipo(v);
                             if (v === 'ARTICULO') setServicioPrecioVariable(false); // el precio variable solo aplica a servicios
-                            if (v === 'ARTICULO') setServicioUnidadMedida('Unid');
-                            else if (servicioUnidadMedida === 'Unid') setServicioUnidadMedida('Sp');
+                            setServicioUnidadMedida('');
                           }}
                           options={[
                             { value: 'SERVICIO', label: 'Servicio (sesión/cita)' },
@@ -1650,12 +1694,24 @@ export default function CompanySettings({
                             label="Código CABYS"
                             required
                             hint={
-                              (servicioCabys && !/^\d{13}$/.test(servicioCabys.trim())) || buscandoCabys ? (
+                              (servicioCabys && !cabysCompleto) || buscandoCabys || cabysCompleto ? (
                                 <>
-                                  {servicioCabys && !/^\d{13}$/.test(servicioCabys.trim()) && (
+                                  {servicioCabys && !cabysCompleto && (
                                     <span className="block text-warning font-medium">El código CABYS debe tener exactamente 13 dígitos.</span>
                                   )}
                                   {buscandoCabys && <span className="block">Buscando...</span>}
+                                  {cabysCompleto && verificacionCabys?.codigo !== cabysCompleto && (
+                                    <span className="block">Verificando con Hacienda...</span>
+                                  )}
+                                  {cabysCompleto && verificacionCabys?.codigo === cabysCompleto && verificacionCabys.estado === 'EXISTE' && (
+                                    <span className="block text-success font-medium">✓ {verificacionCabys.descripcion || 'Existe en el catálogo de Hacienda'}</span>
+                                  )}
+                                  {cabysInexistente && (
+                                    <span className="block text-danger font-medium">✗ No existe en el catálogo de Hacienda</span>
+                                  )}
+                                  {cabysCompleto && verificacionCabys?.codigo === cabysCompleto && verificacionCabys.estado === 'SIN_RESPUESTA' && (
+                                    <span className="block text-warning font-medium">No se pudo verificar ahora</span>
+                                  )}
                                 </>
                               ) : 'Obligatorio para facturar: 13 dígitos, o busque por nombre.'
                             }
@@ -1692,20 +1748,12 @@ export default function CompanySettings({
                           </Field>
                           <Field label="Unidad de medida (Hacienda)">
                             <Select
-                              value={servicioUnidadMedida}
-                              onChange={(e) => setServicioUnidadMedida(e.target.value as 'Sp' | 'Spe' | 'St' | 'Os' | 'h' | 'Unid')}
+                              value={unidadEfectiva}
+                              onChange={(e) => setServicioUnidadMedida(e.target.value)}
                             >
-                              {servicioTipo === 'ARTICULO' ? (
-                                <option value="Unid">Unidad</option>
-                              ) : (
-                                <>
-                                  <option value="Sp">Servicios Profesionales</option>
-                                  <option value="Spe">Servicios Personales</option>
-                                  <option value="St">Servicios Técnicos</option>
-                                  <option value="Os">Otros Servicios</option>
-                                  <option value="h">Horas</option>
-                                </>
-                              )}
+                              {unidadesDisponibles.map(u => (
+                                <option key={u.codigo} value={u.codigo}>{u.descripcion}</option>
+                              ))}
                             </Select>
                           </Field>
                         </div>
@@ -1716,7 +1764,7 @@ export default function CompanySettings({
                           <Button variant="outline" onClick={() => setIsServicioFormOpen(false)}>
                             Cancelar
                           </Button>
-                          <Button type="submit">
+                          <Button type="submit" disabled={cabysInexistente}>
                             {servicioEditId != null ? 'Guardar cambios' : 'Guardar servicio'}
                           </Button>
                         </div>

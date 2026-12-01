@@ -21,6 +21,7 @@ interface ImportarXmlResultado {
   proveedor: Proveedor;
   articulosAfectados: number;
   avisoCreditoFiscal?: string | null; // por qué la compra no da crédito fiscal (tiquete, otra cédula)
+  avisosUnidades?: string[]; // artículos nuevos cuya unidad del proveedor no está en el catálogo de Hacienda
 }
 
 interface CxPManagerProps {
@@ -343,6 +344,7 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
             <p className="font-semibold">Factura importada correctamente.</p>
             <p className="tabular-nums">Proveedor: {xmlResultado.proveedor.nombre} &middot; Total {colones(xmlResultado.cxp.montoTotal)} &middot; IVA acreditable {colones(xmlResultado.cxp.ivaAcreditable)} &middot; {xmlResultado.articulosAfectados} artículo(s) afectado(s) en inventario.</p>
             {xmlResultado.avisoCreditoFiscal && <p className="mt-1 font-semibold text-warning">{xmlResultado.avisoCreditoFiscal}</p>}
+            {(xmlResultado.avisosUnidades ?? []).map((aviso, i) => <p key={i} className="mt-1 font-semibold text-warning">{aviso}</p>)}
           </div>
           <button type="button" onClick={() => setXmlResultado(null)} className="ml-auto shrink-0 w-10 h-10 -m-2 flex items-center justify-center rounded-control text-success hover:bg-success/10 transition-colors" aria-label="Cerrar aviso"><X className="w-4 h-4" aria-hidden="true" /></button>
         </div>

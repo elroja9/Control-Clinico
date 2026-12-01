@@ -835,26 +835,36 @@ export default function App() {
     });
   };
 
-  const handleSaveServicio = (servicio: Servicio) => {
-    fetch('/api/servicios', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(servicio)
-    })
-    .then(res => res.json())
-    .then(data => {
-      setServicios(prev => {
-        const exists = prev.some(s => s.id === data.id);
-        return exists ? prev.map(s => s.id === data.id ? data : s) : [...prev, data];
+  // Devuelve true si se guardó. Un rechazo del servidor (p. ej. CABYS inexistente o unidad inválida)
+  // se muestra tal cual y NO toca la lista; solo una falla de red cae al guardado local optimista.
+  const handleSaveServicio = async (servicio: Servicio): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/servicios', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(servicio)
       });
-    })
-    .catch(err => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify.error(data.error || 'No se pudo guardar el servicio.');
+        return false;
+      }
+      // `aviso` (p. ej. CABYS sin verificar) acompaña al servicio pero no forma parte de él.
+      const { aviso, ...guardado } = data;
+      if (aviso) notify.warning(aviso);
+      setServicios(prev => {
+        const exists = prev.some(s => s.id === guardado.id);
+        return exists ? prev.map(s => s.id === guardado.id ? guardado : s) : [...prev, guardado];
+      });
+      return true;
+    } catch (err) {
       console.error("Error saving servicio to MySQL:", err);
       setServicios(prev => {
         const exists = prev.some(s => s.id === servicio.id);
         return exists ? prev.map(s => s.id === servicio.id ? servicio : s) : [...prev, servicio];
       });
-    });
+      return true;
+    }
   };
 
   const handleAjustarStock = async (idServicio: number, nuevoStock: number, notas: string): Promise<void> => {
@@ -1053,7 +1063,7 @@ export default function App() {
       : c));
   };
 
-  const handleImportarXmlCxp = async (xmlTexto: string, alimentaInventario: boolean): Promise<{ cxp: CuentaPagar; proveedor: Proveedor; articulosAfectados: number; avisoCreditoFiscal?: string | null }> => {
+  const handleImportarXmlCxp = async (xmlTexto: string, alimentaInventario: boolean): Promise<{ cxp: CuentaPagar; proveedor: Proveedor; articulosAfectados: number; avisoCreditoFiscal?: string | null; avisosUnidades?: string[] }> => {
     const res = await fetch('/api/cxp/importar-xml', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

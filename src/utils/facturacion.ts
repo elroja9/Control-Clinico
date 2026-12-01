@@ -20,6 +20,11 @@ export interface CatalogosHacienda {
   condicionesVenta: EntradaCatalogoHacienda[];
   mediosPago: EntradaCatalogoHacienda[];
   codigosDescuento: EntradaCatalogoHacienda[];
+  /** Unidades de medida de Hacienda; `esServicio` marca las de servicio (el resto son de bienes o genéricas). */
+  unidadesMedida: Array<EntradaCatalogoHacienda & { esServicio: boolean }>;
+  /** Unidad por omisión de un servicio / de un bien (parametros_sistema). */
+  unidadMedidaServicio: string;
+  unidadMedidaMercancia: string;
   codigoDescuentoDefecto: string;
   toleranciaMedioPago: number;
   mediosPagoMax: number;

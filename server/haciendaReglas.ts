@@ -79,7 +79,7 @@ export function tipoDocReferencia(tipoDocumentoOriginal: string | null | undefin
 
 // --- Catálogos (hacienda_catalogos) ---
 
-export type TipoCatalogo = "CONDICION_VENTA" | "MEDIO_PAGO" | "CODIGO_DESCUENTO";
+export type TipoCatalogo = "CONDICION_VENTA" | "MEDIO_PAGO" | "CODIGO_DESCUENTO" | "UNIDAD_MEDIDA";
 
 export interface EntradaCatalogo {
   tipo: TipoCatalogo;
@@ -115,8 +115,78 @@ export const CATALOGOS_SIN_BD: EntradaCatalogo[] = [
   { tipo: "MEDIO_PAGO", codigo: "07", descripcion: "Plataforma digital", orden: 70 },
   { tipo: "MEDIO_PAGO", codigo: "99", descripcion: "Otros", orden: 990 },
   { tipo: "CODIGO_DESCUENTO", codigo: "07", descripcion: "Descuento comercial", orden: 70 },
-  { tipo: "CODIGO_DESCUENTO", codigo: "99", descripcion: "Otros descuentos", orden: 990 }
+  { tipo: "CODIGO_DESCUENTO", codigo: "99", descripcion: "Otros descuentos", orden: 990 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Sp", descripcion: "Servicios profesionales", orden: 10 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Spe", descripcion: "Servicios personales", orden: 20 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "St", descripcion: "Servicios técnicos", orden: 30 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Os", descripcion: "Otros servicios", orden: 40 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "h", descripcion: "Hora", orden: 50 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Al", descripcion: "Alquiler de uso habitacional", orden: 60 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Alc", descripcion: "Alquiler de uso comercial", orden: 70 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Cm", descripcion: "Comisiones", orden: 80 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "I", descripcion: "Intereses", orden: 90 },
+  { tipo: "UNIDAD_MEDIDA", codigo: "Unid", descripcion: "Unidad (bienes y servicios)", orden: 100 }
 ];
+
+/** Unidades de servicio del modo SIN BD (con BD salen de parametros_sistema.hacienda_unidades_servicio). */
+export const UNIDADES_SERVICIO_SIN_BD: string[] = ["Sp", "Spe", "St", "Os", "h", "Al", "Alc", "Cm", "I"];
+
+// --- Unidades de medida ---
+
+/** Lee la lista (separada por comas) de unidades de servicio de parametros_sistema; ignora vacíos y repetidos. */
+export function leerUnidadesServicio(valor: string | null | undefined): string[] {
+  return Array.from(new Set(String(valor ?? "").split(",").map(u => u.trim()).filter(Boolean)));
+}
+
+/** Largo máximo de una unidad de proveedor que se conserva tal cual (dato del XML del proveedor). */
+export const UNIDAD_PROVEEDOR_LARGO_MAX = 10;
+const RE_UNIDAD_PROVEEDOR = /^[\p{L}\p{N}²³./-]+$/u;
+
+/**
+ * Unidad de medida de una línea de un XML de proveedor (compras). Si está en el catálogo se usa; si
+ * no, pero es un texto corto razonable, se CONSERVA tal cual (es un dato del proveedor) y se marca
+ * `enCatalogo: false` para avisar; si viene vacía o con basura se usa `porOmision` y se marca
+ * `reemplazada: true`.
+ */
+export function resolverUnidadProveedor(unidadXml: string | null | undefined, catalogo: EntradaCatalogo[], porOmision: string): { unidad: string; enCatalogo: boolean; reemplazada: boolean } {
+  const unidad = String(unidadXml ?? "").trim();
+  if (unidad && codigosDe(catalogo, "UNIDAD_MEDIDA").includes(unidad)) return { unidad, enCatalogo: true, reemplazada: false };
+  if (unidad && unidad.length <= UNIDAD_PROVEEDOR_LARGO_MAX && RE_UNIDAD_PROVEEDOR.test(unidad)) return { unidad, enCatalogo: false, reemplazada: false };
+  return { unidad: porOmision, enCatalogo: true, reemplazada: true };
+}
+
+/**
+ * Valida la unidad de medida de una línea/servicio contra el catálogo y el tipo de CABYS.
+ * - Debe existir en el catálogo UNIDAD_MEDIDA.
+ * - Servicio (CABYS 5-9): una unidad de servicio, o la unidad genérica (bienes y servicios).
+ * - Mercancía (CABYS 0-4): cualquier unidad que no sea de servicio.
+ * Devuelve el mensaje de error en español, o null si es válida.
+ */
+export function errorUnidadMedida(o: {
+  unidad: string | null | undefined;
+  esMercancia: boolean;
+  catalogo: EntradaCatalogo[];
+  unidadesServicio: string[];
+  /** Unidad válida para bienes y servicios (hacienda_unidad_medida_mercancia). */
+  unidadGenerica: string;
+  /** Nombre del servicio, para el mensaje. */
+  nombre?: string;
+}): string | null {
+  const de = o.nombre ? ` de «${o.nombre}»` : "";
+  const unidad = String(o.unidad ?? "").trim();
+  if (!unidad) return `Falta la unidad de medida${de}.`;
+  if (!codigosDe(o.catalogo, "UNIDAD_MEDIDA").includes(unidad)) {
+    return `La unidad de medida «${unidad}»${de} no está en el catálogo de Hacienda. Elija una de la lista.`;
+  }
+  const esDeServicio = o.unidadesServicio.includes(unidad);
+  if (o.esMercancia && esDeServicio) {
+    return `La unidad «${unidad}»${de} es de servicios, pero el código CABYS corresponde a una mercancía. Elija una unidad para bienes (por ejemplo «${o.unidadGenerica}»).`;
+  }
+  if (!o.esMercancia && !esDeServicio && unidad !== o.unidadGenerica) {
+    return `La unidad «${unidad}»${de} es para mercancías, pero el código CABYS corresponde a un servicio. Elija una unidad de servicio o «${o.unidadGenerica}».`;
+  }
+  return null;
+}
 
 // --- Validaciones previas a la transmisión ---
 

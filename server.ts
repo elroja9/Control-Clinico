@@ -38,6 +38,7 @@ import {
   validarMediosPago,
   cuadrarMediosPago,
   recortarDetalle,
+  esMercanciaPorCabys,
   receptorDesdeXml,
   RAZON_MAX,
   type EmisorFactura,
@@ -48,7 +49,8 @@ import {
 } from "./server/haciendaFactura";
 import { obtenerTokenHaciendaConVigencia, enviarFacturaHacienda, consultarEstadoHacienda, esperarResolucionHacienda, resolverEndpointsHacienda, listarComprobantesEmitidos, formatoEmisorHacienda, crearCacheTokensHacienda, claveCacheToken } from "./server/haciendaApi";
 import type { AmbienteHacienda, EstadoHaciendaResultado, EndpointsHacienda, ParametrosSondeo } from "./server/haciendaApi";
-import { identificacionReceptorValida, decidirTipoComprobante, tipoDocReferencia, codigoEnCatalogo, codigosDe, CATALOGOS_SIN_BD, problemasEmisor, problemasTransmision, errorDetalle, validarTercero, errorLongitudReceptor, LARGOS_RECEPTOR, exigeActividadReceptor, normalizarCodigoActividadReceptor, type EntradaCatalogo, type TipoCatalogo } from "./server/haciendaReglas";
+import { identificacionReceptorValida, decidirTipoComprobante, tipoDocReferencia, codigoEnCatalogo, codigosDe, CATALOGOS_SIN_BD, problemasEmisor, problemasTransmision, errorDetalle, validarTercero, errorLongitudReceptor, LARGOS_RECEPTOR, exigeActividadReceptor, normalizarCodigoActividadReceptor, errorUnidadMedida, resolverUnidadProveedor, leerUnidadesServicio, UNIDADES_SERVICIO_SIN_BD, type EntradaCatalogo, type TipoCatalogo } from "./server/haciendaReglas";
+import { crearCacheCabys, verificarCabysConCache, type ResultadoCabys } from "./server/cabysVerificacion";
 import { calcularProximoIntento, decidirAccionCola, clasificarRespuestaEnvio, estadoTrasConsultaCola, estadoSinRespuesta, bloqueoMinimoSeg, correoReclamable, type ParametrosCola } from "./server/haciendaCola";
 import { cabys as buscarCabysHacienda, contribuyente as consultarContribuyente, tipoCambio as consultarTipoCambio, exoneracion as consultarExoneracion, HaciendaPublicaError, type TipoCambio } from "./server/haciendaPublica";
 import { fechaCR, fechaHoraCR, sumarDiasCR } from "./src/utils/fechaCR";
@@ -3342,6 +3344,33 @@ async function startServer() {
       s.precio = precioGuardar;
       s.precioVariable = precioVariable;
 
+      // CABYS: 13 dígitos Y que exista en el catálogo de Hacienda (antes solo se miraba el formato,
+      // y un código inexistente hacía que Hacienda rechazara después el comprobante).
+      const codigoCabys = s.codigoCabys != null && String(s.codigoCabys).trim() !== "" ? String(s.codigoCabys).trim() : null;
+      s.codigoCabys = codigoCabys;
+      let avisoCabys: string | undefined;
+      // Desactivar un servicio ya existente no se bloquea por datos viejos (no se va a facturar):
+      // las validaciones corren al crearlo, editarlo o volver a activarlo.
+      const soloDesactiva = !!s.id && s.activo === false;
+      if (codigoCabys && !soloDesactiva) {
+        if (!/^\d{13}$/.test(codigoCabys)) return res.status(400).json({ error: "El código CABYS debe tener 13 dígitos." });
+        const verificado = await verificarCabys(codigoCabys);
+        if (verificado.estado === "NO_EXISTE") {
+          return res.status(400).json({ error: `El código CABYS ${codigoCabys} no existe en el catálogo de Hacienda. Búsquelo por descripción.` });
+        }
+        if (verificado.estado === "SIN_RESPUESTA") {
+          avisoCabys = "El servicio se guardó, pero no se pudo verificar el código CABYS con Hacienda en este momento. Se volverá a verificar al facturar.";
+        }
+      }
+      // Unidad de medida: del catálogo de Hacienda y coherente con el tipo de CABYS (servicio/mercancía).
+      const [pFact, catalogoFact] = await Promise.all([parametrosFacturacion(), catalogosHacienda()]);
+      const unidadGuardar = String(s.unidadMedida ?? "").trim() || unidadPorOmision(esMercanciaDeServicio(codigoCabys, tipo), pFact);
+      const errUnidad = errorUnidadDeServicio(unidadGuardar, codigoCabys, tipo, String(s.nombre ?? ""), pFact, catalogoFact);
+      if (errUnidad && !soloDesactiva) return res.status(400).json({ error: errUnidad });
+      s.unidadMedida = unidadGuardar;
+      // El aviso viaja en la respuesta junto al servicio guardado.
+      const responder = (servicio: any) => res.json(avisoCabys ? { ...servicio, aviso: avisoCabys } : servicio);
+
       if (dbConnected && pool) {
         if (s.id) {
           // Scoped by idCompania too — see comment on the equivalent usuarios check above.
@@ -3352,17 +3381,17 @@ async function startServer() {
           if ((exists as any).length > 0) {
             await pool.query(
               "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ? WHERE id_servicio = ?",
-              [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, s.id]
+              [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, s.id]
             );
             const [refreshed] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [s.id]);
-            return res.json(servicioParaCliente((refreshed as any[])[0]));
+            return responder(servicioParaCliente((refreshed as any[])[0]));
           }
         }
 
         const stockInicial = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
         const [result] = await pool.query(
           "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0]
+          [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0]
         );
         s.id = (result as any).insertId;
 
@@ -3374,7 +3403,7 @@ async function startServer() {
         }
 
         const [created] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [s.id]);
-        res.json(servicioParaCliente((created as any[])[0]));
+        responder(servicioParaCliente((created as any[])[0]));
       } else {
         s.tipo = tipo;
         s.stockMinimo = stockMinimo;
@@ -3390,7 +3419,7 @@ async function startServer() {
           s.stock = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
           localServicios.push(s);
         }
-        res.json(s);
+        responder(s);
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -3952,6 +3981,8 @@ async function startServer() {
     tokenMargenSeg: number;
     unidadServicio: string;
     unidadMercancia: string;
+    /** Códigos del catálogo UNIDAD_MEDIDA que son de servicio (hacienda_unidades_servicio). */
+    unidadesServicio: string[];
     codigoDescuentoDefecto: string;
     toleranciaMedioPago: number;
     mediosPagoMax: number;
@@ -3978,6 +4009,7 @@ async function startServer() {
     tokenMargenSeg: 60,
     unidadServicio: "Sp",
     unidadMercancia: "Unid",
+    unidadesServicio: UNIDADES_SERVICIO_SIN_BD,
     codigoDescuentoDefecto: "07",
     toleranciaMedioPago: 0.01,
     mediosPagoMax: 4,
@@ -4002,7 +4034,7 @@ async function startServer() {
     if (!dbConnected || !pool) return PARAMETROS_FACTURACION_SIN_BD;
     const [intentos, esperaMs, plazoMs, consultaTimeoutMs, fetchTimeoutMs, url, hash, intervaloSeg, lote, bloqueoConfigurado, backoffBaseSeg, backoffMaxSeg, maxIntentos,
       tokenMargenSeg, unidadServicio, unidadMercancia, codigoDescuentoDefecto, toleranciaMedioPago, mediosPagoMax, detalleMin, detalleMax, condiciones,
-      transaccionReintentos, correoBloqueoSeg, tiposActividad] = await Promise.all([
+      transaccionReintentos, correoBloqueoSeg, tiposActividad, unidadesServicioTexto] = await Promise.all([
       parametroEntero("hacienda_sondeo_intentos"), parametroEntero("hacienda_sondeo_espera_ms"), parametroEntero("hacienda_sondeo_plazo_ms"),
       parametroEntero("hacienda_consulta_timeout_ms"), parametroEntero("hacienda_fetch_timeout_ms"),
       parametroRequerido("hacienda_politica_firma_url"), parametroRequerido("hacienda_politica_firma_hash"),
@@ -4012,7 +4044,7 @@ async function startServer() {
       parametroRequerido("hacienda_codigo_descuento_defecto"), parametroDecimal("hacienda_medio_pago_tolerancia"), parametroEntero("hacienda_medios_pago_max"),
       parametroEntero("hacienda_detalle_min"), parametroEntero("hacienda_detalle_max"), parametroRequerido("hacienda_condiciones_exigen_receptor"),
       parametroEntero("hacienda_transaccion_reintentos"), parametroEntero("hacienda_correo_bloqueo_seg"),
-      parametroRequerido("hacienda_tipos_id_exigen_actividad_receptor")
+      parametroRequerido("hacienda_tipos_id_exigen_actividad_receptor"), parametroRequerido("hacienda_unidades_servicio")
     ]);
     margenTokenSeg = tokenMargenSeg;
     // El reclamo de un comprobante debe durar más que un ciclo completo (token + envío + sondeo +
@@ -4028,7 +4060,8 @@ async function startServer() {
       fetchTimeoutMs,
       politicaFirma: { url, hashSha256: hash },
       cola: { intervaloSeg, lote, bloqueoSeg, backoffBaseSeg, backoffMaxSeg, maxIntentos },
-      tokenMargenSeg, unidadServicio, unidadMercancia, codigoDescuentoDefecto, toleranciaMedioPago, mediosPagoMax, detalleMin, detalleMax,
+      tokenMargenSeg, unidadServicio, unidadMercancia, unidadesServicio: leerUnidadesServicio(unidadesServicioTexto),
+      codigoDescuentoDefecto, toleranciaMedioPago, mediosPagoMax, detalleMin, detalleMax,
       condicionesExigenReceptor: condiciones.split(",").map(c => c.trim()).filter(Boolean),
       tiposIdExigenActividadReceptor: tiposActividad.split(",").map(c => c.trim()).filter(Boolean),
       transaccionReintentos, correoBloqueoSeg
@@ -4105,6 +4138,44 @@ async function startServer() {
     if (filas.length === 0) throw new ParametroFaltanteError("El catálogo hacienda_catalogos está vacío: aplique docs/sql/2026-11-27-facturacion-robusta.sql.");
     cacheCatalogos = { filas, expira: Date.now() + 60_000 };
     return filas;
+  }
+
+  /** ¿La línea/servicio es una mercancía? Por CABYS (0-4); sin CABYS, por el tipo del servicio. */
+  const esMercanciaDeServicio = (codigoCabys: string | null | undefined, tipo: string | null | undefined): boolean =>
+    codigoCabys ? esMercanciaPorCabys(codigoCabys) : tipo === "ARTICULO";
+
+  /** Unidad por omisión (parametros_sistema) según sea mercancía o servicio. */
+  const unidadPorOmision = (esMercancia: boolean, p: ParametrosFacturacion): string => esMercancia ? p.unidadMercancia : p.unidadServicio;
+
+  /** Mensaje de error de la unidad de medida de un servicio/línea, o null si es válida. */
+  function errorUnidadDeServicio(unidad: string | null | undefined, codigoCabys: string | null | undefined, tipo: string | null | undefined, nombre: string, p: ParametrosFacturacion, catalogo: EntradaCatalogo[]): string | null {
+    return errorUnidadMedida({
+      unidad, esMercancia: esMercanciaDeServicio(codigoCabys, tipo), catalogo, unidadesServicio: p.unidadesServicio, unidadGenerica: p.unidadMercancia, nombre
+    });
+  }
+
+  // Verificación de CABYS contra el catálogo público de Hacienda, con caché en memoria
+  // (TTL = hacienda_cabys_cache_horas). Sin BD no hay URL de Hacienda: SIN_RESPUESTA.
+  const cacheCabys = crearCacheCabys();
+  async function verificarCabys(codigo: string): Promise<ResultadoCabys> {
+    if (!dbConnected || !pool) return { estado: "SIN_RESPUESTA" };
+    const [base, horas] = await Promise.all([parametroRequerido("hacienda_api_publica_url"), parametroEntero("hacienda_cabys_cache_horas")]);
+    return verificarCabysConCache(cacheCabys, codigo, async c => (await buscarCabysHacienda(base, c, 5)).items, horas * 3_600_000);
+  }
+
+  /**
+   * Revisa los CABYS distintos de unas líneas. Devuelve el mensaje de error (400) si alguno NO
+   * existe en el catálogo de Hacienda, o null si todos existen o Hacienda no respondió (en ese caso
+   * se continúa: Hacienda tiene la última palabra al recibir el comprobante).
+   */
+  async function errorCabysInexistente(lineas: Array<{ codigoCabys: string; nombre: string }>, corregirEn: string): Promise<string | null> {
+    const distintos = Array.from(new Set(lineas.map(l => l.codigoCabys)));
+    const resultados = await Promise.all(distintos.map(async c => [c, await verificarCabys(c)] as const));
+    const inexistente = resultados.find(([, r]) => r.estado === "NO_EXISTE");
+    if (!inexistente) return null;
+    const codigo = inexistente[0];
+    const nombres = Array.from(new Set(lineas.filter(l => l.codigoCabys === codigo).map(l => `«${l.nombre}»`))).join(", ");
+    return `El código CABYS ${codigo} de ${nombres} no existe en el catálogo de Hacienda. ${corregirEn}`;
   }
 
   // Token del IdP en caché por (empresa, ambiente, usuario ATV) hasta expires_in − margen.
@@ -4965,6 +5036,19 @@ async function startServer() {
     }
   });
 
+  // ¿Existe este CABYS en el catálogo de Hacienda? { estado: EXISTE | NO_EXISTE | SIN_RESPUESTA, descripcion }.
+  // Lo usa el formulario de servicios para avisar antes de guardar.
+  app.get("/api/hacienda/cabys/verificar", requireAuth, async (req, res) => {
+    try {
+      const codigo = String(req.query.codigo ?? "").trim();
+      if (!/^\d{13}$/.test(codigo)) return res.status(400).json({ error: "El código CABYS debe tener 13 dígitos." });
+      const r = await verificarCabys(codigo);
+      res.json({ estado: r.estado, descripcion: r.descripcion ?? "" });
+    } catch (err: any) {
+      responderErrorHacienda(res, err, "Verificación de CABYS");
+    }
+  });
+
   // CABYS sugeridos según el perfil de la empresa de la sesión, más los generales.
   app.get("/api/hacienda/cabys/sugeridos", requireAuth, async (req, res) => {
     try {
@@ -5151,6 +5235,10 @@ async function startServer() {
         condicionesVenta: de("CONDICION_VENTA"),
         mediosPago: de("MEDIO_PAGO"),
         codigosDescuento: de("CODIGO_DESCUENTO"),
+        // Unidades de medida; esServicio distingue las de servicio (hacienda_unidades_servicio) de las de bienes.
+        unidadesMedida: catalogo.filter(e => e.tipo === "UNIDAD_MEDIDA").map(e => ({ codigo: e.codigo, descripcion: e.descripcion, esServicio: p.unidadesServicio.includes(e.codigo) })),
+        unidadMedidaServicio: p.unidadServicio,
+        unidadMedidaMercancia: p.unidadMercancia,
         codigoDescuentoDefecto: p.codigoDescuentoDefecto,
         toleranciaMedioPago: p.toleranciaMedioPago,
         mediosPagoMax: p.mediosPagoMax,
@@ -5428,6 +5516,7 @@ async function startServer() {
       const codigoDescuento = String(body.codigoDescuento || p.codigoDescuentoDefecto);
       const naturalezaDescuento = body.naturalezaDescuento ? recortarDetalle(String(body.naturalezaDescuento), 80) : null;
       const lineasInput: Array<LineaFacturaInput & { idServicio: number; tipo: string }> = [];
+      const cabysDeLineas: Array<{ codigoCabys: string; nombre: string }> = [];
       for (const l of lineasBody) {
         const servicio = serviciosDisponibles.find(s => s.id === parseInt(l.idServicio as any));
         if (!servicio) return res.status(400).json({ error: `Servicio ${l.idServicio} no encontrado.` });
@@ -5467,10 +5556,16 @@ async function startServer() {
         const detalle = recortarDetalle(nombreDetalle, p.detalleMax);
         const errDetalle = errorDetalle(detalle, p.detalleMin, p.detalleMax);
         if (errDetalle) return res.status(400).json({ error: `${errDetalle}${sufijoErrorDetalle}` });
+        // Unidad: la del servicio o, si no tiene, la de omisión según el CABYS (no el tipo del servicio);
+        // debe existir en el catálogo y ser coherente con el tipo de CABYS.
+        const unidadLinea = servicio.unidadMedida || unidadPorOmision(esMercanciaPorCabys(servicio.codigoCabys), p);
+        const errUnidad = errorUnidadDeServicio(unidadLinea, servicio.codigoCabys, servicio.tipo, servicio.nombre, p, catalogo);
+        if (errUnidad) return res.status(400).json({ error: `${errUnidad} Corríjala en Configuración de Empresa.` });
+        cabysDeLineas.push({ codigoCabys: servicio.codigoCabys, nombre: servicio.nombre });
         lineasInput.push({
           codigoCabys: servicio.codigoCabys,
           detalle,
-          unidadMedida: servicio.unidadMedida || (servicio.tipo === 'ARTICULO' ? p.unidadMercancia : p.unidadServicio),
+          unidadMedida: unidadLinea,
           cantidad,
           precioUnitario,
           porcentajeIva: porcentajeIvaLinea,
@@ -5481,6 +5576,10 @@ async function startServer() {
           tipo: servicio.tipo || 'SERVICIO'
         });
       }
+      // Los CABYS deben existir en el catálogo de Hacienda: si no, Hacienda rechaza el comprobante
+      // (-400). Se revisa ANTES de reservar el consecutivo. Sin respuesta de Hacienda se continúa.
+      const errCabys = await errorCabysInexistente(cabysDeLineas, "Corríjalo en Configuración de Empresa (busque el CABYS por descripción) antes de facturar.");
+      if (errCabys) return res.status(400).json({ error: errCabys });
       if (lineasInput.some(l => (l.montoDescuento || 0) > 0)) {
         if (!codigoEnCatalogo(catalogo, "CODIGO_DESCUENTO", codigoDescuento)) return res.status(400).json({ error: "Código de descuento inválido: no está en el catálogo de Hacienda." });
         if (codigoDescuento === "99" && !naturalezaDescuento) return res.status(400).json({ error: "Con el código de descuento «Otros» indique la naturaleza del descuento." });
@@ -6316,6 +6415,7 @@ async function startServer() {
       }
 
       const lineasInput: any[] = [];
+      const cabysDeLineas: Array<{ codigoCabys: string; nombre: string }> = [];
       // Se chequea contra lo pedido en TODAS las líneas del mismo artículo, y antes de transmitir.
       const pedidoPorArticulo = new Map<number, number>();
       for (const l of lineasBody) {
@@ -6333,13 +6433,20 @@ async function startServer() {
         const detalle = recortarDetalle(servicio.nombre, p.detalleMax);
         const errDetalle = errorDetalle(detalle, p.detalleMin, p.detalleMax);
         if (errDetalle) return res.status(400).json({ error: errDetalle });
+        const unidadLinea = servicio.unidadMedida || unidadPorOmision(esMercanciaPorCabys(servicio.codigoCabys), p);
+        const errUnidad = errorUnidadDeServicio(unidadLinea, servicio.codigoCabys, servicio.tipo, servicio.nombre, p, catalogo);
+        if (errUnidad) return res.status(400).json({ error: `${errUnidad} Corríjala en Configuración de Empresa.` });
+        cabysDeLineas.push({ codigoCabys: servicio.codigoCabys, nombre: servicio.nombre });
         lineasInput.push({
-          codigoCabys: servicio.codigoCabys, detalle, unidadMedida: servicio.unidadMedida || (servicio.tipo === 'ARTICULO' ? p.unidadMercancia : p.unidadServicio),
+          codigoCabys: servicio.codigoCabys, detalle, unidadMedida: unidadLinea,
           cantidad, precioUnitario: servicio.precio,
           porcentajeIva: servicio.porcentajeIva != null ? servicio.porcentajeIva : company.ivaPorDefecto,
           idServicio: servicio.id, tipo: servicio.tipo || 'SERVICIO'
         });
       }
+      // Igual que al facturar: un CABYS inexistente haría que Hacienda rechace la nota (se revisa antes de numerar).
+      const errCabysNota = await errorCabysInexistente(cabysDeLineas, "Corríjalo en Configuración de Empresa (busque el CABYS por descripción).");
+      if (errCabysNota) return res.status(400).json({ error: errCabysNota });
 
       const lineasCalculadas = calcularLineas(lineasInput).map((l, i) => ({ ...l, idServicio: lineasInput[i].idServicio, tipo: lineasInput[i].tipo }));
       const resumen = calcularResumen(lineasCalculadas);
@@ -6513,7 +6620,34 @@ async function startServer() {
       }
 
       const lineasGuardadas = await lineasDeFactura(doc);
-      const lineasInput = lineasGuardadas.map((l: any) => lineaParaNota(l, Number(l.cantidad)));
+
+      // Las líneas guardadas conservan el CABYS y la unidad que tenía el servicio al emitir. Si el
+      // rechazo fue por un CABYS inexistente y el usuario ya lo corrigió en el servicio, reenviar la
+      // línea guardada repetiría el error. Por eso, antes de recalcular, se refrescan SOLO el
+      // código CABYS y la unidad desde el catálogo actual de servicios (precio, cantidad, descuento,
+      // IVA y detalle quedan tal como se emitieron) y se persisten en factura_lineas.
+      const serviciosActuales: any[] = dbConnected && pool
+        ? ((await pool.query("SELECT * FROM servicios WHERE idCompania = ?", [idCompania]))[0] as any[]).map(row => normalizeRow(row, 'id_servicio'))
+        : localServicios.filter(s => s.idCompania === idCompania);
+      const refrescoPorServicio = new Map<number, { codigoCabys: string; unidadMedida: string }>();
+      for (const l of lineasGuardadas) {
+        if (l.idServicio == null) continue;
+        const servicio = serviciosActuales.find(s => s.id === l.idServicio);
+        if (!servicio?.codigoCabys) continue; // servicio borrado o sin CABYS: queda la línea guardada
+        refrescoPorServicio.set(l.idServicio, {
+          codigoCabys: servicio.codigoCabys,
+          unidadMedida: servicio.unidadMedida || unidadPorOmision(esMercanciaPorCabys(servicio.codigoCabys), p)
+        });
+      }
+      const lineasRefrescadas = lineasGuardadas.map((l: any) => ({ ...l, ...(l.idServicio != null ? refrescoPorServicio.get(l.idServicio) : undefined) }));
+      // Misma regla que al emitir: un CABYS inexistente se corta ANTES de consumir un consecutivo.
+      const errCabys = await errorCabysInexistente(
+        lineasRefrescadas.map((l: any) => ({ codigoCabys: l.codigoCabys, nombre: l.detalle })),
+        "Corrija el código CABYS del servicio en Configuración de Empresa y vuelva a intentarlo."
+      );
+      if (errCabys) return res.status(400).json({ error: errCabys });
+
+      const lineasInput = lineasRefrescadas.map((l: any) => lineaParaNota(l, Number(l.cantidad)));
       const lineas = calcularLineas(lineasInput).map((l, i) => ({ ...l, idServicio: lineasInput[i].idServicio, tipo: lineasInput[i].tipo }));
       const resumen = calcularResumen(lineas);
       const condicionVenta = doc.condicionVenta || "01";
@@ -6541,6 +6675,19 @@ async function startServer() {
             "INSERT INTO factura_historial_rechazos (id_factura, idCompania, tipoDocumento, clave, consecutivo, fechaEmision, mensajeError, respuesta_hacienda, xml_firmado, reemplazadaEn, reemplazadaPor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [id, idCompania, tipoOriginal, doc.clave, doc.consecutivo, doc.fechaEmision, doc.mensajeError ?? null, respuestaVieja, xmlViejo, new Date(), session.userId]
           );
+        }
+        // Persistir el CABYS/unidad refrescados para que el comprobante guardado coincida con el XML reenviado.
+        if (connection) {
+          for (const [idServicio, r] of refrescoPorServicio) {
+            await connection.query("UPDATE factura_lineas SET codigo_cabys = ?, unidad_medida = ? WHERE id_factura = ? AND id_servicio = ?", [r.codigoCabys, r.unidadMedida, id, idServicio]);
+          }
+        } else {
+          const localDoc: any = localFacturas.find(f => f.id === id);
+          if (localDoc) {
+            const guardadas: any[] = typeof localDoc.lineas === "string" ? JSON.parse(localDoc.lineas) : (localDoc.lineas || []);
+            const actualizadas = guardadas.map(l => ({ ...l, ...(l.idServicio != null ? refrescoPorServicio.get(l.idServicio) : undefined) }));
+            localDoc.lineas = typeof localDoc.lineas === "string" ? JSON.stringify(actualizadas) : actualizadas;
+          }
         }
         const consecutivo = await reservarConsecutivo(connection, idCompania, tipoNuevo);
         const fechaEmision = new Date();
@@ -7233,7 +7380,21 @@ async function startServer() {
         avisoCreditoFiscal
       ].filter(Boolean).join(". ").slice(0, 255);
       const creadaEn = new Date().toISOString();
-      const UNIDADES_VALIDAS = new Set(["Sp", "Spe", "St", "Os", "h", "Unid"]);
+      // La unidad del artículo nuevo sale del XML del proveedor: si está en el catálogo de Hacienda se
+      // usa; si no, se conserva tal cual (texto corto) y se AVISA, porque al facturar ese artículo la
+      // unidad se valida contra el catálogo. Nunca se cambia en silencio.
+      const catalogoUnidades = alimentaInventario ? await catalogosHacienda() : [];
+      const unidadPorOmisionCompra = alimentaInventario ? (await parametrosFacturacion()).unidadMercancia : "";
+      const avisosUnidades: string[] = [];
+      const unidadDeLineaXml = (linea: typeof lineasXml[number]): string => {
+        const r = resolverUnidadProveedor(linea.unidadMedida, catalogoUnidades, unidadPorOmisionCompra);
+        if (r.reemplazada) {
+          avisosUnidades.push(`«${linea.nombre}»: la unidad del XML (${linea.unidadMedida ? `«${linea.unidadMedida}»` : "vacía"}) no es válida; se usó «${r.unidad}». Revísela en el artículo.`);
+        } else if (!r.enCatalogo) {
+          avisosUnidades.push(`«${linea.nombre}»: la unidad «${r.unidad}» del proveedor no está en el catálogo de Hacienda; se conservó tal cual. Cámbiela en el artículo antes de facturarlo.`);
+        }
+        return r.unidad;
+      };
       const esDelProveedor = (p: Proveedor) => p.identificacion.replace(/[^0-9]/g, "") === parsed.proveedor.identificacion;
       // Costo efectivo: la base después del descuento entre la cantidad (no el precio de lista).
       const costoDe = (linea: typeof lineasXml[number]) => redondear(linea.subtotal / linea.cantidad);
@@ -7308,7 +7469,7 @@ async function startServer() {
                 existente.stock = stockResultante;
                 await connection.query("UPDATE servicios SET stock = ?, costoUnitario = ? WHERE id_servicio = ?", [stockResultante, costo, idServicio]);
               } else {
-                const unidadMedida = UNIDADES_VALIDAS.has(linea.unidadMedida) ? linea.unidadMedida : "Unid";
+                const unidadMedida = unidadDeLineaXml(linea);
                 const [result] = await connection.query(
                   "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras) VALUES (?, ?, ?, ?, 0, ?, ?, 1, 'ARTICULO', ?, 0, ?, ?)",
                   [idCompania, linea.nombre, costo, linea.porcentajeIva, linea.codigoCabys, unidadMedida, linea.cantidad, costo, linea.codigoComercial]
@@ -7386,7 +7547,7 @@ async function startServer() {
               const nuevo: any = {
                 id: Math.max(0, ...localServicios.map(s => s.id), 0) + 1, idCompania, nombre: linea.nombre, precio: costo,
                 porcentajeIva: linea.porcentajeIva, duracionMinutos: 0, codigoCabys: linea.codigoCabys,
-                unidadMedida: UNIDADES_VALIDAS.has(linea.unidadMedida) ? linea.unidadMedida : "Unid",
+                unidadMedida: unidadDeLineaXml(linea),
                 activo: true, tipo: "ARTICULO", stock: linea.cantidad, stockMinimo: 0, costoUnitario: costo, codigoBarras: linea.codigoComercial
               };
               localServicios.push(nuevo);
@@ -7410,7 +7571,7 @@ async function startServer() {
         cxpCreada = { ...nueva, pagos };
       }
 
-      res.json({ cxp: cxpCreada, proveedor, articulosAfectados: lineasFinal.length, avisoCreditoFiscal });
+      res.json({ cxp: cxpCreada, proveedor, articulosAfectados: lineasFinal.length, avisoCreditoFiscal, avisosUnidades });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
