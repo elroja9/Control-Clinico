@@ -249,6 +249,7 @@ export default function CompanySettings({
   const [servicioCostoUnitario, setServicioCostoUnitario] = useState('');
   const [servicioCodigoBarras, setServicioCodigoBarras] = useState('');
   const [servicioModalidad, setServicioModalidad] = useState<'CONSULTORIO' | 'DOMICILIO' | 'AMBOS'>('AMBOS');
+  const [servicioPrecioVariable, setServicioPrecioVariable] = useState(false);
   const [cabysResultados, setCabysResultados] = useState<Array<{ codigo: string; descripcion: string }>>([]);
   const [buscandoCabys, setBuscandoCabys] = useState(false);
   const [cargandoServiciosDefecto, setCargandoServiciosDefecto] = useState(false);
@@ -874,6 +875,7 @@ export default function CompanySettings({
     setServicioCostoUnitario('');
     setServicioCodigoBarras('');
     setServicioModalidad('AMBOS');
+    setServicioPrecioVariable(false);
     setCabysResultados([]);
     setIsServicioFormOpen(true);
   };
@@ -894,6 +896,7 @@ export default function CompanySettings({
     setServicioCostoUnitario(s.costoUnitario != null ? s.costoUnitario.toString() : '');
     setServicioCodigoBarras(s.codigoBarras || '');
     setServicioModalidad(s.modalidad || 'AMBOS');
+    setServicioPrecioVariable(!!s.precioVariable);
     setCabysResultados([]);
     setIsServicioFormOpen(true);
   };
@@ -920,11 +923,15 @@ export default function CompanySettings({
   const handleSubmitServicio = (e: React.FormEvent) => {
     e.preventDefault();
     const esArticulo = servicioTipo === 'ARTICULO';
-    if (!servicioNombre.trim() || !servicioPrecio.trim() || (!esArticulo && !servicioDuracion.trim())) {
-      notify.warning(`Complete el nombre, el precio${esArticulo ? '' : ' y la duración'} del ${esArticulo ? 'artículo' : 'servicio'}.`);
+    const precioVariable = !esArticulo && servicioPrecioVariable;
+    if (!servicioNombre.trim() || (!precioVariable && !servicioPrecio.trim()) || (!esArticulo && !servicioDuracion.trim())) {
+      notify.warning(precioVariable
+        ? 'Complete el nombre y la duración del servicio.'
+        : `Complete el nombre, el precio${esArticulo ? '' : ' y la duración'} del ${esArticulo ? 'artículo' : 'servicio'}.`);
       return;
     }
-    const precioParsed = parseFloat(servicioPrecio);
+    // Precio variable: el precio del catálogo queda en 0 (el monto se digita al facturar).
+    const precioParsed = precioVariable ? 0 : parseFloat(servicioPrecio);
     const ivaParsed = servicioIva.trim() === '' ? null : parseFloat(servicioIva);
     const duracionParsed = esArticulo ? 0 : parseInt(servicioDuracion);
     const stockParsed = esArticulo ? parseInt(servicioStock || '0') : null;
@@ -952,6 +959,7 @@ export default function CompanySettings({
       unidadMedida: servicioUnidadMedida,
       activo: servicioExistente ? servicioExistente.activo : true,
       modalidad: esArticulo ? 'AMBOS' : servicioModalidad,
+      precioVariable,
       // El servidor ignora `stock` al editar un artículo ya existente (solo Ajustar Stock puede
       // cambiarlo) — se manda de todas formas para que la creación de uno nuevo tenga su
       // existencia inicial.
@@ -1553,6 +1561,7 @@ export default function CompanySettings({
                           onChange={(v: 'SERVICIO' | 'ARTICULO') => {
                             // Mismos efectos que los botones anteriores: la unidad acompaña al tipo.
                             setServicioTipo(v);
+                            if (v === 'ARTICULO') setServicioPrecioVariable(false); // el precio variable solo aplica a servicios
                             if (v === 'ARTICULO') setServicioUnidadMedida('Unid');
                             else if (servicioUnidadMedida === 'Unid') setServicioUnidadMedida('Sp');
                           }}
@@ -1572,12 +1581,24 @@ export default function CompanySettings({
                               placeholder={servicioTipo === 'ARTICULO' ? 'ej: Crema Post-Sesión 250ml' : 'ej: Sesión de Sauna'}
                             />
                           </Field>
-                          <Field label="Precio sin IVA (₡)" required>
-                            <Input type="number" min="0" step="any" inputMode="decimal" value={servicioPrecio} onChange={(e) => handlePrecioBaseChange(e.target.value)} />
-                          </Field>
-                          <Field label="Precio con IVA (₡)" hint="Precio final al cliente">
-                            <Input type="number" min="0" step="any" inputMode="decimal" value={servicioPrecioConIva} onChange={(e) => handlePrecioConIvaChange(e.target.value)} />
-                          </Field>
+                          {servicioTipo === 'SERVICIO' && (
+                            <label className="col-span-2 lg:col-span-4 flex items-center gap-2 text-sm text-fg min-h-11 cursor-pointer">
+                              <input type="checkbox" className="w-4 h-4" checked={servicioPrecioVariable} onChange={(e) => setServicioPrecioVariable(e.target.checked)} />
+                              Precio variable (se digita al facturar, IVA incluido)
+                            </label>
+                          )}
+                          {servicioTipo === 'SERVICIO' && servicioPrecioVariable ? (
+                            <p className="col-span-2 text-sm text-fg-muted self-center">Se digita al facturar</p>
+                          ) : (
+                            <>
+                              <Field label="Precio sin IVA (₡)" required>
+                                <Input type="number" min="0" step="any" inputMode="decimal" value={servicioPrecio} onChange={(e) => handlePrecioBaseChange(e.target.value)} />
+                              </Field>
+                              <Field label="Precio con IVA (₡)" hint="Precio final al cliente">
+                                <Input type="number" min="0" step="any" inputMode="decimal" value={servicioPrecioConIva} onChange={(e) => handlePrecioConIvaChange(e.target.value)} />
+                              </Field>
+                            </>
+                          )}
                           <Field label="% IVA" hint="Vacío = el de la empresa">
                             <Input type="number" min="0" max="100" step="0.01" inputMode="decimal" value={servicioIva} onChange={(e) => handleServicioIvaChange(e.target.value)} placeholder={`${currentCompany.ivaPorDefecto}%`} />
                           </Field>
@@ -1724,14 +1745,24 @@ export default function CompanySettings({
                                     <span className="font-semibold text-fg">{s.nombre}</span>
                                     <Badge tone={esArticulo ? 'info' : 'neutral'}>{esArticulo ? 'Artículo' : 'Servicio'}</Badge>
                                     <Badge tone={s.activo ? 'success' : 'neutral'}>{s.activo ? 'Activo' : 'Inactivo'}</Badge>
+                                    {s.precioVariable && <Badge tone="info">Precio variable</Badge>}
                                   </div>
-                                  <p className="text-sm text-fg-muted">
-                                    <span className="font-semibold text-fg">{formatearColones(precioConIva(s.precio, ivaEfectivo(s, currentCompany.ivaPorDefecto)))}</span>
-                                    {esArticulo ? ` · Existencia: ${s.stock ?? 0}` : ` · ${s.duracionMinutos} min`}
-                                  </p>
-                                  <p className="text-xs text-fg-muted">
-                                    sin IVA {formatearColones(Number(s.precio))} · IVA {ivaEfectivo(s, currentCompany.ivaPorDefecto)}%{s.porcentajeIva == null ? ' (por defecto)' : ''}
-                                  </p>
+                                  {s.precioVariable ? (
+                                    <p className="text-sm text-fg-muted">
+                                      <span className="font-semibold text-fg">Se digita al facturar (IVA incluido)</span>
+                                      {` · ${s.duracionMinutos} min · IVA ${ivaEfectivo(s, currentCompany.ivaPorDefecto)}%${s.porcentajeIva == null ? ' (por defecto)' : ''}`}
+                                    </p>
+                                  ) : (
+                                    <>
+                                      <p className="text-sm text-fg-muted">
+                                        <span className="font-semibold text-fg">{formatearColones(precioConIva(s.precio, ivaEfectivo(s, currentCompany.ivaPorDefecto)))}</span>
+                                        {esArticulo ? ` · Existencia: ${s.stock ?? 0}` : ` · ${s.duracionMinutos} min`}
+                                      </p>
+                                      <p className="text-xs text-fg-muted">
+                                        sin IVA {formatearColones(Number(s.precio))} · IVA {ivaEfectivo(s, currentCompany.ivaPorDefecto)}%{s.porcentajeIva == null ? ' (por defecto)' : ''}
+                                      </p>
+                                    </>
+                                  )}
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     {!esArticulo && s.modalidad && s.modalidad !== 'AMBOS' ? (
                                       <Badge tone="info">{s.modalidad === 'DOMICILIO' ? 'A domicilio' : 'Consultorio'}</Badge>

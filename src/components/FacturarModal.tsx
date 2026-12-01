@@ -3,6 +3,7 @@ import { Servicio, Factura, ReceptorFacturaGuardado } from '../data/mockData';
 import { Receipt, AlertCircle, Check, Loader2, Plus, Trash2, Search, Clock } from 'lucide-react';
 import { colones, useCatalogosHacienda, identificacionValidaParaFactura, nombreComprobante, consultarContribuyente, tipoExigeActividad } from '../utils/facturacion';
 import { errorIdentificacion } from '../utils/identificacion';
+import { baseDesdePrecioConIva } from '../utils/precios';
 import ActividadReceptorField from './ActividadReceptorField';
 import { normalizarCodigoActividad } from '../utils/codigoActividad';
 import { Button } from './ui/Button';
@@ -27,7 +28,8 @@ export interface PayloadCrearFactura {
   montoRecibido: number | null;
   plazoCreditoDias: number | null;
   modoPrueba: boolean;
-  lineas: Array<{ idServicio: number; cantidad: number; descuento?: number }>;
+  // `montoConIva` (+ `detalle` opcional) solo para servicios de precio variable: cantidad 1, sin descuento.
+  lineas: Array<{ idServicio: number; cantidad: number; descuento?: number; montoConIva?: number; detalle?: string }>;
   codigoDescuento?: string;
   naturalezaDescuento?: string;
   receptor?: ReceptorSolicitud;
@@ -64,6 +66,18 @@ const TIPOS_ID_TERCERO = [
 interface FilaPago { tipo: string; monto: string }
 
 const redondear2 = (n: number) => Math.round(n * 100) / 100;
+const redondear5 = (n: number) => Math.round((n + Number.EPSILON) * 1e5) / 1e5;
+
+/** Línea de un servicio de precio variable: el monto digitado es el total final (IVA incluido). */
+interface LineaVariable { key: number; idServicio: number; montoConIva: number; detalle: string }
+
+/** Desglose de un monto con IVA incluido; mismo cálculo que el servidor (base a 5 decimales, IVA = base × tarifa). */
+function desgloseVariable(total: number, porcentajeIva: number) {
+  const pct = porcentajeIva > 0 ? porcentajeIva : 0;
+  const base = baseDesdePrecioConIva(total, pct);
+  const iva = redondear5(base * (pct / 100));
+  return { base, iva, pct, total: redondear5(base + iva) };
+}
 
 export default function FacturarModal({
   idCompania,
@@ -86,6 +100,10 @@ export default function FacturarModal({
   const [cantidades, setCantidades] = useState<Record<number, number>>(cantidadesIniciales || {});
   const [descuentos, setDescuentos] = useState<Record<number, string>>({});
   const [busquedaServicio, setBusquedaServicio] = useState('');
+  // Servicios de precio variable: cada monto digitado es una línea propia (puede repetirse el servicio).
+  const [lineasVariables, setLineasVariables] = useState<LineaVariable[]>([]);
+  const [nuevaVariable, setNuevaVariable] = useState<{ idServicio: number; monto: string; detalle: string } | null>(null);
+  const siguienteKeyVariable = useRef(1);
   const [codigoDescuento, setCodigoDescuento] = useState('');
   // Con el código 99 ("otros") Hacienda exige describir la naturaleza del descuento (máx. 80).
   const [naturalezaDescuento, setNaturalezaDescuento] = useState('');
@@ -175,21 +193,22 @@ export default function FacturarModal({
   const serviciosVisibles = useMemo(() => {
     const q = busquedaServicio.trim().toLowerCase();
     return servicios.filter(s => {
-      if ((cantidades[s.id] || 0) > 0) return true;
+      if ((cantidades[s.id] || 0) > 0 && !s.precioVariable) return true;
+      if (lineasVariables.some(v => v.idServicio === s.id)) return true;
       if (s.activo === false) return false;
       if (!q) return true;
       return s.nombre.toLowerCase().includes(q)
         || (s.codigoCabys ?? '').toLowerCase().includes(q)
         || (s.codigoBarras ?? '').toLowerCase().includes(q);
     });
-  }, [servicios, cantidades, busquedaServicio]);
+  }, [servicios, cantidades, lineasVariables, busquedaServicio]);
 
   // --- Totales (vista previa; el servidor recalcula) ---
   const lineasActivas = useMemo(() => (Object.entries(cantidades) as [string, number][])
     .filter(([, c]) => c > 0)
     .map(([id, cantidad]) => {
       const s = servicios.find(x => x.id === parseInt(id));
-      if (!s) return null;
+      if (!s || s.precioVariable) return null; // los de precio variable van en `lineasVariables`
       const bruto = s.precio * cantidad;
       const desc = Math.min(Math.max(0, parseFloat(descuentos[s.id] || '0') || 0), bruto);
       const pct = s.porcentajeIva != null ? s.porcentajeIva : ivaPorDefecto;
@@ -197,9 +216,18 @@ export default function FacturarModal({
       return { servicio: s, cantidad, bruto, desc, iva: base * (pct / 100) };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null), [cantidades, descuentos, servicios, ivaPorDefecto]);
-  const totales = lineasActivas.reduce((acc, l) => ({
+  // Líneas de precio variable con su desglose (sin descuento: el monto ya es el final).
+  const variablesDesglosadas = useMemo(() => lineasVariables.map(v => {
+    const s = servicios.find(x => x.id === v.idServicio);
+    const d = desgloseVariable(v.montoConIva, s ? (s.porcentajeIva != null ? s.porcentajeIva : ivaPorDefecto) : ivaPorDefecto);
+    return { ...v, nombre: s?.nombre ?? 'Servicio', ...d };
+  }), [lineasVariables, servicios, ivaPorDefecto]);
+  const totalesFijos = lineasActivas.reduce((acc, l) => ({
     bruto: acc.bruto + l.bruto, descuentos: acc.descuentos + l.desc, iva: acc.iva + l.iva, total: acc.total + l.bruto - l.desc + l.iva
   }), { bruto: 0, descuentos: 0, iva: 0, total: 0 });
+  const totales = variablesDesglosadas.reduce((acc, v) => ({
+    ...acc, bruto: acc.bruto + v.base, iva: acc.iva + v.iva, total: acc.total + v.total
+  }), totalesFijos);
   const hayDescuentos = totales.descuentos > 0;
   const total2 = redondear2(totales.total);
 
@@ -216,7 +244,7 @@ export default function FacturarModal({
   const asignarRestante = (idx: number) => setPagos(prev => prev.map((p, i) => i === idx ? { ...p, monto: String(redondear2((parseFloat(p.monto) || 0) + restante)) } : p));
 
   const validar = (): string | null => {
-    if (lineasActivas.length === 0) return 'Agregue al menos un servicio con cantidad mayor a 0.';
+    if (lineasActivas.length === 0 && lineasVariables.length === 0) return 'Agregue al menos un servicio con cantidad mayor a 0.';
     if (condicion === '02') {
       if (plazo.trim() !== '' && !(Number.isInteger(Number(plazo)) && Number(plazo) > 0)) return 'El plazo de crédito debe ser un número entero de días mayor que cero.';
     } else if (pagos.length > 1) {
@@ -242,7 +270,10 @@ export default function FacturarModal({
   const handleEmitir = async () => {
     const problema = validar();
     if (problema) { setError(problema); return; }
-    const lineas = lineasActivas.map(l => ({ idServicio: l.servicio.id, cantidad: l.cantidad, ...(l.desc > 0 ? { descuento: redondear2(l.desc) } : {}) }));
+    const lineas: PayloadCrearFactura['lineas'] = [
+      ...lineasActivas.map(l => ({ idServicio: l.servicio.id, cantidad: l.cantidad, ...(l.desc > 0 ? { descuento: redondear2(l.desc) } : {}) })),
+      ...lineasVariables.map(v => ({ idServicio: v.idServicio, cantidad: 1, montoConIva: v.montoConIva, ...(v.detalle ? { detalle: v.detalle } : {}) }))
+    ];
     const receptor: ReceptorSolicitud = modoReceptor === 'PACIENTE'
       ? { modo: 'PACIENTE', ...(normalizarCodigoActividad(actividadPaciente) ? { codigoActividad: actividadPaciente } : {}) }
       : receptorGuardado
@@ -468,6 +499,77 @@ export default function FacturarModal({
                 )}
                 <div className="space-y-2 sm:max-h-72 sm:overflow-y-auto">
                 {serviciosVisibles.map(s => {
+                  if (s.precioVariable) {
+                    const propias = variablesDesglosadas.filter(v => v.idServicio === s.id);
+                    const abierta = nuevaVariable?.idServicio === s.id ? nuevaVariable : null;
+                    const montoNuevo = abierta ? parseFloat(abierta.monto) : NaN;
+                    const montoNuevoValido = Number.isFinite(montoNuevo) && montoNuevo > 0 && Math.abs(redondear2(montoNuevo) - montoNuevo) < 1e-9;
+                    const desgloseNuevo = montoNuevoValido ? desgloseVariable(montoNuevo, s.porcentajeIva != null ? s.porcentajeIva : ivaPorDefecto) : null;
+                    return (
+                      <div key={s.id} className="p-3 bg-surface-muted border border-border rounded-control space-y-2">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <span className="text-sm font-semibold text-fg block truncate">{s.nombre}</span>
+                            <span className="text-xs text-fg-muted">
+                              Precio variable · IVA {s.porcentajeIva ?? ivaPorDefecto}% {!s.codigoCabys && <span className="text-warning font-semibold">(sin CABYS: no se puede facturar)</span>}
+                            </span>
+                          </div>
+                          {!abierta && (
+                            <Button variant="secondary" size="sm" className="min-h-11 shrink-0" disabled={!s.codigoCabys}
+                              icon={<Plus className="w-4 h-4" aria-hidden="true" />}
+                              onClick={() => setNuevaVariable({ idServicio: s.id, monto: '', detalle: '' })}>
+                              Agregar monto
+                            </Button>
+                          )}
+                        </div>
+                        {propias.map(v => (
+                          <div key={v.key} className="flex items-start justify-between gap-2 p-2 bg-surface border border-border rounded-control">
+                            <div className="min-w-0 text-xs text-fg-muted tabular-nums">
+                              {v.detalle && <span className="block text-fg font-medium break-words">{v.detalle}</span>}
+                              Base {colones(v.base)} · IVA {v.pct}% {colones(v.iva)} · Total <span className="font-semibold text-fg">{colones(v.total)}</span>
+                            </div>
+                            <button type="button" onClick={() => setLineasVariables(prev => prev.filter(x => x.key !== v.key))}
+                              className="w-11 h-11 -my-1.5 shrink-0 flex items-center justify-center rounded-control text-danger hover:bg-danger-soft"
+                              aria-label={`Quitar monto de ${colones(v.total)} de ${s.nombre}`}>
+                              <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
+                        {abierta && (
+                          <div className="space-y-3 p-3 bg-surface border border-border rounded-control">
+                            <div>
+                              <label htmlFor={`facturar-var-monto-${s.id}`} className={etiqueta}>Monto total (IVA incluido)</label>
+                              <Input id={`facturar-var-monto-${s.id}`} type="number" min="0" step="0.01" inputMode="decimal" autoFocus
+                                value={abierta.monto} placeholder="ej: 7000"
+                                onChange={(e: any) => setNuevaVariable({ ...abierta, monto: e.target.value })}
+                                className="tabular-nums" />
+                            </div>
+                            <div>
+                              <label htmlFor={`facturar-var-detalle-${s.id}`} className={etiqueta}>Detalle (opcional)</label>
+                              <Input id={`facturar-var-detalle-${s.id}`} type="text" value={abierta.detalle}
+                                placeholder="ej: Honorarios asesoría legal noviembre"
+                                onChange={(e: any) => setNuevaVariable({ ...abierta, detalle: e.target.value })} />
+                            </div>
+                            <p aria-live="polite" className={`text-xs tabular-nums ${desgloseNuevo ? 'text-fg-muted' : 'text-danger'}`}>
+                              {desgloseNuevo
+                                ? `Base ${colones(desgloseNuevo.base)} · IVA ${desgloseNuevo.pct}% ${colones(desgloseNuevo.iva)} · Total ${colones(desgloseNuevo.total)}`
+                                : abierta.monto.trim() === '' ? 'Digite el monto final que paga el cliente.' : 'Digite un monto mayor a 0 con máximo 2 decimales.'}
+                            </p>
+                            <div className="flex items-center justify-end gap-2">
+                              <Button variant="secondary" className="min-h-11" onClick={() => setNuevaVariable(null)}>Cancelar</Button>
+                              <Button className="min-h-11" disabled={!montoNuevoValido}
+                                onClick={() => {
+                                  setLineasVariables(prev => [...prev, { key: siguienteKeyVariable.current++, idServicio: s.id, montoConIva: redondear2(montoNuevo), detalle: abierta.detalle.trim() }]);
+                                  setNuevaVariable(null);
+                                }}>
+                                Agregar
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
                   const cantidad = cantidades[s.id] || 0;
                   return (
                     <div key={s.id} className="p-3 bg-surface-muted border border-border rounded-control space-y-2">

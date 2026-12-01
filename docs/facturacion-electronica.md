@@ -62,6 +62,14 @@ Un paciente puede pedir la factura a nombre de otra persona o empresa, por ejemp
   - En ventas a crédito no se envía MedioPago.
 - **Catálogos:** condición de venta, medios de pago y códigos de descuento se leen de `hacienda_catalogos`. Si Hacienda cambia algo, se corrige en la base de datos, sin tocar código.
 
+## Servicios de precio variable
+
+- **Catálogo:** un servicio (tipo SERVICIO, nunca artículo) se marca como "Precio variable" (`servicios.precioVariable`, migración `docs/sql/2026-12-02-servicios-precio-variable.sql`). Su precio de catálogo queda en 0.
+- **Al facturar** se digita el **monto final, IVA incluido**, y opcionalmente un detalle propio que reemplaza el nombre del servicio en `<Detalle>`. Cada monto es una línea nueva (cantidad 1, sin descuento).
+- **Cálculo:** precio unitario = monto / (1 + tarifa), redondeado a 5 decimales (`precioUnitarioDesdeTotalConIva`); el IVA se calcula como en cualquier línea, así que base + IVA = monto digitado. Tarifa 0: el precio es el monto.
+- **Seguridad:** el servidor rechaza `montoConIva` en servicios que no son de precio variable; el precio de los demás siempre sale del catálogo.
+- **Líneas guardadas:** se guarda el precio unitario y el detalle realmente emitidos. La Nota de Crédito de anulación y los reportes usan esas líneas; la parcial se rechaza si hay varias líneas del mismo servicio con montos distintos (anule completo), y la Nota de Débito no admite estos servicios.
+
 ## Estados de un comprobante
 
 | Estado | Significado | Qué hacer |
@@ -155,6 +163,7 @@ Se aplican en este orden, a través de `mysql2` con `multipleStatements` (no usa
 2. `docs/sql/2026-11-26-saas-registro-seguro.sql`
 3. `docs/sql/2026-11-27-facturacion-robusta.sql`
 4. `docs/sql/2026-11-27-integracion-erp.sql`
+5. `docs/sql/2026-12-02-servicios-precio-variable.sql` (un `ALTER TABLE` simple: si da "Duplicate column name", ya estaba aplicada)
 
 ## Pendiente de verificar en SANDBOX
 

@@ -26,6 +26,8 @@ import { verificarLlaveP12, firmarXadesEpes, type PoliticaFirma } from "./server
 import {
   calcularLineas,
   calcularResumen,
+  precioUnitarioDesdeTotalConIva,
+  redondear as redondearHacienda,
   limpiarIdentificacion,
   codigoActividadValido,
   generarConsecutivo,
@@ -3304,12 +3306,15 @@ async function startServer() {
 
   // 10. Servicios (catálogo de servicios/tarifas por empresa, con IVA opcional
   // por servicio que cae al ivaPorDefecto de la empresa cuando es NULL)
+  // MySQL devuelve TINYINT(1) como 0/1: `precioVariable` se expone siempre como boolean.
+  const servicioParaCliente = (row: any) => ({ ...normalizeRow(row, 'id_servicio'), precioVariable: !!row.precioVariable });
+
   app.get("/api/servicios", requireAuth, async (req, res) => {
     try {
       const session = sessionOf(req);
       if (dbConnected && pool) {
         const [rows] = await pool.query("SELECT * FROM servicios WHERE idCompania = ?", [session.idCompania]);
-        res.json((rows as any[]).map(row => normalizeRow(row, 'id_servicio')));
+        res.json((rows as any[]).map(servicioParaCliente));
       } else {
         res.json(localServicios.filter(s => s.idCompania === session.idCompania));
       }
@@ -3328,6 +3333,15 @@ async function startServer() {
       const codigoBarras = tipo === 'ARTICULO' ? (s.codigoBarras || null) : null;
       // La modalidad solo aplica a SERVICIO; un ARTICULO siempre queda en 'AMBOS'. Valor ausente/ inválido => 'AMBOS'.
       const modalidad = tipo === 'SERVICIO' ? normalizarModalidad(s.modalidad) : 'AMBOS';
+      // Precio variable: el monto (IVA incluido) se digita al facturar; el precio del catálogo queda en 0.
+      // Solo aplica a SERVICIO: un ARTICULO maneja existencias y precio fijo.
+      const precioVariable = s.precioVariable === true || s.precioVariable === 1 || s.precioVariable === '1';
+      if (precioVariable && tipo === 'ARTICULO') {
+        return res.status(400).json({ error: "El precio variable solo aplica a servicios, no a artículos (los artículos manejan existencias y precio fijo)." });
+      }
+      const precioGuardar = precioVariable ? 0 : parseFloat(s.precio);
+      s.precio = precioGuardar;
+      s.precioVariable = precioVariable;
 
       if (dbConnected && pool) {
         if (s.id) {
@@ -3338,18 +3352,18 @@ async function startServer() {
           const [exists] = await pool.query("SELECT id_servicio FROM servicios WHERE id_servicio = ? AND idCompania = ?", [s.id, parseInt(s.idCompania)]);
           if ((exists as any).length > 0) {
             await pool.query(
-              "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ? WHERE id_servicio = ?",
-              [parseInt(s.idCompania), s.nombre, parseFloat(s.precio), s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, s.id]
+              "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ? WHERE id_servicio = ?",
+              [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, s.id]
             );
             const [refreshed] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [s.id]);
-            return res.json(normalizeRow((refreshed as any[])[0], 'id_servicio'));
+            return res.json(servicioParaCliente((refreshed as any[])[0]));
           }
         }
 
         const stockInicial = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
         const [result] = await pool.query(
-          "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras, modalidad) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [parseInt(s.idCompania), s.nombre, parseFloat(s.precio), s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad]
+          "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, s.codigoCabys || null, s.unidadMedida || 'Sp', s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0]
         );
         s.id = (result as any).insertId;
 
@@ -3361,7 +3375,7 @@ async function startServer() {
         }
 
         const [created] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [s.id]);
-        res.json(normalizeRow((created as any[])[0], 'id_servicio'));
+        res.json(servicioParaCliente((created as any[])[0]));
       } else {
         s.tipo = tipo;
         s.stockMinimo = stockMinimo;
@@ -5308,7 +5322,7 @@ async function startServer() {
       const condicionVenta = String(body.condicionVenta || "01");
       const montoRecibidoBody = body.montoRecibido != null && String(body.montoRecibido).trim() !== '' ? parseFloat(body.montoRecibido) : null;
       const modoPrueba = body.modoPrueba === true;
-      const lineasBody: Array<{ idServicio: number; cantidad: number; descuento?: number }> = Array.isArray(body.lineas) ? body.lineas : [];
+      const lineasBody: Array<{ idServicio: number; cantidad: number; descuento?: number; montoConIva?: number; detalle?: string }> = Array.isArray(body.lineas) ? body.lineas : [];
 
       if (lineasBody.length === 0) {
         return res.status(400).json({ error: "Agregue al menos un servicio a facturar." });
@@ -5419,25 +5433,46 @@ async function startServer() {
         const servicio = serviciosDisponibles.find(s => s.id === parseInt(l.idServicio as any));
         if (!servicio) return res.status(400).json({ error: `Servicio ${l.idServicio} no encontrado.` });
         if (!servicio.codigoCabys) return res.status(400).json({ error: `El servicio "${servicio.nombre}" no tiene un código CABYS configurado — asígnelo en Configuración de Empresa antes de facturar.` });
-        const cantidad = parseFloat((l.cantidad as any) || 1);
+        const esPrecioVariable = !!servicio.precioVariable;
+        const traeMonto = l.montoConIva != null && String(l.montoConIva).trim() !== "";
+        // El precio sale siempre del catálogo: solo un servicio de precio variable admite un monto del cliente.
+        if (traeMonto && !esPrecioVariable) {
+          return res.status(400).json({ error: `El servicio "${servicio.nombre}" no es de precio variable: su precio sale del catálogo.` });
+        }
+        const cantidad = esPrecioVariable ? 1 : parseFloat((l.cantidad as any) || 1);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return res.status(400).json({ error: `La cantidad de "${servicio.nombre}" debe ser mayor a 0.` });
         if (servicio.tipo === 'ARTICULO' && (servicio.stock || 0) < cantidad) {
           return res.status(400).json({ error: `Existencias insuficientes de "${servicio.nombre}" (disponible: ${servicio.stock || 0}, solicitado: ${cantidad}).` });
         }
         const descuento = l.descuento != null && String(l.descuento).trim() !== "" ? Number(l.descuento) : 0;
-        const bruto = cantidad * Number(servicio.precio);
         if (!Number.isFinite(descuento) || descuento < 0) return res.status(400).json({ error: `El descuento de "${servicio.nombre}" no es válido.` });
-        if (descuento > bruto + 1e-6) return res.status(400).json({ error: `El descuento de "${servicio.nombre}" no puede superar el monto de la línea (₡${bruto.toFixed(2)}).` });
-        const detalle = recortarDetalle(servicio.nombre, p.detalleMax);
+        const porcentajeIvaLinea = servicio.porcentajeIva != null ? servicio.porcentajeIva : company.ivaPorDefecto;
+        let precioUnitario = servicio.precio;
+        let nombreDetalle: string = servicio.nombre;
+        let sufijoErrorDetalle = " Cambie el nombre del servicio en Configuración de Empresa.";
+        if (esPrecioVariable) {
+          // El monto digitado ya es el final (IVA incluido): no admite descuento y el servidor desglosa base e IVA.
+          if (descuento > 0) return res.status(400).json({ error: `El servicio "${servicio.nombre}" es de precio variable y no admite descuento: digite directamente el monto final.` });
+          const monto = Number(l.montoConIva);
+          if (!traeMonto || !Number.isFinite(monto) || monto <= 0) return res.status(400).json({ error: `Digite el monto total (IVA incluido) de "${servicio.nombre}"; debe ser mayor a 0.` });
+          if (Math.abs(redondearHacienda(monto, 2) - monto) > 1e-9) return res.status(400).json({ error: `El monto de "${servicio.nombre}" admite máximo 2 decimales.` });
+          precioUnitario = precioUnitarioDesdeTotalConIva(monto, Number(porcentajeIvaLinea));
+          const detallePropio = typeof l.detalle === "string" ? l.detalle.trim() : "";
+          if (detallePropio) { nombreDetalle = detallePropio; sufijoErrorDetalle = ""; }
+        } else {
+          const bruto = cantidad * Number(servicio.precio);
+          if (descuento > bruto + 1e-6) return res.status(400).json({ error: `El descuento de "${servicio.nombre}" no puede superar el monto de la línea (₡${bruto.toFixed(2)}).` });
+        }
+        const detalle = recortarDetalle(nombreDetalle, p.detalleMax);
         const errDetalle = errorDetalle(detalle, p.detalleMin, p.detalleMax);
-        if (errDetalle) return res.status(400).json({ error: `${errDetalle} Cambie el nombre del servicio en Configuración de Empresa.` });
+        if (errDetalle) return res.status(400).json({ error: `${errDetalle}${sufijoErrorDetalle}` });
         lineasInput.push({
           codigoCabys: servicio.codigoCabys,
           detalle,
           unidadMedida: servicio.unidadMedida || (servicio.tipo === 'ARTICULO' ? p.unidadMercancia : p.unidadServicio),
           cantidad,
-          precioUnitario: servicio.precio,
-          porcentajeIva: servicio.porcentajeIva != null ? servicio.porcentajeIva : company.ivaPorDefecto,
+          precioUnitario,
+          porcentajeIva: porcentajeIvaLinea,
           montoDescuento: descuento > 0 ? descuento : 0,
           codigoDescuento: descuento > 0 ? codigoDescuento : null,
           naturalezaDescuento: descuento > 0 ? naturalezaDescuento : null,
@@ -6212,6 +6247,11 @@ async function startServer() {
         const originales = lineasOriginales.filter((l: any) => l.idServicio === idServicio);
         if (originales.length === 0) return res.status(400).json({ error: `El comprobante original no tiene una línea con el servicio ${idServicio}.` });
         const original = originales[0];
+        // Servicios de precio variable: varias líneas del mismo servicio pueden tener montos distintos, y
+        // aquí las líneas se identifican por servicio; acreditar con el precio de la primera sería incorrecto.
+        if (originales.some((l: any) => Math.abs(Number(l.precioUnitario) - Number(original.precioUnitario)) > 1e-9)) {
+          return res.status(400).json({ error: `"${original.detalle}": el comprobante tiene varias líneas de este servicio con montos distintos (precio variable); no se puede acreditar parcialmente. Anule el comprobante completo.` });
+        }
         const vendido = originales.reduce((s: number, l: any) => s + Number(l.cantidad), 0);
         const yaAcreditado = acreditadoPorServicio.get(idServicio) || 0;
         const disponible = vendido - yaAcreditado;
@@ -6281,6 +6321,7 @@ async function startServer() {
         const servicio = serviciosDisponibles.find(s => s.id === parseInt(l.idServicio as any));
         if (!servicio) return res.status(400).json({ error: `Servicio ${l.idServicio} no encontrado.` });
         if (!servicio.codigoCabys) return res.status(400).json({ error: `El servicio "${servicio.nombre}" no tiene un código CABYS configurado.` });
+        if (servicio.precioVariable) return res.status(400).json({ error: `El servicio "${servicio.nombre}" es de precio variable y no se puede usar en una Nota de Débito (su precio no está en el catálogo).` });
         const cantidad = parseFloat((l.cantidad as any) || 1);
         if (!Number.isFinite(cantidad) || cantidad <= 0) return res.status(400).json({ error: `La cantidad de "${servicio.nombre}" debe ser mayor a 0.` });
         const pedido = (pedidoPorArticulo.get(servicio.id) || 0) + cantidad;
