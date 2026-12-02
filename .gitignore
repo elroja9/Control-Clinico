@@ -12,3 +12,6 @@ server/certs/
 # Llaves criptograficas de Hacienda (nunca al repo)
 *.p12
 *.pfx
+
+# Artefactos de pruebas con Playwright MCP
+.playwright-mcp/

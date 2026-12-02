@@ -74,11 +74,17 @@ import { cambiaronDatosSuscriptor } from "./server/erpIntegracion";
 import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError } from "./server/googleMaps";
 import { tocaRecordatorio } from "./server/recordatoriosCasos";
 import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA } from "./server/citasReglas";
-import { calcularImpuestoRenta, validarParametrosRenta } from "./server/impuestoRenta";
+import { validarParametrosRenta } from "./server/impuestoRenta";
+import { construirReporteD104, construirReporteD101 } from "./server/reportesFiscales";
+import { calcularBienesCapital, validarClasificacionBienCapital } from "./server/depreciacion";
 import type { ParametrosRenta } from "./server/impuestoRenta";
-import { recolectarComprobantes, verificarConexionImap, listarCarpetas, carpetasDe } from "./server/correoProveedores";
+import { recolectarComprobantes, verificarConexionImap, listarCarpetas, carpetasDe, MAX_XML_BYTES } from "./server/correoProveedores";
+import { analizarClaveComprobante, claveEsDelProveedor, mismaIdentificacion, normalizarMontoAbono, aplicarNotaCredito, validarFechaNoFutura, fechaYmd, esFechaYmdReal, mensajePeriodoCerrado, creditoFiscalNeto, comprasDeduciblesNetas } from "./server/cxpReglas";
+import { saldoFavorPorAnulacion, aplicarCreditoACuenta, estadoSaldoFavor, puedeRevertirSaldoFavor, montoAplicacionSaldoFavor, montoDevolucionSaldoFavor, errorFechaMovimiento } from "./server/cxcReglas";
+import { fijarUsuarioAuditoria, llamarProcedimiento, primeraFila, errorDeProcedimiento, cuerpoDeError, mensajeDePeriodoCerrado, mensajeProcedimientosFaltantes, leerVersionEsperada, consultarEstadoProcedimientos } from "./server/procedimientos";
+import type { EstadoProcedimientos } from "./server/procedimientos";
 import type { ConfigImap, AvanceCarpeta } from "./server/correoProveedores";
-import type { Company, Patient, Cita, Consultation, CalendarBlock, CompanyPayment, HorarioAtencion, HorarioDomicilio, DiaSemana, Servicio, Factura, CuentaCobrar, PagoCuentaCobrar, Proveedor, CuentaPagar, PagoCuentaPagar, ReporteD104, ReporteD101, GastosManualesAnuales, PorcentajeDieta, PlantillaDieta, CasoLegal, DocumentoCaso, NotificationLog, CompaniaImapConfig } from "./src/data/mockData";
+import type { CategoriaActivo, Company, Patient, Cita, Consultation, CalendarBlock, CompanyPayment, HorarioAtencion, HorarioDomicilio, DiaSemana, Servicio, Factura, CuentaCobrar, PagoCuentaCobrar, SaldoFavorCliente, MovimientoSaldoFavor, Proveedor, CuentaPagar, PagoCuentaPagar, NotaCreditoProveedor, ReporteD104, ReporteD101, GastosManualesAnuales, PorcentajeDieta, PlantillaDieta, CasoLegal, DocumentoCaso, NotificationLog, CompaniaImapConfig } from "./src/data/mockData";
 import { DEFAULT_HORARIO_ATENCION } from "./src/data/mockData";
 import { createServer as createViteServer } from "vite";
 import {
@@ -121,9 +127,21 @@ let localServicios: Servicio[] = [...defaultServicios];
 let localFacturas: Factura[] = [...defaultFacturas];
 let localCuentasCobrar: Omit<CuentaCobrar, "pagos">[] = [];
 let localCxcPagos: PagoCuentaCobrar[] = [];
+let localSaldosFavor: Array<Omit<SaldoFavorCliente, "movimientos">> = [];
+let localSaldosFavorMov: MovimientoSaldoFavor[] = [];
 let localProveedores: Proveedor[] = [];
 let localCuentasPagar: Omit<CuentaPagar, "pagos">[] = [];
 let localCxpPagos: PagoCuentaPagar[] = [];
+let localCxpNotasCredito: NotaCreditoProveedor[] = [];
+// Categorías de activos depreciables del modo sin BD (con BD: tabla activos_categorias, docs/sql/2026-12-03-d101-bienes-capital.sql).
+// Las mismas tasas de la migración; solo para demostración en memoria.
+let localActivosCategorias: CategoriaActivo[] = [
+  { id: 1, nombre: "Equipo médico y de laboratorio", tasaDepreciacionAnual: 10, activo: true, orden: 10 },
+  { id: 2, nombre: "Mobiliario y equipo de oficina", tasaDepreciacionAnual: 10, activo: true, orden: 20 },
+  { id: 3, nombre: "Equipo de cómputo", tasaDepreciacionAnual: 10, activo: true, orden: 30 },
+  { id: 4, nombre: "Vehículos", tasaDepreciacionAnual: 10, activo: true, orden: 40 },
+  { id: 5, nombre: "Edificios y mejoras", tasaDepreciacionAnual: 2, activo: true, orden: 50 }
+];
 interface LocalGastosManuales extends GastosManualesAnuales { idCompania: number; anio: number; }
 let localGastosManuales: LocalGastosManuales[] = [];
 interface LocalCierreFiscal { id: number; idCompania: number; tipo: "D104" | "D101"; periodo: string; datos: ReporteD104 | ReporteD101; creadoPor: string | null; creadoEn: string; }
@@ -167,6 +185,37 @@ type CertificadoEmpresa = { p12Base64: string; pin: string };
 /** Montos con 5 decimales, la precisión de los comprobantes de Hacienda. */
 function redondearMonto(n: number): number {
   return Math.round(n * 100000) / 100000;
+}
+
+// --- Procedimientos almacenados financieros (db/procedimientos, npm run db:procedimientos) ---
+// Las operaciones financieras con BD (pagos, anulaciones, saldo a favor...) corren en procedimientos
+// de MySQL. Se compara la versión instalada (esquema_procedimientos) con db/procedimientos/version.json:
+// al arrancar y, mientras no coincidan, cada 10 s como máximo cuando una ruta los necesita.
+let estadoProcedimientos: EstadoProcedimientos = { esperada: leerVersionEsperada(), instalada: null, ok: false };
+let ultimaVerificacionProcedimientos = 0;
+/** Usuario de auditoría de las operaciones que no hace una persona (efectos de Notas al recibirlas Hacienda, cola). */
+const USUARIO_SISTEMA = "sistema";
+
+async function verificarProcedimientos(forzar = false): Promise<EstadoProcedimientos> {
+  if (!dbConnected || !pool) return estadoProcedimientos;
+  if (!forzar && (estadoProcedimientos.ok || Date.now() - ultimaVerificacionProcedimientos < 10_000)) return estadoProcedimientos;
+  ultimaVerificacionProcedimientos = Date.now();
+  estadoProcedimientos = await consultarEstadoProcedimientos(pool, estadoProcedimientos.esperada ?? leerVersionEsperada());
+  return estadoProcedimientos;
+}
+
+/** Responde 503 y devuelve false si los procedimientos no están instalados en la versión esperada. */
+async function exigirProcedimientos(res: express.Response): Promise<boolean> {
+  const estado = await verificarProcedimientos();
+  if (estado.ok) return true;
+  res.status(503).json({ error: mensajeProcedimientosFaltantes(estado.esperada) });
+  return false;
+}
+
+/** Responde el error de un procedimiento (o cualquier error de la operación) con el status que le corresponde. */
+function responderErrorProcedimiento(res: express.Response, err: any, sustituciones: Record<string, string | ((args: string[]) => string)> = {}): void {
+  const e = errorDeProcedimiento(err, sustituciones, estadoProcedimientos.esperada);
+  res.status(e.status).json(cuerpoDeError(e));
 }
 
 
@@ -236,6 +285,10 @@ async function setupDatabase() {
 
     dbConnected = true;
     dbError = null;
+    const procedimientos = await verificarProcedimientos(true);
+    if (!procedimientos.ok) {
+      console.warn(`⚠️ [MySQL] Procedimientos almacenados: versión instalada ${procedimientos.instalada ?? "(ninguna)"}, esperada ${procedimientos.esperada ?? "(desconocida)"}. Las operaciones financieras responderán 503 hasta ejecutar npm run db:procedimientos.`);
+    }
     console.log("[MySQL] ¡Todo el tratamiento de la base de datos MySQL se configuró con éxito!");
   } catch (err: any) {
     dbConnected = false;
@@ -999,25 +1052,88 @@ async function guardarLineasCuentaPagar(connection: any, idCuentaPagar: number, 
   );
 }
 
+// --- Cuentas por pagar: notas de crédito, abonos y la cuenta completa ---
+
+// `fecha` sale con DATE_FORMAT para que la API devuelva 'YYYY-MM-DD' sin depender de la conversión del driver.
+const SQL_NOTA_CREDITO_COLUMNAS = "id, idCompania, idCuentaPagar, claveComprobante, numeroComprobante, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, montoTotal, ivaAcreditable, montoAplicado, saldoAFavor, creadaEn";
+
+function notaCreditoDeFila(r: any): NotaCreditoProveedor {
+  return {
+    ...r,
+    claveComprobante: String(r.claveComprobante).trim(),
+    fecha: fechaYmd(r.fecha),
+    montoTotal: Number(r.montoTotal),
+    ivaAcreditable: Number(r.ivaAcreditable),
+    montoAplicado: Number(r.montoAplicado),
+    saldoAFavor: Number(r.saldoAFavor)
+  };
+}
+
+/** Notas de crédito del proveedor agrupadas por cuenta por pagar. */
+async function fetchNotasCreditoPorCuenta(idsCuentaPagar: number[]): Promise<Map<number, NotaCreditoProveedor[]>> {
+  const mapa = new Map<number, NotaCreditoProveedor[]>();
+  if (!pool || idsCuentaPagar.length === 0) return mapa;
+  const [rows] = await pool.query(
+    `SELECT ${SQL_NOTA_CREDITO_COLUMNAS} FROM cxp_notas_credito WHERE idCuentaPagar IN (?) ORDER BY fecha ASC, id ASC`,
+    [idsCuentaPagar]
+  );
+  for (const row of rows as any[]) {
+    if (!mapa.has(row.idCuentaPagar)) mapa.set(row.idCuentaPagar, []);
+    mapa.get(row.idCuentaPagar)!.push(notaCreditoDeFila(row));
+  }
+  return mapa;
+}
+
+function pagoCxpDeFila(p: any): PagoCuentaPagar {
+  return { ...p, fecha: fechaYmd(p.fecha), anulado: !!p.anulado };
+}
+
+function cuentaPagarDeFila(c: any): any {
+  return {
+    ...c,
+    esServicio: !!c.esServicio,
+    esBienCapital: !!c.esBienCapital,
+    idCategoriaActivo: c.idCategoriaActivo ?? null,
+    fechaInicioUso: c.fechaInicioUso ? String(c.fechaInicioUso).slice(0, 10) : null,
+    fechaRegistro: fechaYmd(c.fechaRegistro),
+    fechaVencimiento: fechaYmd(c.fechaVencimiento),
+    claveComprobante: c.claveComprobante ? String(c.claveComprobante).trim() : null
+  };
+}
+
+/** La cuenta por pagar con sus abonos (también los anulados), renglones y notas de crédito; null si no existe en la empresa. */
+async function fetchCuentaPagarCompleta(idCompania: number, idCuentaPagar: number): Promise<CuentaPagar | null> {
+  if (dbConnected && pool) {
+    const [rows] = await pool.query("SELECT * FROM cuentas_pagar WHERE id = ? AND idCompania = ?", [idCuentaPagar, idCompania]);
+    const cuenta = (rows as any[])[0];
+    if (!cuenta) return null;
+    const [pagos] = await pool.query("SELECT * FROM cxp_pagos WHERE idCuentaPagar = ? AND idCompania = ? ORDER BY fecha ASC, id ASC", [idCuentaPagar, idCompania]);
+    const lineas = await fetchLineasPorCuentaPagar([idCuentaPagar]);
+    const notas = await fetchNotasCreditoPorCuenta([idCuentaPagar]);
+    return {
+      ...cuentaPagarDeFila(cuenta),
+      lineas: lineas.get(idCuentaPagar) || [],
+      pagos: (pagos as any[]).map(pagoCxpDeFila),
+      notasCredito: notas.get(idCuentaPagar) || []
+    };
+  }
+  const cuenta = localCuentasPagar.find(c => c.id === idCuentaPagar && c.idCompania === idCompania);
+  if (!cuenta) return null;
+  return {
+    ...cuenta,
+    claveComprobante: cuenta.claveComprobante ?? null,
+    lineas: cuenta.lineas || [],
+    pagos: localCxpPagos.filter(p => p.idCuentaPagar === idCuentaPagar).map(p => ({ ...p, anulado: !!p.anulado })),
+    notasCredito: localCxpNotasCredito.filter(n => n.idCuentaPagar === idCuentaPagar)
+  };
+}
+
 // --- Reportes fiscales D-104 (IVA mensual) y D-101 (Renta anual) ---
 // Funciones puras: reciben datos ya obtenidos (de MySQL o del fallback local) y calculan el
 // reporte, para que GET /api/reportes/d104 y POST /api/reportes/d104/cerrar (que necesita
 // recalcular para no confiar en lo que mande el cliente) compartan exactamente la misma lógica.
 
-interface TarifaAcumulador { base: number; iva: number; }
-
-function acumularLineasD104(lineas: any[], signo: 1 | -1, acc: { t13: TarifaAcumulador; t4: TarifaAcumulador; t2: TarifaAcumulador; t1: TarifaAcumulador; exento: TarifaAcumulador }) {
-  for (const l of lineas || []) {
-    const porcentaje = Number(l.porcentajeIva) || 0;
-    const base = (Number(l.subTotal) || 0) * signo;
-    const iva = (Number(l.montoIva) || 0) * signo;
-    if (porcentaje >= 12.5) { acc.t13.base += base; acc.t13.iva += iva; }
-    else if (porcentaje >= 3.5) { acc.t4.base += base; acc.t4.iva += iva; }
-    else if (porcentaje >= 1.5) { acc.t2.base += base; acc.t2.iva += iva; }
-    else if (porcentaje >= 0.5) { acc.t1.base += base; acc.t1.iva += iva; }
-    else { acc.exento.base += base; }
-  }
-}
+// (El cálculo de ambos reportes vive en server/reportesFiscales.ts.)
 
 interface ReporteClientesSesiones {
   resumen: {
@@ -1104,81 +1220,6 @@ function construirReporteClientesSesiones(
     },
     tendenciaMensual,
     pacientes: pacientesDetalle
-  };
-}
-
-function construirReporteD104(periodo: string, company: Company, facturasMes: any[], notasCreditoMes: any[], notasDebitoMes: any[], creditoFiscal: number, yaCerrado: boolean, fechaCierre: string | null): ReporteD104 {
-  const tarifas = {
-    t13: { base: 0, iva: 0 }, t4: { base: 0, iva: 0 }, t2: { base: 0, iva: 0 }, t1: { base: 0, iva: 0 }, exento: { base: 0, iva: 0 }
-  };
-  facturasMes.forEach(f => acumularLineasD104(f.lineas, 1, tarifas));
-  notasDebitoMes.forEach(f => acumularLineasD104(f.lineas, 1, tarifas));
-  notasCreditoMes.forEach(f => acumularLineasD104(f.lineas, -1, tarifas));
-
-  const debitoFiscal = tarifas.t13.iva + tarifas.t4.iva + tarifas.t2.iva + tarifas.t1.iva;
-  const redondear2 = (n: number) => Math.round(n * 100) / 100;
-
-  return {
-    periodo,
-    regimenSimplificado: !!company.regimenSimplificado,
-    tarifas: {
-      t13: { base: redondear2(tarifas.t13.base), iva: redondear2(tarifas.t13.iva) },
-      t4: { base: redondear2(tarifas.t4.base), iva: redondear2(tarifas.t4.iva) },
-      t2: { base: redondear2(tarifas.t2.base), iva: redondear2(tarifas.t2.iva) },
-      t1: { base: redondear2(tarifas.t1.base), iva: redondear2(tarifas.t1.iva) },
-      exento: { base: redondear2(tarifas.exento.base), iva: 0 }
-    },
-    debitoFiscal: redondear2(debitoFiscal),
-    creditoFiscal: redondear2(creditoFiscal),
-    saldoAPagar: redondear2(debitoFiscal - creditoFiscal),
-    cantidadFacturas: facturasMes.length,
-    cantidadNotasCredito: notasCreditoMes.length,
-    cantidadNotasDebito: notasDebitoMes.length,
-    yaCerrado,
-    fechaCierre
-  };
-}
-
-function construirReporteD101(anio: number, company: Company, facturasAnio: any[], notasCreditoAnio: any[], notasDebitoAnio: any[], comprasCxPAnio: number, gastosManuales: GastosManualesAnuales, yaCerrado: boolean, fechaCierre: string | null, parametrosRenta: ParametrosRenta | null): ReporteD101 {
-  // Una Nota de Débito ACEPTADA es un ingreso adicional y una Nota de Crédito ACEPTADA (parcial o
-  // de anulación) lo rebaja — igual que en el D-104, cada una en el año en que se emitió.
-  const sumar = (docs: any[], campo: string) => docs.reduce((s, f) => s + (Number(f[campo]) || 0), 0);
-  const ventasNetas = sumar(facturasAnio, "subtotal") + sumar(notasDebitoAnio, "subtotal") - sumar(notasCreditoAnio, "subtotal");
-  const ivaAnual = sumar(facturasAnio, "totalIva") + sumar(notasDebitoAnio, "totalIva") - sumar(notasCreditoAnio, "totalIva");
-  const totalGastosDeducibles = comprasCxPAnio + gastosManuales.alquileres + gastosManuales.servicios + gastosManuales.planilla + gastosManuales.otros;
-  const utilidadNeta = Math.max(0, ventasNetas - totalGastosDeducibles);
-  // Cédula física (01) y DIMEX (03) son personas físicas; jurídica (02) y NITE (04) tributan como jurídicas.
-  const tipoContribuyente: "fisica" | "juridica" = company.tipoIdentificacion === "01" || company.tipoIdentificacion === "03" ? "fisica" : "juridica";
-  // Los ingresos brutos (ventas sin IVA) deciden si una persona jurídica califica para la escala reducida.
-  let impuestoRenta = 0;
-  let tramos: string[] = ["No hay tramos de renta configurados: el administrador SaaS debe registrarlos en Administración SaaS › Tramos de renta."];
-  if (parametrosRenta) {
-    const calculo = calcularImpuestoRenta(utilidadNeta, tipoContribuyente, ventasNetas, parametrosRenta);
-    impuestoRenta = calculo.total;
-    tramos = parametrosRenta.anio === anio
-      ? calculo.tramos
-      : [`No hay tramos registrados para ${anio}: se usaron los del período ${parametrosRenta.anio}. Verifique los vigentes.`, ...calculo.tramos];
-  }
-  const redondear2 = (n: number) => Math.round(n * 100) / 100;
-
-  return {
-    anio,
-    regimenSimplificado: !!company.regimenSimplificado,
-    tipoContribuyente,
-    ventasNetas: redondear2(ventasNetas),
-    ivaAnual: redondear2(ivaAnual),
-    comprasCxP: redondear2(comprasCxPAnio),
-    gastosManuales,
-    totalGastosDeducibles: redondear2(totalGastosDeducibles),
-    utilidadNeta: redondear2(utilidadNeta),
-    impuestoRenta,
-    tramos,
-    referenciaTramos: parametrosRenta ? `${parametrosRenta.referenciaLegal || 'Tramos registrados'} (período ${parametrosRenta.anio})` : null,
-    cantidadFacturas: facturasAnio.length,
-    cantidadNotasCredito: notasCreditoAnio.length,
-    cantidadNotasDebito: notasDebitoAnio.length,
-    yaCerrado,
-    fechaCierre
   };
 }
 
@@ -1744,9 +1785,11 @@ async function startServer() {
   });
 
   // DB Connection Status Endpoint
-  app.get("/api/db-status", (req, res) => {
+  app.get("/api/db-status", async (req, res) => {
     // Público: solo el estado, nunca host, puerto, base ni el texto del error.
-    res.json({ connected: dbConnected });
+    // procedimientos: versión de los procedimientos almacenados esperada vs instalada (se refresca si no coinciden).
+    const procedimientos = dbConnected ? await verificarProcedimientos() : estadoProcedimientos;
+    res.json({ connected: dbConnected, procedimientos: { esperada: procedimientos.esperada, instalada: procedimientos.instalada, ok: procedimientos.ok } });
   });
 
   // --- API Routes for Database Management (Dual Mode) ---
@@ -4687,6 +4730,7 @@ async function startServer() {
   async function trasCambioDeEstado(id: number, antes: string, despues: string): Promise<void> {
     try {
       if (despues === "ENVIADA" || despues === "ACEPTADA") await aplicarEfectosNota(id);
+      if (despues === "RECHAZADA" && antes === "ENVIADA") await revertirSaldoFavorDeNota(id);
       if (despues === "ACEPTADA" && antes !== "ACEPTADA") {
         // En segundo plano: el correo (PDF + SMTP) no debe demorar la respuesta de la emisión.
         void enviarCorreoComprobante(id, true).catch(err => console.warn(`[Correo] Envío automático del comprobante ${id} falló:`, err?.message || err));
@@ -4719,7 +4763,15 @@ async function startServer() {
         await aplicarAnulacion(connection, factura, lineas, motivo);
       } else if (efecto === "CREDITO") {
         await moverStockPorNota(connection, factura.idCompania, lineas, 1, `Nota de Crédito ${nota.consecutivo} sobre ${factura.consecutivo}`, motivo);
-        if (factura.condicionVenta === "02") saldoAFavor = await ajustarCxcPorNota(connection, factura, -total);
+        if (factura.condicionVenta === "02") {
+          const ajuste = await ajustarCxcPorNota(connection, factura, -total, idNota);
+          saldoAFavor = ajuste.saldoAFavor;
+          // Lo acreditado de más es dinero del cliente: queda registrado, en la misma transacción
+          // (con BD ya lo registró sp_cxc_aplicar_credito_nota).
+          if (saldoAFavor > 0 && !connection) {
+            await crearSaldoFavor(null, { idCompania: factura.idCompania, idPaciente: factura.idPaciente, origen: "NOTA_CREDITO", idFacturaOrigen: idNota, idCuentaCobrarOrigen: ajuste.idCuenta, monto: saldoAFavor });
+          }
+        }
       } else if (efecto === "DEBITO") {
         await moverStockPorNota(connection, factura.idCompania, lineas, -1, `Nota de Débito ${nota.consecutivo} sobre ${factura.consecutivo}`, motivo);
         if (factura.condicionVenta === "02") await ajustarCxcPorNota(connection, factura, total);
@@ -4753,9 +4805,52 @@ async function startServer() {
       return;
     }
     if (saldoAFavor > 0) {
-      await guardarCambiosEnvio(idNota, { mensajeError: `${MARCA_SALDO_A_FAVOR} ₡${saldoAFavor.toLocaleString("es-CR")} — lo acreditado superó lo que quedaba por cobrar de la factura. Devuélvalo fuera del sistema.` });
+      await guardarCambiosEnvio(idNota, { mensajeError: `${MARCA_SALDO_A_FAVOR} ₡${saldoAFavor.toLocaleString("es-CR")} — lo acreditado superó lo que quedaba por cobrar de la factura. Quedó registrado como saldo a favor del cliente en Cuentas por Cobrar: aplíquelo a otra factura o devuélvalo desde ahí.` });
     } else if (nota.mensajeError === AVISO_EFECTOS_NO_APLICADOS) {
       await guardarCambiosEnvio(idNota, { mensajeError: null });
+    }
+  }
+
+  /**
+   * Una Nota de Crédito ya aplicada (ENVIADA) que Hacienda termina rechazando: el saldo a favor que
+   * generó queda sin respaldo. Si nadie lo ha usado se revierte; si ya se aplicó o se devolvió en
+   * parte, se deja y se avisa en el comprobante que requiere revisión manual. Nunca lanza.
+   */
+  async function revertirSaldoFavorDeNota(idNota: number): Promise<void> {
+    try {
+      const nota: any = await cargarFacturaPorId(idNota);
+      if (!nota || nota.tipoDocumento !== "03") return;
+      // (con `as` para que TS no estreche el tipo: se modifica dentro de la transacción)
+      let resultado = "SIN_SALDO" as "SIN_SALDO" | "REVERTIDO" | "EN_USO";
+      let monto = 0;
+      if (dbConnected && pool) {
+        // sp_saldo_favor_revertir_nota decide qué se revierte (solo lo que nadie ha usado) en una transacción
+        // que puede repetirse por un interbloqueo.
+        await enTransaccion(async connection => {
+          await fijarUsuarioAuditoria(connection, USUARIO_SISTEMA);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_saldo_favor_revertir_nota", [nota.idCompania, idNota, USUARIO_SISTEMA]));
+          resultado = r.resultado;
+          monto = Number(r.monto) || 0;
+        });
+      } else {
+        for (const s of localSaldosFavor.filter(x => x.origen === "NOTA_CREDITO" && x.idFacturaOrigen === idNota && x.idCompania === nota.idCompania && x.estado !== "REVERTIDO")) {
+          monto += s.monto;
+          if (puedeRevertirSaldoFavor(s)) {
+            Object.assign(s, { estado: "REVERTIDO", saldoDisponible: 0 });
+            if (resultado !== "EN_USO") resultado = "REVERTIDO";
+          } else {
+            resultado = "EN_USO";
+          }
+        }
+      }
+      if (resultado === "SIN_SALDO") return;
+      const aviso = resultado === "REVERTIDO"
+        ? `Se revirtió el saldo a favor del cliente (₡${monto.toLocaleString("es-CR")}) que esta nota había generado.`
+        : `El saldo a favor del cliente que esta nota generó (₡${monto.toLocaleString("es-CR")}) ya se aplicó o devolvió en parte: revíselo a mano en Cuentas por Cobrar.`;
+      const actual = (await cargarFacturaPorId(idNota))?.mensajeError;
+      await guardarCambiosEnvio(idNota, { mensajeError: actual ? `${actual} — ${aviso}` : aviso });
+    } catch (err: any) {
+      console.error(`[CxC] No se pudo revertir el saldo a favor de la nota ${idNota}:`, err?.message || err);
     }
   }
 
@@ -5819,22 +5914,41 @@ async function startServer() {
     return { cert: cert!, credenciales: credenciales! };
   }
 
-  // Efectos locales de anular: reponer existencias, anular la CxC pendiente, marcar la factura y
+  // Registra un saldo a favor del cliente en el modo sin BD. Con BD lo registran los procedimientos
+  // (sp_saldo_favor_crear, llamado por sp_cxc_anular_por_factura y sp_cxc_aplicar_credito_nota).
+  async function crearSaldoFavor(
+    _connection: null,
+    d: { idCompania: number; idPaciente: number; origen: "ANULACION" | "NOTA_CREDITO"; idFacturaOrigen: number; idCuentaCobrarOrigen: number | null; monto: number; creadoPor?: string | null }
+  ): Promise<number> {
+    const creadoEn = new Date().toISOString();
+    const monto = redondearMonto(d.monto);
+    const id = Math.max(0, ...localSaldosFavor.map(s => s.id)) + 1;
+    localSaldosFavor.push({
+      id, idCompania: d.idCompania, idPaciente: d.idPaciente, origen: d.origen, idFacturaOrigen: d.idFacturaOrigen,
+      idCuentaCobrarOrigen: d.idCuentaCobrarOrigen, monto, saldoDisponible: monto, estado: "DISPONIBLE", creadoEn, creadoPor: d.creadoPor ?? null
+    });
+    return id;
+  }
+
+  // Efectos locales de anular: reponer existencias, anular la CxC (y dejar sus abonos como saldo a favor), marcar la factura y
   // soltar su consulta para que se pueda volver a facturar bien (id_consulta es UNIQUE: mientras la
   // factura anulada la conservara, esa consulta quedaba imposible de facturar de nuevo).
   //
   // El cambio a ANULADA es condicional (`estado <> 'ANULADA'`) y va primero: si otra anulación de la
   // misma factura ya entró, esta no repone existencias por segunda vez.
-  async function aplicarAnulacion(connection: any | null, factura: any, lineasARestituir: any[], motivo: string): Promise<void> {
+  async function aplicarAnulacion(connection: any | null, factura: any, lineasARestituir: any[], motivo: string, usuario: string = USUARIO_SISTEMA): Promise<void> {
     const yaAnulada = () => Object.assign(new Error("Esta factura ya fue anulada."), { status: 409 });
     if (connection) {
+      await fijarUsuarioAuditoria(connection, usuario);
       const [resultado] = await connection.query(
         "UPDATE facturas SET estado = 'ANULADA', motivoAnulacion = ?, id_consulta = NULL WHERE id_factura = ? AND estado <> 'ANULADA'",
         [motivo, factura.id]
       );
       if ((resultado as any).affectedRows === 0) throw yaAnulada();
-      // Si ya estaba PAGADA se deja intacta: el cobro ya ocurrió, es un hecho histórico.
-      await connection.query("UPDATE cuentas_cobrar SET estado = 'ANULADA' WHERE idFactura = ? AND estado = 'PENDIENTE'", [factura.id]);
+      // La cuenta por cobrar (pendiente o ya pagada) pasa a ANULADA con saldo 0. Los abonos siguen
+      // registrados —el dinero sí entró—, pero ya no tienen factura que cubrir: su suma queda como saldo
+      // a favor del cliente. Lo hace sp_cxc_anular_por_factura dentro de esta misma transacción.
+      await llamarProcedimiento(connection, "sp_cxc_anular_por_factura", [factura.idCompania, factura.id, usuario]);
     } else {
       const original = localFacturas.find(f => f.id === factura.id);
       if (original?.estado === "ANULADA") throw yaAnulada();
@@ -5843,8 +5957,15 @@ async function startServer() {
         original.motivoAnulacion = motivo;
         original.idConsulta = null;
       }
-      const cxc = localCuentasCobrar.find(c => c.idFactura === factura.id && c.estado === "PENDIENTE");
-      if (cxc) cxc.estado = "ANULADA";
+      const cxc = localCuentasCobrar.find(c => c.idFactura === factura.id && c.estado !== "ANULADA");
+      if (cxc) {
+        cxc.estado = "ANULADA";
+        cxc.saldoPendiente = 0;
+        const cobrado = saldoFavorPorAnulacion(localCxcPagos.filter(p => p.idCuentaCobrar === cxc.id));
+        if (cobrado > 0) {
+          await crearSaldoFavor(null, { idCompania: factura.idCompania, idPaciente: cxc.idPaciente, origen: "ANULACION", idFacturaOrigen: factura.id, idCuentaCobrarOrigen: cxc.id, monto: cobrado });
+        }
+      }
     }
     await moverStockPorNota(connection, factura.idCompania, lineasARestituir, 1, `Anulación ${factura.tipoDocumento === "04" ? "tiquete" : "factura"} ${factura.consecutivo}`, motivo);
   }
@@ -5934,6 +6055,8 @@ async function startServer() {
       if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
         return res.status(403).json({ error: "Solo un usuario Administrador puede anular facturas." });
       }
+      // Los efectos en cuentas por cobrar viven en procedimientos almacenados: sin ellos no se anula.
+      if (dbConnected && pool && !(await exigirProcedimientos(res))) return;
       const motivo = String(req.body.motivo || "").trim().slice(0, RAZON_MAX);
       if (!motivo) {
         return res.status(400).json({ error: "Indique el motivo de la anulación." });
@@ -6037,10 +6160,11 @@ async function startServer() {
         // Sin Nota de Crédito: el comprobante nunca fue válido ante Hacienda (o sus Notas de Crédito
         // parciales ya lo acreditaron completo). Solo los efectos locales.
         if (dbConnected && pool) {
+          const usuarioAnula = await nombreUsuarioSesion(session);
           const connection = await pool.getConnection();
           try {
             await connection.beginTransaction();
-            await aplicarAnulacion(connection, factura, lineasPorAcreditar, motivo);
+            await aplicarAnulacion(connection, factura, lineasPorAcreditar, motivo, usuarioAnula);
             await connection.commit();
           } catch (err) {
             await connection.rollback();
@@ -6228,39 +6352,39 @@ async function startServer() {
   // Ajuste de la CxC de una factura a crédito por una Nota (montos en colones, `delta` > 0 aumenta).
   // - Nota de Débito: suma al total y al saldo; una cuenta ya PAGADA vuelve a PENDIENTE (el
   //   paciente vuelve a deber), y si la factura nunca tuvo CxC se le crea una.
-  // - Nota de Crédito parcial: resta (sin bajar de 0); si el saldo llega a 0 queda PAGADA. Solo
-  //   sobre una cuenta PENDIENTE: si ya estaba pagada, lo acreditado es una devolución de dinero que
-  //   se hace fuera del sistema.
-  // Devuelve el saldo a favor del paciente: lo acreditado que excede lo que todavía debía.
-  async function ajustarCxcPorNota(connection: any | null, factura: any, delta: number): Promise<number> {
+  // - Nota de Crédito parcial: resta solo hasta el saldo (el total baja lo mismo, así nunca queda
+  //   por debajo de lo ya cobrado); si el saldo llega a 0 queda PAGADA. Si la cuenta ya estaba
+  //   pagada, todo lo acreditado es dinero del cliente.
+  // Devuelve el saldo a favor del cliente (lo acreditado que excede lo que todavía debía) y la
+  // cuenta por cobrar de la que sale. Con BD lo hacen sp_cxc_aplicar_debito_nota / sp_cxc_aplicar_credito_nota
+  // (el de crédito ya registra el saldo a favor, origen NOTA_CREDITO, a nombre de `idNota`); sin BD,
+  // quien llama lo registra en localSaldosFavor.
+  async function ajustarCxcPorNota(connection: any | null, factura: any, delta: number, idNota: number | null = null): Promise<{ saldoAFavor: number; idCuenta: number | null }> {
     const redondear = redondearMonto;
-    let cuenta: any;
+    const sinSaldo = { saldoAFavor: 0, idCuenta: null as number | null };
     if (connection) {
-      const [rows] = await connection.query("SELECT * FROM cuentas_cobrar WHERE idFactura = ? FOR UPDATE", [factura.id]);
-      cuenta = (rows as any[])[0];
-    } else {
-      cuenta = localCuentasCobrar.find(c => c.idFactura === factura.id);
+      await fijarUsuarioAuditoria(connection, USUARIO_SISTEMA);
+      if (delta > 0) {
+        await llamarProcedimiento(connection, "sp_cxc_aplicar_debito_nota", [factura.idCompania, factura.id, factura.idPaciente, factura.consecutivo, factura.plazoCredito ?? null, fechaCR(), delta, USUARIO_SISTEMA]);
+        return sinSaldo;
+      }
+      const r = primeraFila(await llamarProcedimiento(connection, "sp_cxc_aplicar_credito_nota", [factura.idCompania, factura.id, factura.idPaciente, idNota, -delta, USUARIO_SISTEMA]));
+      return { saldoAFavor: Number(r.saldoAFavor) || 0, idCuenta: r.idCuenta ?? null };
     }
+    const cuenta: any = localCuentasCobrar.find(c => c.idFactura === factura.id);
 
     if (!cuenta) {
-      if (delta <= 0) return 0;
+      if (delta <= 0) return sinSaldo;
       const fechaEmision = fechaCR();
       const nueva = {
         idCompania: factura.idCompania, idFactura: factura.id, facturaConsecutivo: factura.consecutivo, idPaciente: factura.idPaciente,
         fechaEmision, fechaVencimiento: sumarDiasCR(fechaEmision, factura.plazoCredito), plazoDias: factura.plazoCredito,
         montoTotal: redondear(delta), saldoPendiente: redondear(delta), estado: "PENDIENTE" as const, creadaEn: new Date().toISOString()
       };
-      if (connection) {
-        await connection.query(
-          "INSERT INTO cuentas_cobrar (idCompania, idFactura, facturaConsecutivo, idPaciente, fechaEmision, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, creadaEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE', ?)",
-          [nueva.idCompania, nueva.idFactura, nueva.facturaConsecutivo, nueva.idPaciente, nueva.fechaEmision, nueva.fechaVencimiento, nueva.plazoDias, nueva.montoTotal, nueva.saldoPendiente, nueva.creadaEn]
-        );
-      } else {
-        localCuentasCobrar.push({ id: Math.max(0, ...localCuentasCobrar.map(c => c.id), 0) + 1, ...nueva });
-      }
-      return 0;
+      localCuentasCobrar.push({ id: Math.max(0, ...localCuentasCobrar.map(c => c.id), 0) + 1, ...nueva });
+      return sinSaldo;
     }
-    if (cuenta.estado === "ANULADA") return 0;
+    if (cuenta.estado === "ANULADA") return sinSaldo;
 
     let montoTotal = Number(cuenta.montoTotal);
     let saldoPendiente = Number(cuenta.saldoPendiente);
@@ -6270,25 +6394,17 @@ async function startServer() {
       montoTotal = redondear(montoTotal + delta);
       saldoPendiente = redondear(saldoPendiente + delta);
       estado = "PENDIENTE";
-    } else if (estado === "PENDIENTE") {
-      saldoAFavor = Math.max(0, redondear(-delta - saldoPendiente));
-      montoTotal = Math.max(0, redondear(montoTotal + delta));
-      saldoPendiente = Math.max(0, redondear(saldoPendiente + delta));
-      if (saldoPendiente <= 0) estado = "PAGADA";
     } else {
-      // Cuenta ya PAGADA: todo lo acreditado es dinero que hay que devolverle al paciente.
-      return redondear(-delta);
+      ({ montoTotal, saldoPendiente, estado, saldoAFavor } = aplicarCreditoACuenta({ montoTotal, saldoPendiente, estado }, -delta));
     }
 
-    if (connection) {
-      await connection.query("UPDATE cuentas_cobrar SET montoTotal = ?, saldoPendiente = ?, estado = ? WHERE id = ?", [montoTotal, saldoPendiente, estado, cuenta.id]);
-    } else {
-      Object.assign(cuenta, { montoTotal, saldoPendiente, estado });
-    }
-    return saldoAFavor;
+    Object.assign(cuenta, { montoTotal, saldoPendiente, estado });
+    return { saldoAFavor, idCuenta: cuenta.id };
   }
 
-  const MARCA_SALDO_A_FAVOR = "Saldo a favor del paciente:";
+  // Nota informativa en la Nota de Crédito que generó un saldo a favor (el registro vive en
+  // saldos_favor_clientes). estadoTrasConsulta la conserva cuando Hacienda acepta la nota.
+  const MARCA_SALDO_A_FAVOR = "Saldo a favor del paciente:"; // se conserva el texto: hay notas ya guardadas con esta marca
 
   // Mueve existencias de las líneas ARTICULO de una Nota: `signo` +1 repone (Nota de Crédito), −1
   // descuenta (Nota de Débito, que es una entrega adicional). También la usa la anulación.
@@ -6324,6 +6440,7 @@ async function startServer() {
       if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
         return res.status(403).json({ error: "Solo un usuario Administrador puede emitir Notas de Crédito." });
       }
+      if (dbConnected && pool && !(await exigirProcedimientos(res))) return;
       if (req.body.modoPrueba === true) return res.status(400).json({ error: MENSAJE_SIN_MODO_PRUEBA });
       const motivo = String(req.body.motivo || "").trim().slice(0, RAZON_MAX);
       if (!motivo) return res.status(400).json({ error: "Indique el motivo de la Nota de Crédito." });
@@ -6391,6 +6508,7 @@ async function startServer() {
       if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
         return res.status(403).json({ error: "Solo un usuario Administrador puede emitir Notas de Débito." });
       }
+      if (dbConnected && pool && !(await exigirProcedimientos(res))) return;
       if (req.body.modoPrueba === true) return res.status(400).json({ error: MENSAJE_SIN_MODO_PRUEBA });
       const motivo = String(req.body.motivo || "").trim().slice(0, RAZON_MAX);
       if (!motivo) return res.status(400).json({ error: "Indique el motivo de la Nota de Débito." });
@@ -6711,13 +6829,25 @@ async function startServer() {
                correo_enviado = 0, correo_reclamado_en = NULL, correo_error = NULL WHERE id_factura = ?`,
             [tipoNuevo, clave, consecutivo, fechaTexto, xmlFirmado, JSON.stringify(medios), lease, id]
           );
-          await connection.query("UPDATE cuentas_cobrar SET facturaConsecutivo = ? WHERE idFactura = ?", [consecutivo, id]);
+          // La cuenta por cobrar sigue a la factura: nuevo consecutivo y, con la fecha nueva, el mismo plazo en días.
+          const [filasCxc] = await connection.query("SELECT id, plazoDias FROM cuentas_cobrar WHERE idFactura = ? FOR UPDATE", [id]);
+          const cuentaCxc = (filasCxc as any[])[0];
+          if (cuentaCxc) {
+            const emisionCxc = fechaTexto.split("T")[0];
+            await connection.query(
+              "UPDATE cuentas_cobrar SET facturaConsecutivo = ?, fechaEmision = ?, fechaVencimiento = ? WHERE id = ?",
+              [consecutivo, emisionCxc, sumarDiasCR(emisionCxc, Number(cuentaCxc.plazoDias)), cuentaCxc.id]
+            );
+          }
         } else {
           const local: any = localFacturas.find(f => f.id === id);
           local.historialRechazos = [...(local.historialRechazos || []), { tipoDocumento: tipoOriginal, clave: doc.clave, consecutivo: doc.consecutivo, fechaEmision: doc.fechaEmision, mensajeError: doc.mensajeError ?? null, reemplazadaEn: new Date().toISOString(), reemplazadaPor: session.userId }];
           Object.assign(local, { tipoDocumento: tipoNuevo, clave, consecutivo, fechaEmision: fechaTexto, xmlFirmado, respuestaHacienda: null, estado: "PENDIENTE", mensajeError: null, mediosPago: medios, haciendaIntentos: 0, haciendaConsultas: 0, haciendaPostRealizado: false, haciendaUltimoPost: null, haciendaOrigenLegado: false, haciendaProximoIntento: null, haciendaErrorDetalle: null, haciendaProcesandoHasta: lease, correoEnviado: 0, correoError: null });
           const cxc = localCuentasCobrar.find(c => c.idFactura === id);
-          if (cxc) cxc.facturaConsecutivo = consecutivo;
+          if (cxc) {
+            const emisionCxc = fechaTexto.split("T")[0];
+            Object.assign(cxc, { facturaConsecutivo: consecutivo, fechaEmision: emisionCxc, fechaVencimiento: sumarDiasCR(emisionCxc, cxc.plazoDias) });
+          }
         }
       };
       try {
@@ -6922,46 +7052,33 @@ async function startServer() {
       const idCuentaCobrar = parseInt(req.params.id);
       const session = sessionOf(req);
       const monto = parseFloat(req.body.monto);
-      const medioPago = String(req.body.medioPago || "01");
+      const medioPago = String(req.body.medioPago || "").trim();
       const referencia = req.body.referencia ? String(req.body.referencia).slice(0, 150) : null;
       if (!Number.isFinite(monto) || monto <= 0) {
         return res.status(400).json({ error: "El monto del abono debe ser mayor a cero." });
       }
+      // El medio de pago es obligatorio y sale del catálogo de Hacienda (hacienda_catalogos), no de una lista fija.
+      if (!codigoEnCatalogo(await catalogosHacienda(), "MEDIO_PAGO", medioPago)) {
+        return res.status(400).json({ error: "Indique un medio de pago válido del catálogo de Hacienda." });
+      }
+      const hoy = fechaCR();
+      const fecha = req.body.fecha == null || req.body.fecha === "" ? hoy : String(req.body.fecha).trim();
+      const errorFecha = errorFechaMovimiento(fecha, hoy);
+      if (errorFecha) return res.status(400).json({ error: `Fecha del abono: ${errorFecha}` });
+      const registradoPor = await nombreUsuarioSesion(session);
 
       if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
         const connection = await pool.getConnection();
         try {
           await connection.beginTransaction();
-          const [rows] = await connection.query("SELECT * FROM cuentas_cobrar WHERE id = ? AND idCompania = ? FOR UPDATE", [idCuentaCobrar, session.idCompania]);
-          const cuenta = (rows as any[])[0];
-          if (!cuenta) {
-            await connection.rollback();
-            return res.status(404).json({ error: "Cuenta por cobrar no encontrada." });
-          }
-          if (cuenta.estado !== "PENDIENTE") {
-            await connection.rollback();
-            return res.status(400).json({ error: `Esta cuenta ya está ${cuenta.estado === "PAGADA" ? "pagada" : "anulada"}.` });
-          }
-          if (monto > parseFloat(cuenta.saldoPendiente)) {
-            await connection.rollback();
-            return res.status(400).json({ error: `El abono (₡${monto}) no puede superar el saldo pendiente (₡${cuenta.saldoPendiente}).` });
-          }
-
-          const nuevoSaldo = Math.round((parseFloat(cuenta.saldoPendiente) - monto) * 100000) / 100000;
-          const nuevoEstado = nuevoSaldo <= 0 ? "PAGADA" : "PENDIENTE";
-          const fecha = fechaCR();
-
-          await connection.query("UPDATE cuentas_cobrar SET saldoPendiente = ?, estado = ? WHERE id = ?", [nuevoSaldo, nuevoEstado, idCuentaCobrar]);
-          const [result] = await connection.query(
-            "INSERT INTO cxc_pagos (idCompania, idCuentaCobrar, fecha, monto, medioPago, referencia, registradoPor, creadoEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [session.idCompania, idCuentaCobrar, fecha, monto, medioPago, referencia, null, new Date().toISOString()]
-          );
-
+          await fijarUsuarioAuditoria(connection, registradoPor);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_cxc_registrar_pago", [session.idCompania, idCuentaCobrar, monto, medioPago, referencia, fecha, hoy, registradoPor]));
           await connection.commit();
-          res.json({ id: idCuentaCobrar, saldoPendiente: nuevoSaldo, estado: nuevoEstado, pago: { id: (result as any).insertId, fecha, monto, medioPago, referencia } });
+          res.json({ id: r.id, saldoPendiente: r.saldoPendiente, estado: r.estado, pago: { id: r.idPago, fecha: r.fecha, monto: r.monto, medioPago: r.medioPago, referencia: r.referencia, registradoPor: r.registradoPor } });
         } catch (err) {
-          await connection.rollback();
-          throw err;
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
         } finally {
           connection.release();
         }
@@ -6971,25 +7088,211 @@ async function startServer() {
         if (cuenta.estado !== "PENDIENTE") {
           return res.status(400).json({ error: `Esta cuenta ya está ${cuenta.estado === "PAGADA" ? "pagada" : "anulada"}.` });
         }
-        if (monto > cuenta.saldoPendiente) {
-          return res.status(400).json({ error: `El abono (₡${monto}) no puede superar el saldo pendiente (₡${cuenta.saldoPendiente}).` });
-        }
-        cuenta.saldoPendiente = Math.round((cuenta.saldoPendiente - monto) * 100000) / 100000;
+        const errorDesde = errorFechaMovimiento(fecha, hoy, fechaYmd(cuenta.fechaEmision));
+        if (errorDesde) return res.status(400).json({ error: `Fecha del abono: ${errorDesde}` });
+        const montoNormalizado = normalizarMontoAbono(monto, cuenta.saldoPendiente);
+        if (typeof montoNormalizado !== "number") return res.status(400).json({ error: montoNormalizado.error });
+        cuenta.saldoPendiente = redondearMonto(cuenta.saldoPendiente - montoNormalizado);
         cuenta.estado = cuenta.saldoPendiente <= 0 ? "PAGADA" : "PENDIENTE";
-        const fecha = fechaCR();
         const pago: PagoCuentaCobrar = {
           id: Math.max(0, ...localCxcPagos.map(p => p.id)) + 1,
           idCompania: session.idCompania,
           idCuentaCobrar,
           fecha,
-          monto,
+          monto: montoNormalizado,
           medioPago,
           referencia,
-          registradoPor: null,
+          registradoPor,
           creadoEn: new Date().toISOString()
         };
         localCxcPagos.push(pago);
         res.json({ id: idCuentaCobrar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado, pago });
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // --- Saldo a favor de los clientes ---
+  // Crédito real del cliente: nace al anular una factura con abonos o con una Nota de Crédito que
+  // supera lo que debía (ver aplicarAnulacion / aplicarEfectosNota). Se aplica a otra factura
+  // pendiente del mismo cliente o se devuelve; ambas operaciones son solo del Administrador.
+
+  function exigirAdministradorSaldoFavor(req: any, res: any, accion: string): boolean {
+    const session = sessionOf(req);
+    if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
+      res.status(403).json({ error: `Solo un Administrador puede ${accion}.` });
+      return false;
+    }
+    return true;
+  }
+
+  app.get("/api/saldos-favor", requireAuth, async (req, res) => {
+    try {
+      const idCompania = sessionOf(req).idCompania;
+      if (dbConnected && pool) {
+        const [saldos] = await pool.query(
+          `SELECT s.*, p.nombreCompleto AS clienteNombre, f.consecutivo AS consecutivoOrigen
+           FROM saldos_favor_clientes s
+           LEFT JOIN pacientes p ON p.id_paciente = s.idPaciente AND p.idCompania = s.idCompania
+           LEFT JOIN facturas f ON f.id_factura = s.idFacturaOrigen AND f.idCompania = s.idCompania
+           WHERE s.idCompania = ? ORDER BY s.id DESC`,
+          [idCompania]
+        );
+        const [movs] = await pool.query("SELECT * FROM saldos_favor_movimientos WHERE idCompania = ? ORDER BY id ASC", [idCompania]);
+        const porSaldo = new Map<number, any[]>();
+        for (const m of movs as any[]) {
+          if (!porSaldo.has(m.idSaldoFavor)) porSaldo.set(m.idSaldoFavor, []);
+          porSaldo.get(m.idSaldoFavor)!.push({ ...m, monto: Number(m.monto) });
+        }
+        res.json((saldos as any[]).map(s => ({ ...s, monto: Number(s.monto), saldoDisponible: Number(s.saldoDisponible), movimientos: porSaldo.get(s.id) || [] })));
+      } else {
+        res.json(localSaldosFavor
+          .filter(s => s.idCompania === idCompania)
+          .sort((a, b) => b.id - a.id)
+          .map(s => ({
+            ...s,
+            clienteNombre: localPatients.find(p => p.id === s.idPaciente && p.idCompania === idCompania)?.nombreCompleto ?? null,
+            consecutivoOrigen: (localFacturas.find(f => f.id === s.idFacturaOrigen && f.idCompania === idCompania) as any)?.consecutivo ?? null,
+            movimientos: localSaldosFavorMov.filter(m => m.idSaldoFavor === s.id)
+          })));
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Aplica (parte de) un saldo a favor como abono de una cuenta por cobrar PENDIENTE del mismo cliente.
+  app.post("/api/saldos-favor/:id/aplicar", requireAuth, async (req, res) => {
+    try {
+      if (!exigirAdministradorSaldoFavor(req, res, "aplicar saldos a favor")) return;
+      const session = sessionOf(req);
+      const idSaldo = parseInt(req.params.id);
+      const idCuentaCobrar = parseInt(req.body.idCuentaCobrar);
+      const monto = parseFloat(req.body.monto);
+      if (!Number.isInteger(idSaldo) || !Number.isInteger(idCuentaCobrar)) {
+        return res.status(400).json({ error: "Indique la cuenta por cobrar a la que se aplica el saldo a favor." });
+      }
+      if (!Number.isFinite(monto) || monto <= 0) {
+        return res.status(400).json({ error: "El monto a aplicar debe ser mayor a cero." });
+      }
+      // Medio de pago con que queda registrado el abono: parámetro del sistema, validado contra el catálogo.
+      const medioPago = await parametroRequerido("cxc_medio_pago_saldo_favor");
+      if (!codigoEnCatalogo(await catalogosHacienda(), "MEDIO_PAGO", medioPago)) {
+        throw new ParametroFaltanteError(`El parámetro «cxc_medio_pago_saldo_favor» (${medioPago}) no es un medio de pago del catálogo de Hacienda.`);
+      }
+      const referencia = `Saldo a favor #${idSaldo}`;
+      const fecha = fechaCR();
+      const registradoPor = await nombreUsuarioSesion(session);
+      const ahora = new Date().toISOString();
+
+      if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await fijarUsuarioAuditoria(connection, registradoPor);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_saldo_favor_aplicar", [session.idCompania, idSaldo, idCuentaCobrar, monto, fecha, registradoPor]));
+          await connection.commit();
+          res.json({
+            id: r.idSaldo, saldoDisponible: r.saldoDisponible, estado: r.estadoSaldo,
+            cuenta: { id: r.idCuenta, saldoPendiente: r.saldoPendiente, estado: r.estadoCuenta },
+            pago: { id: r.idPago, fecha: r.fecha, monto: r.monto, medioPago: r.medioPago, referencia: r.referencia, registradoPor: r.registradoPor },
+            movimiento: { id: r.idMovimiento, tipo: "APLICACION", monto: r.monto, fecha: r.fecha, idCuentaCobrar: r.idCuenta, idPagoCxc: r.idPago }
+          });
+        } catch (err) {
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
+        } finally {
+          connection.release();
+        }
+      } else {
+        const saldo = localSaldosFavor.find(s => s.id === idSaldo && s.idCompania === session.idCompania);
+        if (!saldo) return res.status(404).json({ error: "Saldo a favor no encontrado." });
+        if (saldo.estado !== "DISPONIBLE") return res.status(400).json({ error: `Este saldo a favor ya está ${saldo.estado === "AGOTADO" ? "agotado" : "revertido"}.` });
+        const cuenta = localCuentasCobrar.find(c => c.id === idCuentaCobrar && c.idCompania === session.idCompania);
+        if (!cuenta) return res.status(404).json({ error: "Cuenta por cobrar no encontrada." });
+        if (cuenta.estado !== "PENDIENTE") return res.status(400).json({ error: `Esta cuenta ya está ${cuenta.estado === "PAGADA" ? "pagada" : "anulada"}.` });
+        if (cuenta.idPaciente !== saldo.idPaciente) return res.status(400).json({ error: "El saldo a favor solo se puede aplicar a facturas del mismo cliente." });
+        const aplicado = montoAplicacionSaldoFavor(monto, saldo.saldoDisponible, cuenta.saldoPendiente);
+        if (typeof aplicado !== "number") return res.status(400).json({ error: aplicado.error });
+        cuenta.saldoPendiente = redondearMonto(cuenta.saldoPendiente - aplicado);
+        cuenta.estado = cuenta.saldoPendiente <= 0 ? "PAGADA" : "PENDIENTE";
+        saldo.saldoDisponible = redondearMonto(saldo.saldoDisponible - aplicado);
+        saldo.estado = estadoSaldoFavor(saldo.saldoDisponible);
+        const pago: PagoCuentaCobrar = {
+          id: Math.max(0, ...localCxcPagos.map(p => p.id)) + 1, idCompania: session.idCompania, idCuentaCobrar,
+          fecha, monto: aplicado, medioPago, referencia, registradoPor, creadoEn: ahora
+        };
+        localCxcPagos.push(pago);
+        const movimiento: MovimientoSaldoFavor = {
+          id: Math.max(0, ...localSaldosFavorMov.map(m => m.id)) + 1, idCompania: session.idCompania, idSaldoFavor: idSaldo, tipo: "APLICACION",
+          monto: aplicado, fecha, idCuentaCobrar, idPagoCxc: pago.id, medioPago, referencia, registradoPor, creadoEn: ahora
+        };
+        localSaldosFavorMov.push(movimiento);
+        res.json({ id: idSaldo, saldoDisponible: saldo.saldoDisponible, estado: saldo.estado, cuenta: { id: idCuentaCobrar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado }, pago, movimiento });
+      }
+    } catch (err: any) {
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
+    }
+  });
+
+  // Devuelve (parte de) un saldo a favor al cliente fuera del sistema (efectivo, transferencia...):
+  // solo se deja registrado cuánto, cómo y cuándo.
+  app.post("/api/saldos-favor/:id/devolver", requireAuth, async (req, res) => {
+    try {
+      if (!exigirAdministradorSaldoFavor(req, res, "registrar devoluciones de saldo a favor")) return;
+      const session = sessionOf(req);
+      const idSaldo = parseInt(req.params.id);
+      const monto = parseFloat(req.body.monto);
+      const medioPago = String(req.body.medioPago || "").trim();
+      const referencia = req.body.referencia ? String(req.body.referencia).trim().slice(0, 150) : null;
+      if (!Number.isInteger(idSaldo)) return res.status(400).json({ error: "Saldo a favor inválido." });
+      if (!Number.isFinite(monto) || monto <= 0) {
+        return res.status(400).json({ error: "El monto a devolver debe ser mayor a cero." });
+      }
+      if (!codigoEnCatalogo(await catalogosHacienda(), "MEDIO_PAGO", medioPago)) {
+        return res.status(400).json({ error: "Indique un medio de pago válido del catálogo de Hacienda." });
+      }
+      const hoy = fechaCR();
+      const fecha = req.body.fecha == null || req.body.fecha === "" ? hoy : String(req.body.fecha).trim();
+      const errorFecha = errorFechaMovimiento(fecha, hoy);
+      if (errorFecha) return res.status(400).json({ error: `Fecha de la devolución: ${errorFecha}` });
+      const registradoPor = await nombreUsuarioSesion(session);
+      const ahora = new Date().toISOString();
+
+      if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await fijarUsuarioAuditoria(connection, registradoPor);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_saldo_favor_devolver", [session.idCompania, idSaldo, monto, medioPago, referencia, fecha, hoy, registradoPor]));
+          await connection.commit();
+          res.json({
+            id: r.idSaldo, saldoDisponible: r.saldoDisponible, estado: r.estadoSaldo,
+            movimiento: { id: r.idMovimiento, tipo: "DEVOLUCION", monto: r.monto, fecha: r.fecha, medioPago: r.medioPago, referencia: r.referencia, registradoPor: r.registradoPor }
+          });
+        } catch (err) {
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
+        } finally {
+          connection.release();
+        }
+      } else {
+        const saldo = localSaldosFavor.find(s => s.id === idSaldo && s.idCompania === session.idCompania);
+        if (!saldo) return res.status(404).json({ error: "Saldo a favor no encontrado." });
+        if (saldo.estado !== "DISPONIBLE") return res.status(400).json({ error: `Este saldo a favor ya está ${saldo.estado === "AGOTADO" ? "agotado" : "revertido"}.` });
+        const devuelto = montoDevolucionSaldoFavor(monto, saldo.saldoDisponible);
+        if (typeof devuelto !== "number") return res.status(400).json({ error: devuelto.error });
+        saldo.saldoDisponible = redondearMonto(saldo.saldoDisponible - devuelto);
+        saldo.estado = estadoSaldoFavor(saldo.saldoDisponible);
+        const movimiento: MovimientoSaldoFavor = {
+          id: Math.max(0, ...localSaldosFavorMov.map(m => m.id)) + 1, idCompania: session.idCompania, idSaldoFavor: idSaldo, tipo: "DEVOLUCION",
+          monto: devuelto, fecha, idCuentaCobrar: null, idPagoCxc: null, medioPago, referencia, registradoPor, creadoEn: ahora
+        };
+        localSaldosFavorMov.push(movimiento);
+        res.json({ id: idSaldo, saldoDisponible: saldo.saldoDisponible, estado: saldo.estado, movimiento });
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -7068,16 +7371,24 @@ async function startServer() {
           if (!pagosPorCuenta.has(p.idCuentaPagar)) pagosPorCuenta.set(p.idCuentaPagar, []);
           pagosPorCuenta.get(p.idCuentaPagar)!.push(p);
         }
-        const lineasPorCuenta = await fetchLineasPorCuentaPagar((cuentas as any[]).map(c => c.id));
+        const idsCuentas = (cuentas as any[]).map(c => c.id);
+        const lineasPorCuenta = await fetchLineasPorCuentaPagar(idsCuentas);
+        const notasPorCuenta = await fetchNotasCreditoPorCuenta(idsCuentas);
         res.json((cuentas as any[]).map(c => ({
-          ...c,
+          ...cuentaPagarDeFila(c),
           lineas: lineasPorCuenta.get(c.id) || [],
-          pagos: pagosPorCuenta.get(c.id) || []
+          pagos: (pagosPorCuenta.get(c.id) || []).map(pagoCxpDeFila),
+          notasCredito: notasPorCuenta.get(c.id) || []
         })));
       } else {
         res.json(localCuentasPagar
           .filter(c => c.idCompania === idCompania)
-          .map(c => ({ ...c, pagos: localCxpPagos.filter(p => p.idCuentaPagar === c.id) })));
+          .map(c => ({
+            ...c,
+            claveComprobante: c.claveComprobante ?? null,
+            pagos: localCxpPagos.filter(p => p.idCuentaPagar === c.id).map(p => ({ ...p, anulado: !!p.anulado })),
+            notasCredito: localCxpNotasCredito.filter(n => n.idCuentaPagar === c.id)
+          })));
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -7100,10 +7411,169 @@ async function startServer() {
     return localCompanies.find(c => c.id === idCompania)?.plazoCreditoProveedoresDias ?? null;
   }
 
+  // Las operaciones que crean, pagan o anulan cuentas por pagar son solo del Administrador.
+  // Responde 403 y devuelve false si no lo es.
+  function exigirAdministradorCxp(req: express.Request, res: express.Response, accion: string): boolean {
+    const session = sessionOf(req);
+    if (session.rol !== "Administrador" && !isSaasAdmin(session)) {
+      res.status(403).json({ error: `Solo un Administrador puede ${accion}.` });
+      return false;
+    }
+    return true;
+  }
+
+  // Nombre con el que queda registrado quién hizo la operación (registradoPor / anuladaPor).
+  async function nombreUsuarioSesion(session: SessionPayload): Promise<string> {
+    const u = await fetchUserById(session.userId);
+    return String(u?.nombre || u?.usuario || `Usuario ${session.userId}`).slice(0, 100);
+  }
+
+  // ¿La fecha cae en un período del D-104 (mes) o del D-101 (año) ya cerrado? Devuelve el mensaje
+  // que explica la consecuencia, o null si está abierto.
+  async function periodoFiscalCerrado(idCompania: number, fecha: string): Promise<string | null> {
+    const periodoMes = fecha.slice(0, 7);
+    const periodoAnio = fecha.slice(0, 4);
+    let tipoCerrado: "D104" | "D101" | null = null;
+    if (dbConnected && pool) {
+      const [rows] = await pool.query(
+        "SELECT tipo FROM cierres_fiscales WHERE idCompania = ? AND ((tipo = 'D104' AND periodo = ?) OR (tipo = 'D101' AND periodo = ?))",
+        [idCompania, periodoMes, periodoAnio]
+      );
+      const tipos = (rows as any[]).map(r => r.tipo);
+      tipoCerrado = tipos.includes("D104") ? "D104" : tipos.includes("D101") ? "D101" : null;
+    } else {
+      const cierres = localCierresFiscales.filter(c => c.idCompania === idCompania && ((c.tipo === "D104" && c.periodo === periodoMes) || (c.tipo === "D101" && c.periodo === periodoAnio)));
+      tipoCerrado = cierres.some(c => c.tipo === "D104") ? "D104" : cierres.some(c => c.tipo === "D101") ? "D101" : null;
+    }
+    if (!tipoCerrado) return null;
+    return mensajePeriodoCerrado(tipoCerrado, tipoCerrado === "D104" ? periodoMes : periodoAnio);
+  }
+
+  // Guarda de período cerrado: sin confirmación responde 409 {requiereConfirmacion} y devuelve true
+  // (el llamador debe terminar); con confirmación agrega el texto a `avisos` y devuelve false.
+  async function bloqueaPeriodoCerrado(res: express.Response, idCompania: number, fecha: string, confirmado: boolean, avisos: string[]): Promise<boolean> {
+    const mensaje = await periodoFiscalCerrado(idCompania, fecha);
+    if (!mensaje) return false;
+    if (!confirmado) {
+      res.status(409).json({ error: mensaje, requiereConfirmacion: "PERIODO_CERRADO" });
+      return true;
+    }
+    avisos.push(mensaje);
+    return false;
+  }
+
+  // Categorías de activos depreciables (activos_categorias); sin BD, las del modo demostración.
+  async function leerCategoriasActivo(): Promise<CategoriaActivo[]> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT id, nombre, tasaDepreciacionAnual, activo, orden FROM activos_categorias ORDER BY orden, id");
+      return (rows as any[]).map(r => ({ id: r.id, nombre: String(r.nombre), tasaDepreciacionAnual: Number(r.tasaDepreciacionAnual), activo: !!r.activo, orden: Number(r.orden) || 0 }));
+    }
+    return [...localActivosCategorias].sort((a, b) => a.orden - b.orden || a.id - b.id);
+  }
+
+  app.get("/api/activos-categorias", requireAuth, async (_req, res) => {
+    try {
+      res.json(await leerCategoriasActivo());
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Clasificar (o dejar de clasificar) una compra como bien de capital cambia el D-101 de su año y de
+  // los años en que se depreciaría. Si alguno de esos D-101 ya está cerrado exige confirmación, igual
+  // que bloqueaPeriodoCerrado.
+  async function bloqueaDepreciacionCerrada(res: express.Response, idCompania: number, anioDesde: number, confirmado: boolean, avisos: string[]): Promise<boolean> {
+    let periodo: string | null = null;
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT MIN(periodo) AS periodo FROM cierres_fiscales WHERE idCompania = ? AND tipo = 'D101' AND periodo >= ?", [idCompania, String(anioDesde)]);
+      periodo = (rows as any[])[0]?.periodo ?? null;
+    } else {
+      periodo = localCierresFiscales
+        .filter(c => c.idCompania === idCompania && c.tipo === "D101" && Number(c.periodo) >= anioDesde)
+        .map(c => c.periodo).sort()[0] ?? null;
+    }
+    if (!periodo) return false;
+    const mensaje = `Este bien de capital afecta el D-101 del ${periodo}, que ya está cerrado. Si continúa, esa declaración quedará desactualizada y habrá que rectificarla con su contador.`;
+    if (!confirmado) {
+      res.status(409).json({ error: mensaje, requiereConfirmacion: "PERIODO_CERRADO" });
+      return true;
+    }
+    avisos.push(mensaje);
+    return false;
+  }
+
+  // Clasifica una cuenta por pagar (manual o importada) como bien de capital o quita la clasificación.
+  app.post("/api/cxp/:id/clasificacion", requireAuth, async (req, res) => {
+    try {
+      if (!exigirAdministradorCxp(req, res, "clasificar cuentas por pagar como bienes de capital")) return;
+      const idCompania = sessionOf(req).idCompania;
+      const idCuentaPagar = parseInt(req.params.id);
+      const body = req.body || {};
+      const avisos: string[] = [];
+
+      if (dbConnected && pool) {
+        // Con BD: validación (categoría, fecha, cuenta anulada) y período cerrado los hace sp_cxp_clasificar_bien.
+        if (!(await exigirProcedimientos(res))) return;
+        const usuario = await nombreUsuarioSesion(sessionOf(req));
+        const idCategoria = Number(body.idCategoriaActivo);
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await fijarUsuarioAuditoria(connection, usuario);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_cxp_clasificar_bien", [
+            idCompania, idCuentaPagar, body.esBienCapital ? 1 : 0, Number.isInteger(idCategoria) ? idCategoria : null,
+            body.fechaInicioUso == null ? null : String(body.fechaInicioUso).trim(), body.confirmarPeriodoCerrado === true ? 1 : 0, usuario
+          ]));
+          await connection.commit();
+          if (r.periodoDepreciacionCerrado) avisos.push(mensajeDePeriodoCerrado("BIEN", r.periodoDepreciacionCerrado));
+        } catch (err) {
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
+          return;
+        } finally {
+          connection.release();
+        }
+        return res.json({ ...(await fetchCuentaPagarCompleta(idCompania, idCuentaPagar)), avisos });
+      }
+
+      const cuenta = await fetchCuentaPagarCompleta(idCompania, idCuentaPagar);
+      if (!cuenta) return res.status(404).json({ error: "Cuenta por pagar no encontrada." });
+      if (cuenta.estado === "ANULADA") return res.status(400).json({ error: "Una cuenta anulada no se puede clasificar." });
+
+      const fechaRegistro = fechaYmd(cuenta.fechaRegistro);
+      const clasificacion = validarClasificacionBienCapital(body, fechaRegistro, await leerCategoriasActivo());
+      if ("error" in clasificacion) return res.status(400).json({ error: clasificacion.error });
+
+      // Primer año del D-101 que cambia: el de la compra o el de inicio de uso (antes o después de editar).
+      const fechasAfectadas = [fechaRegistro, clasificacion.fechaInicioUso, cuenta.esBienCapital ? cuenta.fechaInicioUso : null].filter((f): f is string => !!f);
+      const anioDesde = Number(fechasAfectadas.sort()[0].slice(0, 4));
+      if (await bloqueaDepreciacionCerrada(res, idCompania, anioDesde, body.confirmarPeriodoCerrado === true, avisos)) return;
+
+      const local = localCuentasPagar.find(c => c.id === idCuentaPagar && c.idCompania === idCompania);
+      if (local) {
+        local.esBienCapital = clasificacion.esBienCapital;
+        local.idCategoriaActivo = clasificacion.idCategoriaActivo;
+        local.fechaInicioUso = clasificacion.fechaInicioUso;
+      }
+      res.json({ ...(await fetchCuentaPagarCompleta(idCompania, idCuentaPagar)), avisos });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Motivo obligatorio de una anulación (5 a 255 caracteres). Devuelve el texto o el error.
+  function validarMotivoAnulacion(valor: unknown): { motivo: string } | { error: string } {
+    const motivo = String(valor ?? "").trim();
+    if (motivo.length < 5 || motivo.length > 255) return { error: "Indique el motivo de la anulación (entre 5 y 255 caracteres)." };
+    return { motivo };
+  }
+
   app.post("/api/cxp", requireAuth, async (req, res) => {
     try {
+      if (!exigirAdministradorCxp(req, res, "registrar cuentas por pagar")) return;
       const body = req.body;
       const idCompania = sessionOf(req).idCompania;
+      const avisos: string[] = [];
       const idProveedor = parseInt(body.idProveedor);
       const esServicio = !!body.esServicio;
       // 0 = compra de contado (antes `|| 30` la convertía en 30 días de crédito)
@@ -7111,11 +7581,44 @@ async function startServer() {
       if (!(Number.isInteger(plazoDias) && (plazoDias as number) >= 0)) {
         return res.status(400).json({ error: "Indique el plazo de crédito en días (0 si es de contado)." });
       }
-      const numeroFacturaProveedor = body.numeroFacturaProveedor ? String(body.numeroFacturaProveedor).slice(0, 100) : null;
       const notas = body.notas ? String(body.notas).slice(0, 255) : null;
       const ivaAcreditable = body.ivaAcreditable != null ? parseFloat(body.ivaAcreditable) : 0;
       if (!Number.isFinite(ivaAcreditable) || ivaAcreditable < 0) {
         return res.status(400).json({ error: "El IVA acreditable debe ser un monto válido (0 o mayor)." });
+      }
+
+      // Clave de 50 dígitos del comprobante electrónico (opcional): fija la fecha de la factura, el
+      // consecutivo y de quién es; sin ella no hay crédito fiscal.
+      const hoy = fechaCR();
+      let claveInfo: Extract<ReturnType<typeof analizarClaveComprobante>, { ok: true }> | null = null;
+      let claveComprobante: string | null = null;
+      const claveTexto = body.claveComprobante == null ? "" : String(body.claveComprobante).trim();
+      if (claveTexto) {
+        if (!/^\d+$/.test(claveTexto)) return res.status(400).json({ error: "La clave del comprobante debe contener solo dígitos." });
+        const analisis = analizarClaveComprobante(claveTexto);
+        if ("error" in analisis) return res.status(400).json({ error: analisis.error });
+        claveInfo = analisis;
+        claveComprobante = claveTexto;
+      }
+
+      const fechaFacturaTexto = body.fechaFactura == null ? "" : String(body.fechaFactura).trim();
+      if (fechaFacturaTexto) {
+        const errorFecha = validarFechaNoFutura(fechaFacturaTexto, hoy);
+        if (errorFecha) return res.status(400).json({ error: `Fecha de la factura: ${errorFecha}` });
+        if (claveInfo && claveInfo.fecha !== fechaFacturaTexto) {
+          return res.status(400).json({ error: `La fecha de la factura (${fechaFacturaTexto}) no coincide con la fecha que contiene la clave del comprobante (${claveInfo.fecha}).` });
+        }
+      }
+      // Es la fecha fiscal de la compra (D-104/D-101); creadaEn conserva el momento real del registro.
+      const fechaRegistro = fechaFacturaTexto || claveInfo?.fecha || hoy;
+      const errorFechaClave = validarFechaNoFutura(fechaRegistro, hoy);
+      if (errorFechaClave) return res.status(400).json({ error: `Fecha de la factura: ${errorFechaClave}` });
+      const numeroFacturaProveedor = body.numeroFacturaProveedor
+        ? String(body.numeroFacturaProveedor).slice(0, 100)
+        : (claveInfo?.consecutivo ?? null);
+
+      if (ivaAcreditable > 0 && claveInfo?.tipoDocumento !== "01") {
+        return res.status(400).json({ error: "El IVA acreditable (crédito fiscal) solo se puede registrar con la clave de 50 dígitos de la factura electrónica del proveedor. Sin ella, registre la compra sin IVA acreditable (su IVA queda como parte del costo)." });
       }
 
       let proveedor: Proveedor | undefined;
@@ -7126,8 +7629,20 @@ async function startServer() {
         proveedor = localProveedores.find(p => p.id === idProveedor && p.idCompania === idCompania);
       }
       if (!proveedor) return res.status(404).json({ error: "Proveedor no encontrado." });
+      if (claveInfo && !claveEsDelProveedor(claveInfo, proveedor.identificacion)) {
+        return res.status(400).json({ error: `La clave del comprobante fue emitida por la cédula ${claveInfo.cedulaEmisor}, que no es la del proveedor seleccionado (${proveedor.identificacion}).` });
+      }
 
-      const fechaRegistro = fechaCR();
+      // Bien de capital (activo depreciable): categoría válida y fecha de inicio de uso.
+      const clasificacion = validarClasificacionBienCapital(body, fechaRegistro, body.esBienCapital ? await leerCategoriasActivo() : []);
+      if ("error" in clasificacion) return res.status(400).json({ error: clasificacion.error });
+
+      if (await bloqueaPeriodoCerrado(res, idCompania, fechaRegistro, body.confirmarPeriodoCerrado === true, avisos)) return;
+      if (clasificacion.esBienCapital) {
+        // La depreciación llega a los D-101 de los años siguientes: si alguno ya se cerró, pide confirmación.
+        const primerAnio = Number([fechaRegistro, clasificacion.fechaInicioUso!].sort()[0].slice(0, 4));
+        if (await bloqueaDepreciacionCerrada(res, idCompania, primerAnio, body.confirmarPeriodoCerrado === true, avisos)) return;
+      }
       const fechaVencimiento = sumarDiasCR(fechaRegistro, plazoDias);
 
       let lineasFinal: Array<{ idServicio: number; nombre: string; cantidad: number; costoUnitario: number }> = [];
@@ -7160,23 +7675,14 @@ async function startServer() {
         // una compra importada desde XML, cuyo total es el TotalComprobante. Antes la deuda quedaba
         // sin el IVA, y el D-101 (que deduce montoTotal − ivaAcreditable) no podía cuadrar.
         montoTotal = Math.round((montoTotal + ivaAcreditable) * 100000) / 100000;
-
-        if (!dbConnected || !pool) {
-          for (const l of lineasBody) {
-            const idServicio = parseInt(l.idServicio as any);
-            const cantidad = parseFloat(l.cantidad as any);
-            const costoUnitario = parseFloat(l.costoUnitario as any);
-            const servicio = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania);
-            if (!servicio) return res.status(400).json({ error: `Artículo ${idServicio} no encontrado.` });
-            if (servicio.tipo !== "ARTICULO") return res.status(400).json({ error: `"${servicio.nombre}" es un servicio, no un artículo.` });
-            servicio.stock = (servicio.stock || 0) + cantidad;
-            servicio.costoUnitario = costoUnitario;
-            lineasFinal.push({ idServicio, nombre: servicio.nombre, cantidad, costoUnitario });
-          }
+        if (!(montoTotal > 0)) {
+          return res.status(400).json({ error: "El monto total de la compra debe ser mayor a cero." });
         }
       }
 
       const creadaEn = new Date().toISOString();
+      const mensajeCuentaDuplicada = (porClave: boolean, total: number) =>
+        `${porClave ? `La factura con la clave ${claveComprobante}` : `La factura ${numeroFacturaProveedor} de ${proveedor!.nombre}`} ya está registrada como cuenta por pagar (₡${Number(total).toLocaleString("es-CR")}). No se registró de nuevo para no duplicar la deuda ni el inventario.`;
 
       if (dbConnected && pool) {
         // Existencias, movimientos de inventario, la cuenta por pagar y sus renglones van todos
@@ -7186,6 +7692,32 @@ async function startServer() {
         const connection = await pool.getConnection();
         try {
           await connection.beginTransaction();
+
+          // Duplicados: la misma clave, o el mismo número de factura del mismo proveedor, en una
+          // cuenta que no esté anulada. Se bloquea primero la fila del proveedor y las lecturas son
+          // FOR UPDATE (en REPEATABLE READ una lectura normal no vería lo que otra transacción acaba
+          // de confirmar), igual que en la importación de XML.
+          await connection.query("SELECT id FROM proveedores WHERE id = ? FOR UPDATE", [idProveedor]);
+          if (claveComprobante) {
+            const [dupClave] = await connection.query(
+              "SELECT montoTotal FROM cuentas_pagar WHERE idCompania = ? AND claveComprobante = ? AND estado != 'ANULADA' LIMIT 1 FOR UPDATE",
+              [idCompania, claveComprobante]
+            );
+            if ((dupClave as any[]).length > 0) {
+              await connection.rollback();
+              return res.status(409).json({ error: mensajeCuentaDuplicada(true, (dupClave as any[])[0].montoTotal) });
+            }
+          }
+          if (numeroFacturaProveedor) {
+            const [dupNumero] = await connection.query(
+              "SELECT montoTotal FROM cuentas_pagar WHERE idCompania = ? AND idProveedor = ? AND numeroFacturaProveedor = ? AND estado != 'ANULADA' LIMIT 1 FOR UPDATE",
+              [idCompania, idProveedor, numeroFacturaProveedor]
+            );
+            if ((dupNumero as any[]).length > 0) {
+              await connection.rollback();
+              return res.status(409).json({ error: mensajeCuentaDuplicada(false, (dupNumero as any[])[0].montoTotal) });
+            }
+          }
 
           for (const l of lineasBody) {
             const idServicio = parseInt(l.idServicio as any);
@@ -7211,19 +7743,16 @@ async function startServer() {
           }
 
           const [result] = await connection.query(
-            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE', ?, ?, ?)",
-            [idCompania, idProveedor, numeroFacturaProveedor, esServicio ? 1 : 0, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, montoTotal, ivaAcreditable, notas, creadaEn]
+            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn, esBienCapital, idCategoriaActivo, fechaInicioUso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE', ?, ?, ?, ?, ?, ?)",
+            [idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio ? 1 : 0, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, montoTotal, ivaAcreditable, notas, creadaEn, clasificacion.esBienCapital ? 1 : 0, clasificacion.idCategoriaActivo, clasificacion.fechaInicioUso]
           );
           const idCuentaPagar = (result as any).insertId;
           await guardarLineasCuentaPagar(connection, idCuentaPagar, lineasFinal);
 
           await connection.commit();
 
-          res.json({
-            id: idCuentaPagar, idCompania, idProveedor, numeroFacturaProveedor, esServicio, lineas: lineasFinal,
-            fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente: montoTotal, estado: "PENDIENTE", ivaAcreditable, notas,
-            creadaEn, pagos: []
-          });
+          const completa = await fetchCuentaPagarCompleta(idCompania, idCuentaPagar);
+          res.json({ ...completa, avisos });
         } catch (err) {
           await connection.rollback();
           throw err;
@@ -7231,14 +7760,32 @@ async function startServer() {
           connection.release();
         }
       } else {
+        // Primero se valida todo (duplicados y artículos) y solo después se mueve el stock.
+        const dupLocal = localCuentasPagar.find(c => c.idCompania === idCompania && c.estado !== "ANULADA" &&
+          ((claveComprobante && c.claveComprobante === claveComprobante) || (numeroFacturaProveedor && c.idProveedor === idProveedor && c.numeroFacturaProveedor === numeroFacturaProveedor)));
+        if (dupLocal) return res.status(409).json({ error: mensajeCuentaDuplicada(!!claveComprobante && dupLocal.claveComprobante === claveComprobante, dupLocal.montoTotal) });
+        const articulosLocales: Array<{ servicio: Servicio; cantidad: number; costoUnitario: number }> = [];
+        for (const l of lineasBody) {
+          const idServicio = parseInt(l.idServicio as any);
+          const servicio = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania);
+          if (!servicio) return res.status(400).json({ error: `Artículo ${idServicio} no encontrado.` });
+          if (servicio.tipo !== "ARTICULO") return res.status(400).json({ error: `"${servicio.nombre}" es un servicio, no un artículo.` });
+          articulosLocales.push({ servicio, cantidad: parseFloat(l.cantidad as any), costoUnitario: parseFloat(l.costoUnitario as any) });
+        }
+        for (const a of articulosLocales) {
+          a.servicio.stock = (a.servicio.stock || 0) + a.cantidad;
+          a.servicio.costoUnitario = a.costoUnitario;
+          lineasFinal.push({ idServicio: a.servicio.id, nombre: a.servicio.nombre, cantidad: a.cantidad, costoUnitario: a.costoUnitario });
+        }
         const nueva: any = {
           id: Math.max(0, ...localCuentasPagar.map(c => c.id), 0) + 1,
-          idCompania, idProveedor, numeroFacturaProveedor, esServicio, lineas: lineasFinal,
+          idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, lineas: lineasFinal,
           fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente: montoTotal, estado: "PENDIENTE", ivaAcreditable, notas,
+          esBienCapital: clasificacion.esBienCapital, idCategoriaActivo: clasificacion.idCategoriaActivo, fechaInicioUso: clasificacion.fechaInicioUso,
           creadaEn: new Date().toISOString()
         };
         localCuentasPagar.push(nueva);
-        res.json({ ...nueva, pagos: [] });
+        res.json({ ...(await fetchCuentaPagarCompleta(idCompania, nueva.id)), avisos });
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -7247,49 +7794,37 @@ async function startServer() {
 
   app.post("/api/cxp/:id/pagos", requireAuth, async (req, res) => {
     try {
+      if (!exigirAdministradorCxp(req, res, "registrar pagos a proveedores")) return;
       const idCuentaPagar = parseInt(req.params.id);
       const session = sessionOf(req);
       const monto = parseFloat(req.body.monto);
-      const medioPago = String(req.body.medioPago || "03");
+      const medioPago = String(req.body.medioPago || "").trim();
       const referencia = req.body.referencia ? String(req.body.referencia).slice(0, 150) : null;
       if (!Number.isFinite(monto) || monto <= 0) {
         return res.status(400).json({ error: "El monto del abono debe ser mayor a cero." });
       }
+      // El medio de pago es obligatorio y sale del catálogo de Hacienda (hacienda_catalogos), no de una lista fija.
+      if (!codigoEnCatalogo(await catalogosHacienda(), "MEDIO_PAGO", medioPago)) {
+        return res.status(400).json({ error: "Indique un medio de pago válido del catálogo de Hacienda." });
+      }
+      const hoy = fechaCR();
+      const fecha = req.body.fecha == null || req.body.fecha === "" ? hoy : String(req.body.fecha).trim();
+      const errorFecha = validarFechaNoFutura(fecha, hoy);
+      if (errorFecha) return res.status(400).json({ error: `Fecha del pago: ${errorFecha}` });
+      const registradoPor = await nombreUsuarioSesion(session);
 
       if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
         const connection = await pool.getConnection();
         try {
           await connection.beginTransaction();
-          const [rows] = await connection.query("SELECT * FROM cuentas_pagar WHERE id = ? AND idCompania = ? FOR UPDATE", [idCuentaPagar, session.idCompania]);
-          const cuenta = (rows as any[])[0];
-          if (!cuenta) {
-            await connection.rollback();
-            return res.status(404).json({ error: "Cuenta por pagar no encontrada." });
-          }
-          if (cuenta.estado !== "PENDIENTE") {
-            await connection.rollback();
-            return res.status(400).json({ error: `Esta cuenta ya está ${cuenta.estado === "PAGADA" ? "pagada" : "anulada"}.` });
-          }
-          if (monto > parseFloat(cuenta.saldoPendiente)) {
-            await connection.rollback();
-            return res.status(400).json({ error: `El abono (₡${monto}) no puede superar el saldo pendiente (₡${cuenta.saldoPendiente}).` });
-          }
-
-          const nuevoSaldo = Math.round((parseFloat(cuenta.saldoPendiente) - monto) * 100000) / 100000;
-          const nuevoEstado = nuevoSaldo <= 0 ? "PAGADA" : "PENDIENTE";
-          const fecha = fechaCR();
-
-          await connection.query("UPDATE cuentas_pagar SET saldoPendiente = ?, estado = ? WHERE id = ?", [nuevoSaldo, nuevoEstado, idCuentaPagar]);
-          const [result] = await connection.query(
-            "INSERT INTO cxp_pagos (idCompania, idCuentaPagar, fecha, monto, medioPago, referencia, registradoPor, creadoEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [session.idCompania, idCuentaPagar, fecha, monto, medioPago, referencia, null, new Date().toISOString()]
-          );
-
+          await fijarUsuarioAuditoria(connection, registradoPor);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_cxp_registrar_pago", [session.idCompania, idCuentaPagar, monto, medioPago, referencia, fecha, hoy, registradoPor]));
           await connection.commit();
-          res.json({ id: idCuentaPagar, saldoPendiente: nuevoSaldo, estado: nuevoEstado, pago: { id: (result as any).insertId, fecha, monto, medioPago, referencia } });
+          res.json({ id: r.id, saldoPendiente: r.saldoPendiente, estado: r.estado, pago: { id: r.idPago, fecha: r.fecha, monto: r.monto, medioPago: r.medioPago, referencia: r.referencia, registradoPor: r.registradoPor } });
         } catch (err) {
-          await connection.rollback();
-          throw err;
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
         } finally {
           connection.release();
         }
@@ -7299,25 +7834,148 @@ async function startServer() {
         if (cuenta.estado !== "PENDIENTE") {
           return res.status(400).json({ error: `Esta cuenta ya está ${cuenta.estado === "PAGADA" ? "pagada" : "anulada"}.` });
         }
-        if (monto > cuenta.saldoPendiente) {
-          return res.status(400).json({ error: `El abono (₡${monto}) no puede superar el saldo pendiente (₡${cuenta.saldoPendiente}).` });
+        if (fecha < fechaYmd(cuenta.fechaRegistro)) {
+          return res.status(400).json({ error: `La fecha del pago no puede ser anterior a la fecha de la factura (${fechaYmd(cuenta.fechaRegistro)}).` });
         }
-        cuenta.saldoPendiente = Math.round((cuenta.saldoPendiente - monto) * 100000) / 100000;
+        const montoNormalizado = normalizarMontoAbono(monto, cuenta.saldoPendiente);
+        if (typeof montoNormalizado !== "number") return res.status(400).json({ error: montoNormalizado.error });
+        cuenta.saldoPendiente = redondearMonto(cuenta.saldoPendiente - montoNormalizado);
         cuenta.estado = cuenta.saldoPendiente <= 0 ? "PAGADA" : "PENDIENTE";
-        const fecha = fechaCR();
         const pago: PagoCuentaPagar = {
           id: Math.max(0, ...localCxpPagos.map(p => p.id), 0) + 1,
           idCompania: session.idCompania,
           idCuentaPagar,
           fecha,
-          monto,
+          monto: montoNormalizado,
           medioPago,
           referencia,
-          registradoPor: null,
-          creadoEn: new Date().toISOString()
+          registradoPor,
+          creadoEn: new Date().toISOString(),
+          anulado: false
         };
         localCxpPagos.push(pago);
         res.json({ id: idCuentaPagar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado, pago });
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Anula una cuenta por pagar completa: devuelve del inventario lo que la compra ingresó (si no
+  // alcanza el stock actual, no se anula), revierte sus abonos y la deja en saldo 0. Si la fecha de la
+  // factura cae en un D-104/D-101 ya cerrado exige confirmación (body.confirmarPeriodoCerrado).
+  app.post("/api/cxp/:id/anular", requireAuth, async (req, res) => {
+    try {
+      if (!exigirAdministradorCxp(req, res, "anular cuentas por pagar")) return;
+      const session = sessionOf(req);
+      const idCuentaPagar = parseInt(req.params.id);
+      const validado = validarMotivoAnulacion(req.body?.motivo);
+      if ("error" in validado) return res.status(400).json({ error: validado.error });
+      const { motivo } = validado;
+      const confirmado = req.body?.confirmarPeriodoCerrado === true;
+      const avisos: string[] = [];
+      const anuladaPor = await nombreUsuarioSesion(session);
+      const anuladaEn = new Date().toISOString();
+      const motivoPagos = `Anulación de la cuenta: ${motivo}`.slice(0, 255);
+      const mensajeNoAnulable = "Esta cuenta tiene notas de crédito del proveedor aplicadas y no se puede anular desde el sistema. Comuníquese con soporte o con su contador.";
+
+      if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await fijarUsuarioAuditoria(connection, anuladaPor);
+          const r = primeraFila(await llamarProcedimiento(connection, "sp_cxp_anular", [session.idCompania, idCuentaPagar, motivo, confirmado ? 1 : 0, anuladaPor]));
+          await connection.commit();
+          if (r.periodoCerradoTipo) avisos.push(mensajeDePeriodoCerrado(r.periodoCerradoTipo, r.periodoCerradoPeriodo));
+          if (Number(r.bandejaRestaurada) > 0) {
+            avisos.push("El comprobante volvió a la bandeja de correo como Pendiente para que pueda importarlo de nuevo.");
+          }
+        } catch (err) {
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err, {
+            NC_APLICADAS: mensajeNoAnulable,
+            STOCK: a => `No se puede anular: del artículo «${a[0]}» hay ${Number(a[1])} en existencia y esta compra ingresó ${Number(a[2])}. Parte ya se vendió o se descontó; ajuste primero el inventario.`
+          });
+          return;
+        } finally {
+          connection.release();
+        }
+      } else {
+        const cuenta = localCuentasPagar.find(c => c.id === idCuentaPagar && c.idCompania === session.idCompania);
+        if (!cuenta) return res.status(404).json({ error: "Cuenta por pagar no encontrada." });
+        if (cuenta.estado === "ANULADA") return res.status(400).json({ error: "Esta cuenta ya está anulada." });
+        if (localCxpNotasCredito.some(n => n.idCuentaPagar === idCuentaPagar)) return res.status(400).json({ error: mensajeNoAnulable });
+        if (await bloqueaPeriodoCerrado(res, session.idCompania, cuenta.fechaRegistro, confirmado, avisos)) return;
+        // Se valida todo el inventario antes de tocar nada.
+        const aDevolver: Array<{ servicio: Servicio; cantidad: number; nombre: string }> = [];
+        for (const l of cuenta.lineas || []) {
+          const servicio = localServicios.find(s => s.id === l.idServicio && s.idCompania === session.idCompania);
+          const stockActual = Number(servicio?.stock) || 0;
+          if (!servicio || stockActual < l.cantidad) {
+            return res.status(409).json({ error: `No se puede anular: del artículo «${l.nombre}» hay ${stockActual} en existencia y esta compra ingresó ${l.cantidad}. Parte ya se vendió o se descontó; ajuste primero el inventario.` });
+          }
+          aDevolver.push({ servicio, cantidad: l.cantidad, nombre: l.nombre });
+        }
+        for (const d of aDevolver) d.servicio.stock = (d.servicio.stock || 0) - d.cantidad;
+        for (const p of localCxpPagos) {
+          if (p.idCuentaPagar === idCuentaPagar && !p.anulado) {
+            p.anulado = true; p.anuladoEn = anuladaEn; p.anuladoPor = anuladaPor; p.motivoAnulacion = motivoPagos;
+          }
+        }
+        cuenta.estado = "ANULADA";
+        cuenta.saldoPendiente = 0;
+        cuenta.anuladaEn = anuladaEn;
+        cuenta.anuladaPor = anuladaPor;
+        cuenta.motivoAnulacion = motivo;
+      }
+      res.json({ ...(await fetchCuentaPagarCompleta(session.idCompania, idCuentaPagar)), avisos });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Revierte un abono: deja de contar, el saldo de la cuenta sube lo que se había pagado y la cuenta
+  // vuelve a PENDIENTE. El abono no se borra (queda con quién, cuándo y por qué lo anuló).
+  app.post("/api/cxp/:id/pagos/:idPago/anular", requireAuth, async (req, res) => {
+    try {
+      if (!exigirAdministradorCxp(req, res, "anular pagos a proveedores")) return;
+      const session = sessionOf(req);
+      const idCuentaPagar = parseInt(req.params.id);
+      const idPago = parseInt(req.params.idPago);
+      const validado = validarMotivoAnulacion(req.body?.motivo);
+      if ("error" in validado) return res.status(400).json({ error: validado.error });
+      const { motivo } = validado;
+      const anuladoPor = await nombreUsuarioSesion(session);
+      const anuladoEn = new Date().toISOString();
+
+      if (dbConnected && pool) {
+        if (!(await exigirProcedimientos(res))) return;
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await fijarUsuarioAuditoria(connection, anuladoPor);
+          const conjuntos = await llamarProcedimiento(connection, "sp_cxp_anular_pago", [session.idCompania, idCuentaPagar, idPago, motivo, anuladoPor]);
+          await connection.commit();
+          const cuenta = primeraFila(conjuntos, 0);
+          res.json({ id: cuenta.id, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado, pago: pagoCxpDeFila(primeraFila(conjuntos, 1)) });
+        } catch (err) {
+          await connection.rollback().catch(() => {});
+          responderErrorProcedimiento(res, err);
+        } finally {
+          connection.release();
+        }
+      } else {
+        const cuenta = localCuentasPagar.find(c => c.id === idCuentaPagar && c.idCompania === session.idCompania);
+        if (!cuenta) return res.status(404).json({ error: "Cuenta por pagar no encontrada." });
+        if (cuenta.estado === "ANULADA") return res.status(400).json({ error: "La cuenta está anulada: sus pagos ya quedaron anulados con ella." });
+        const pago = localCxpPagos.find(p => p.id === idPago && p.idCuentaPagar === idCuentaPagar && p.idCompania === session.idCompania);
+        if (!pago) return res.status(404).json({ error: "Pago no encontrado en esta cuenta." });
+        if (pago.anulado) return res.status(400).json({ error: "Ese pago ya está anulado." });
+        pago.anulado = true; pago.anuladoEn = anuladoEn; pago.anuladoPor = anuladoPor; pago.motivoAnulacion = motivo;
+        cuenta.saldoPendiente = redondearMonto(cuenta.saldoPendiente + pago.monto);
+        cuenta.estado = "PENDIENTE";
+        res.json({ id: idCuentaPagar, saldoPendiente: cuenta.saldoPendiente, estado: "PENDIENTE", pago });
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -7336,15 +7994,30 @@ async function startServer() {
   app.post("/api/cxp/importar-xml", requireAuth, async (req, res) => {
     try {
       const idCompania = sessionOf(req).idCompania;
+      if (!exigirAdministradorCxp(req, res, "importar facturas de proveedores")) return;
       const xmlTexto = String(req.body.xmlTexto || "");
-      const alimentaInventario = !!req.body.alimentaInventario;
       if (!xmlTexto.trim()) return res.status(400).json({ error: "No se recibió contenido de XML." });
+      // El mismo techo que la bandeja de correo: un comprobante pesa unos KB, no megas.
+      if (Buffer.byteLength(xmlTexto, "utf8") > MAX_XML_BYTES) {
+        return res.status(413).json({ error: `El archivo XML es demasiado grande (máximo ${MAX_XML_BYTES / (1024 * 1024)} MB). Un comprobante electrónico pesa unos pocos KB.` });
+      }
 
       let parsed;
       try {
         parsed = parsearFacturaProveedorXML(xmlTexto);
       } catch (err: any) {
         return res.status(400).json({ error: err.message || "No se pudo leer el archivo XML." });
+      }
+      const esNotaCredito = parsed.tipoComprobante === "03";
+      // Una nota de crédito solo rebaja una cuenta ya registrada: no mueve inventario.
+      const alimentaInventario = !!req.body.alimentaInventario && !esNotaCredito;
+      const avisos: string[] = [];
+      const confirmaPeriodoCerrado = req.body.confirmarPeriodoCerrado === true;
+      // Comprobante de la bandeja de correo: se marca IMPORTADA en la MISMA transacción que crea la cuenta.
+      let idFacturaCorreo: number | null = null;
+      if (req.body.idFacturaCorreo != null && req.body.idFacturaCorreo !== "") {
+        idFacturaCorreo = parseInt(req.body.idFacturaCorreo);
+        if (!Number.isInteger(idFacturaCorreo) || idFacturaCorreo <= 0) return res.status(400).json({ error: "El identificador del comprobante de la bandeja no es válido." });
       }
 
       const redondear = redondearMonto;
@@ -7358,6 +8031,7 @@ async function startServer() {
       }));
       const numeroFacturaProveedor = (parsed.numeroFacturaProv || "").slice(0, 100) || null;
       const fechaRegistro = parsed.fechaEmision ? parsed.fechaEmision.slice(0, 10) : fechaCR();
+      if (!esFechaYmdReal(fechaRegistro)) return res.status(400).json({ error: "El XML trae una fecha de emisión inválida." });
       const esContado = parsed.condicionVenta === "01";
       // Si el XML de crédito no trae <PlazoCredito>, se usa el plazo de proveedores de la empresa.
       const plazoDias = esContado ? 0 : Math.max(1, parsed.plazoDias || (await plazoProveedoresEmpresa(idCompania)) || 1);
@@ -7368,12 +8042,24 @@ async function startServer() {
       // D-101 lo deduce entero, porque deduce montoTotal − ivaAcreditable).
       const empresa = await fetchCompanyById(idCompania);
       const cedulaEmpresa = empresa ? limpiarIdentificacion(empresa.identificacion) : "";
+      // Un comprobante CON receptor que no es esta empresa no es una compra suya: no se importa nada.
+      if (parsed.receptorIdentificacion && !mismaIdentificacion(parsed.receptorIdentificacion, cedulaEmpresa)) {
+        return res.status(400).json({ error: `El comprobante está emitido a nombre de la cédula ${parsed.receptorIdentificacion}, no de esta empresa (${cedulaEmpresa || "sin cédula configurada"}). No se importó.` });
+      }
+      // Sin receptor (queda el tiquete y la factura que no lo trae) se importa, pero sin crédito fiscal.
       const motivoSinCredito = parsed.tipoComprobante === "04"
         ? "es un Tiquete Electrónico"
-        : parsed.receptorIdentificacion !== cedulaEmpresa
-          ? `la factura está a nombre de ${parsed.receptorIdentificacion ? `la cédula ${parsed.receptorIdentificacion}` : "nadie (sin receptor)"}, no de la empresa`
+        : !parsed.receptorIdentificacion
+          ? "la factura está a nombre de nadie (sin receptor), no de la empresa"
           : null;
-      const ivaAcreditable = motivoSinCredito ? 0 : redondear(lineasXml.reduce((sum, l) => sum + l.montoIva, 0));
+      const sumaIvaLineas = redondear(lineasXml.reduce((sum, l) => sum + l.montoIva, 0));
+      const ivaAcreditable = motivoSinCredito ? 0 : sumaIvaLineas;
+      // Cruce contra el total de impuestos del resumen (que también incluye impuestos que no son IVA):
+      // se conserva la suma de las líneas, pero se avisa de la diferencia para que se revise.
+      if (parsed.totalImpuesto != null && Math.abs(sumaIvaLineas - parsed.totalImpuesto) > 1) {
+        avisos.push(`El IVA de las líneas (₡${sumaIvaLineas.toLocaleString("es-CR")}) no coincide con el total de impuestos del comprobante (₡${parsed.totalImpuesto.toLocaleString("es-CR")}). Se usó la suma de las líneas; revise el crédito fiscal.`);
+      }
+      const claveComprobante = parsed.clave;
       const avisoCreditoFiscal = motivoSinCredito ? `Sin crédito fiscal: ${motivoSinCredito}. Su IVA queda como parte del costo.` : null;
       const notas = [
         parsed.moneda !== "CRC" ? `Importada desde XML (${parsed.moneda}, tipo de cambio ${parsed.tipoCambio})` : "Importada desde XML",
@@ -7400,6 +8086,99 @@ async function startServer() {
       const costoDe = (linea: typeof lineasXml[number]) => redondear(linea.subtotal / linea.cantidad);
       const normalizarNombre = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
 
+      // Comprobante de la bandeja de correo: debe ser de esta empresa y seguir PENDIENTE. Se lee con
+      // FOR UPDATE dentro de la transacción de la importación, y se marca IMPORTADA en ella misma.
+      const validarFacturaCorreo = async (connection: any): Promise<{ status: number; error: string } | null> => {
+        if (idFacturaCorreo == null) return null;
+        const [filas] = await connection.query("SELECT estado FROM facturas_proveedor_correo WHERE id = ? AND idCompania = ? FOR UPDATE", [idFacturaCorreo, idCompania]);
+        const fila = (filas as any[])[0];
+        if (!fila) return { status: 404, error: "El comprobante no existe en la bandeja." };
+        if (fila.estado !== "PENDIENTE") return { status: 409, error: "Ese comprobante ya había sido procesado." };
+        return null;
+      };
+      const marcarFacturaCorreoImportada = async (connection: any, idCuentaPagar: number): Promise<void> => {
+        if (idFacturaCorreo == null) return;
+        await connection.query(
+          "UPDATE facturas_proveedor_correo SET estado = 'IMPORTADA', idCuentaPagar = ?, motivoDescarte = NULL, procesadoEn = ? WHERE id = ? AND idCompania = ?",
+          [idCuentaPagar, new Date().toISOString(), idFacturaCorreo, idCompania]
+        );
+      };
+
+      // --- Nota de crédito del proveedor: rebaja una cuenta por pagar ya registrada ---
+      if (esNotaCredito) {
+        if (!claveComprobante) return res.status(400).json({ error: "La nota de crédito no trae una clave válida de 50 dígitos." });
+        // Con BD el período cerrado lo exige el procedimiento (sp_cxp_aplicar_nota_credito).
+        if (!(dbConnected && pool) && await bloqueaPeriodoCerrado(res, idCompania, fechaRegistro, confirmaPeriodoCerrado, avisos)) return;
+        const numeroReferencia = parsed.referencia!.numero;
+        const claveReferencia = analizarClaveComprobante(numeroReferencia);
+        const consecutivoOriginal = claveReferencia.ok ? claveReferencia.consecutivo : numeroReferencia;
+        const montoNota = redondear(parsed.montoTotal);
+        const mensajeSinProveedor = `El proveedor ${parsed.proveedor.nombre} (${parsed.proveedor.identificacion}) no está registrado. Registre primero la factura original ${consecutivoOriginal}.`;
+        const mensajeSinFactura = `Registre primero la factura original ${consecutivoOriginal}: la nota de crédito la rebaja y no está registrada como cuenta por pagar.`;
+        const mensajeNotaDuplicada = `La nota de crédito ${parsed.numeroFacturaProv || claveComprobante} ya está registrada. No se aplicó de nuevo.`;
+        const mensajeFacturaAnulada = "La factura original está anulada: no se puede aplicarle una nota de crédito.";
+        const mensajeOtroProveedor = "La factura original pertenece a otro proveedor distinto del emisor de la nota de crédito.";
+        let idCuentaNc = 0;
+        let proveedorNc: Proveedor | undefined;
+        const avisosNota = (aplicada: { saldoAFavor: number }) => {
+          avisos.push("Si la nota corresponde a mercadería devuelta, ajuste el inventario: la nota de crédito no lo modifica.");
+          if (aplicada.saldoAFavor > 0) avisos.push(`La nota supera el saldo pendiente: ₡${aplicada.saldoAFavor.toLocaleString("es-CR")} ya se habían pagado al proveedor y quedan como saldo a favor.`);
+        };
+
+        if (dbConnected && pool) {
+          if (!(await exigirProcedimientos(res))) return;
+          const usuarioNc = await nombreUsuarioSesion(sessionOf(req));
+          const connection = await pool.getConnection();
+          try {
+            await connection.beginTransaction();
+            await fijarUsuarioAuditoria(connection, usuarioNc);
+            const r = primeraFila(await llamarProcedimiento(connection, "sp_cxp_aplicar_nota_credito", [
+              idCompania, idFacturaCorreo, parsed.proveedor.identificacion, numeroReferencia, consecutivoOriginal, claveComprobante,
+              numeroFacturaProveedor, fechaRegistro, montoNota, sumaIvaLineas, confirmaPeriodoCerrado ? 1 : 0, usuarioNc
+            ]));
+            await connection.commit();
+            idCuentaNc = r.idCuentaPagar;
+            if (r.periodoCerradoTipo) avisos.push(mensajeDePeriodoCerrado(r.periodoCerradoTipo, r.periodoCerradoPeriodo));
+            avisosNota({ saldoAFavor: Number(r.saldoAFavor) });
+            const [provRows] = await connection.query("SELECT * FROM proveedores WHERE id = ? AND idCompania = ?", [r.idProveedor, idCompania]);
+            proveedorNc = (provRows as Proveedor[])[0];
+          } catch (err: any) {
+            await connection.rollback().catch(() => {});
+            if (err.code === "ER_DUP_ENTRY") return res.status(409).json({ error: mensajeNotaDuplicada });
+            responderErrorProcedimiento(res, err, { SIN_PROVEEDOR: mensajeSinProveedor, SIN_FACTURA: mensajeSinFactura, NOTA_DUPLICADA: mensajeNotaDuplicada });
+            return;
+          } finally {
+            connection.release();
+          }
+        } else {
+          proveedorNc = localProveedores.find(p => p.idCompania === idCompania && esDelProveedor(p));
+          if (!proveedorNc) return res.status(400).json({ error: mensajeSinProveedor });
+          const delCompania = localCuentasPagar.filter(c => c.idCompania === idCompania);
+          const preferirVigente = (a: typeof delCompania[number][]) => a.find(c => c.estado !== "ANULADA") ?? a[0];
+          const cuenta = preferirVigente(delCompania.filter(c => c.claveComprobante === numeroReferencia))
+            ?? preferirVigente(delCompania.filter(c => c.idProveedor === proveedorNc!.id && c.numeroFacturaProveedor === consecutivoOriginal));
+          if (!cuenta) return res.status(404).json({ error: mensajeSinFactura });
+          if (cuenta.idProveedor !== proveedorNc.id) return res.status(400).json({ error: mensajeOtroProveedor });
+          if (cuenta.estado === "ANULADA") return res.status(400).json({ error: mensajeFacturaAnulada });
+          if (localCxpNotasCredito.some(n => n.idCompania === idCompania && n.claveComprobante === claveComprobante)) return res.status(409).json({ error: mensajeNotaDuplicada });
+          const ivaNota = (cuenta.ivaAcreditable || 0) > 0 ? sumaIvaLineas : 0;
+          const aplicada = aplicarNotaCredito(cuenta.saldoPendiente, montoNota);
+          cuenta.saldoPendiente = aplicada.nuevoSaldo;
+          cuenta.estado = aplicada.nuevoSaldo <= 0 ? "PAGADA" : "PENDIENTE";
+          localCxpNotasCredito.push({
+            id: Math.max(0, ...localCxpNotasCredito.map(n => n.id), 0) + 1, idCompania, idCuentaPagar: cuenta.id, claveComprobante,
+            numeroComprobante: numeroFacturaProveedor, fecha: fechaRegistro, montoTotal: montoNota, ivaAcreditable: ivaNota,
+            montoAplicado: aplicada.montoAplicado, saldoAFavor: aplicada.saldoAFavor, creadaEn
+          });
+          idCuentaNc = cuenta.id;
+          avisosNota(aplicada);
+        }
+
+        const cxpNota = await fetchCuentaPagarCompleta(idCompania, idCuentaNc);
+        const notaCredito = cxpNota?.notasCredito?.find(n => n.claveComprobante === claveComprobante) ?? null;
+        return res.json({ tipo: "NOTA_CREDITO", cxp: cxpNota, notaCredito, proveedor: proveedorNc, avisos });
+      }
+
       // El artículo que corresponde a una línea del XML. Por código comercial primero; sin él, por
       // CABYS + misma descripción. Antes era solo por CABYS, que es la categoría tributaria y NO es
       // único por producto: dos artículos distintos con el mismo CABYS (dos medicamentos, dos tipos
@@ -7414,7 +8193,26 @@ async function startServer() {
         return articulos.find(a => a.codigoCabys === linea.codigoCabys && normalizarNombre(a.nombre || "") === normalizarNombre(linea.nombre));
       };
       const mensajeDuplicada = (proveedorNombre: string, total: number) =>
-        `La factura ${numeroFacturaProveedor} de ${proveedorNombre} ya está registrada como cuenta por pagar (₡${Number(total).toLocaleString("es-CR")}). No se importó de nuevo para no duplicar el inventario ni la deuda.`;
+        `La factura ${numeroFacturaProveedor || claveComprobante} de ${proveedorNombre} ya está registrada como cuenta por pagar (₡${Number(total).toLocaleString("es-CR")}). No se importó de nuevo para no duplicar el inventario ni la deuda.`;
+
+      // Una factura de contado nace ya pagada: el medio de pago es el del XML si está en el catálogo
+      // MEDIO_PAGO; si no, el primero del catálogo (por su orden), y se avisa cuál se asumió.
+      let medioPagoContado = "";
+      if (esContado) {
+        const catalogoMedios = await catalogosHacienda();
+        const mediosValidos = codigosDe(catalogoMedios, "MEDIO_PAGO");
+        if (parsed.medioPago && mediosValidos.includes(parsed.medioPago)) {
+          medioPagoContado = parsed.medioPago;
+        } else {
+          if (mediosValidos.length === 0) throw new ParametroFaltanteError("El catálogo MEDIO_PAGO de hacienda_catalogos está vacío.");
+          medioPagoContado = mediosValidos[0];
+          const descripcion = catalogoMedios.find(e => e.tipo === "MEDIO_PAGO" && e.codigo === medioPagoContado)?.descripcion ?? medioPagoContado;
+          avisos.push(`Compra de contado: ${parsed.medioPago ? `el medio de pago del XML (${parsed.medioPago}) no está en el catálogo` : "el XML no indica el medio de pago"}; se registró el pago con «${descripcion}» (${medioPagoContado}). Corríjalo si fue otro.`);
+        }
+      }
+      const registradoPorImportacion = esContado ? await nombreUsuarioSesion(sessionOf(req)) : null;
+
+      if (await bloqueaPeriodoCerrado(res, idCompania, fechaRegistro, confirmaPeriodoCerrado, avisos)) return;
 
       let proveedor: Proveedor | undefined;
       const lineasFinal: Array<{ idServicio: number; nombre: string; cantidad: number; costoUnitario: number }> = [];
@@ -7424,6 +8222,11 @@ async function startServer() {
         const connection = await pool.getConnection();
         try {
           await connection.beginTransaction();
+          const errorCorreo = await validarFacturaCorreo(connection);
+          if (errorCorreo) {
+            await connection.rollback();
+            return res.status(errorCorreo.status).json({ error: errorCorreo.error });
+          }
 
           // 1. Proveedor por identificación (dentro de esta empresa). Se bloquea su fila para que dos
           // importaciones simultáneas del mismo XML no pasen las dos el chequeo de duplicado.
@@ -7431,6 +8234,16 @@ async function startServer() {
           proveedor = (provRows as Proveedor[]).find(esDelProveedor);
           if (proveedor) {
             await connection.query("SELECT id FROM proveedores WHERE id = ? FOR UPDATE", [proveedor.id]);
+            if (claveComprobante) {
+              const [dupClave] = await connection.query(
+                "SELECT montoTotal FROM cuentas_pagar WHERE idCompania = ? AND claveComprobante = ? AND estado != 'ANULADA' LIMIT 1 FOR UPDATE",
+                [idCompania, claveComprobante]
+              );
+              if ((dupClave as any[]).length > 0) {
+                await connection.rollback();
+                return res.status(409).json({ error: mensajeDuplicada(proveedor.nombre, (dupClave as any[])[0].montoTotal) });
+              }
+            }
             // 2. ¿Ya está registrada? La misma factura puede llegar dos veces o haberse tecleado a
             // mano antes; importarla otra vez sumaría el stock, la deuda y el IVA acreditable de nuevo.
             // Lectura con FOR UPDATE a propósito: en REPEATABLE READ una lectura normal ve la foto
@@ -7490,27 +8303,22 @@ async function startServer() {
           // 4. La cuenta por pagar — ya Pagada si la venta fue de contado (para no perder el
           // historial de compras), Pendiente con el plazo indicado si fue a crédito.
           const [result] = await connection.query(
-            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, proveedor.id, numeroFacturaProveedor, alimentaInventario ? 0 : 1, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, esContado ? 0 : montoTotal, esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn]
+            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [idCompania, proveedor.id, numeroFacturaProveedor, claveComprobante, alimentaInventario ? 0 : 1, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, esContado ? 0 : montoTotal, esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn]
           );
           const idCuentaPagar = (result as any).insertId;
           await guardarLineasCuentaPagar(connection, idCuentaPagar, lineasFinal);
 
-          const pagos: PagoCuentaPagar[] = [];
           if (esContado) {
-            const [pagoResult] = await connection.query(
-              "INSERT INTO cxp_pagos (idCompania, idCuentaPagar, fecha, monto, medioPago, referencia, registradoPor, creadoEn) VALUES (?, ?, ?, ?, '01', NULL, NULL, ?)",
-              [idCompania, idCuentaPagar, fechaRegistro, montoTotal, creadaEn]
+            await connection.query(
+              "INSERT INTO cxp_pagos (idCompania, idCuentaPagar, fecha, monto, medioPago, referencia, registradoPor, creadoEn) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+              [idCompania, idCuentaPagar, fechaRegistro, montoTotal, medioPagoContado, registradoPorImportacion, creadaEn]
             );
-            pagos.push({ id: (pagoResult as any).insertId, idCompania, idCuentaPagar, fecha: fechaRegistro, monto: montoTotal, medioPago: "01", referencia: null, registradoPor: null, creadoEn: creadaEn });
           }
+          await marcarFacturaCorreoImportada(connection, idCuentaPagar);
           await connection.commit();
 
-          cxpCreada = {
-            id: idCuentaPagar, idCompania, idProveedor: proveedor.id, numeroFacturaProveedor, esServicio: !alimentaInventario, lineas: lineasFinal,
-            fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente: esContado ? 0 : montoTotal, estado: esContado ? "PAGADA" : "PENDIENTE",
-            ivaAcreditable, notas, creadaEn, pagos
-          };
+          cxpCreada = (await fetchCuentaPagarCompleta(idCompania, idCuentaPagar))!;
         } catch (err: any) {
           await connection.rollback();
           if (err.code === "ER_DUP_ENTRY") {
@@ -7522,8 +8330,10 @@ async function startServer() {
         }
       } else {
         proveedor = localProveedores.find(p => p.idCompania === idCompania && esDelProveedor(p));
-        if (proveedor && numeroFacturaProveedor) {
-          const dup = localCuentasPagar.find(c => c.idCompania === idCompania && c.idProveedor === proveedor!.id && c.numeroFacturaProveedor === numeroFacturaProveedor && c.estado !== "ANULADA");
+        if (proveedor) {
+          const dup = localCuentasPagar.find(c => c.idCompania === idCompania && c.estado !== "ANULADA" &&
+            ((claveComprobante && c.claveComprobante === claveComprobante) ||
+              (numeroFacturaProveedor && c.idProveedor === proveedor!.id && c.numeroFacturaProveedor === numeroFacturaProveedor)));
           if (dup) return res.status(409).json({ error: mensajeDuplicada(proveedor.nombre, dup.montoTotal) });
         }
         if (!proveedor) {
@@ -7557,21 +8367,18 @@ async function startServer() {
           }
         }
         const nueva: any = {
-          id: Math.max(0, ...localCuentasPagar.map(c => c.id), 0) + 1, idCompania, idProveedor: proveedor.id, numeroFacturaProveedor,
+          id: Math.max(0, ...localCuentasPagar.map(c => c.id), 0) + 1, idCompania, idProveedor: proveedor.id, numeroFacturaProveedor, claveComprobante,
           esServicio: !alimentaInventario, lineas: lineasFinal, fechaRegistro, fechaVencimiento, plazoDias, montoTotal,
           saldoPendiente: esContado ? 0 : montoTotal, estado: esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn
         };
         localCuentasPagar.push(nueva);
-        const pagos: PagoCuentaPagar[] = [];
         if (esContado) {
-          const pago: PagoCuentaPagar = { id: Math.max(0, ...localCxpPagos.map(p => p.id), 0) + 1, idCompania, idCuentaPagar: nueva.id, fecha: fechaRegistro, monto: montoTotal, medioPago: "01", referencia: null, registradoPor: null, creadoEn: creadaEn };
-          localCxpPagos.push(pago);
-          pagos.push(pago);
+          localCxpPagos.push({ id: Math.max(0, ...localCxpPagos.map(p => p.id), 0) + 1, idCompania, idCuentaPagar: nueva.id, fecha: fechaRegistro, monto: montoTotal, medioPago: medioPagoContado, referencia: null, registradoPor: registradoPorImportacion, creadoEn: creadaEn, anulado: false });
         }
-        cxpCreada = { ...nueva, pagos };
+        cxpCreada = (await fetchCuentaPagarCompleta(idCompania, nueva.id))!;
       }
 
-      res.json({ cxp: cxpCreada, proveedor, articulosAfectados: lineasFinal.length, avisoCreditoFiscal, avisosUnidades });
+      res.json({ tipo: "FACTURA", cxp: cxpCreada, proveedor, articulosAfectados: lineasFinal.length, avisoCreditoFiscal, avisosUnidades, avisos });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -7610,7 +8417,20 @@ async function startServer() {
     return `Hay ${pendientes.length} comprobante(s) del período que Hacienda todavía no resolvió (${pendientes.slice(0, 5).map(p => `${p.consecutivo} ${p.estado}`).join(", ")}${pendientes.length > 5 ? "…" : ""}). Verifique su estado antes de cerrar: si alguno queda aceptado después del cierre, no se habrá declarado.`;
   }
 
+  // Catálogo CODIGO_TARIFA_IVA (descripción + tarifa) para las filas del D-104. Incluye los códigos
+  // inactivos: una venta ya emitida con ese código debe seguir apareciendo con su descripción.
+  async function tarifasIvaCatalogo(): Promise<EntradaCatalogo[]> {
+    if (!dbConnected || !pool) return CATALOGOS_SIN_BD.filter(e => e.tipo === "CODIGO_TARIFA_IVA");
+    try {
+      const [rows] = await pool.query("SELECT tipo, codigo, descripcion, orden, tarifa FROM hacienda_catalogos WHERE tipo = 'CODIGO_TARIFA_IVA' ORDER BY orden, codigo");
+      return (rows as any[]).map(r => ({ tipo: "CODIGO_TARIFA_IVA" as TipoCatalogo, codigo: String(r.codigo), descripcion: String(r.descripcion), orden: Number(r.orden) || 0, tarifa: r.tarifa == null ? null : Number(r.tarifa) }));
+    } catch (err: any) {
+      throw new ParametroFaltanteError(`No se pudo leer el catálogo de tarifas de IVA (hacienda_catalogos.tarifa): aplique docs/sql/2026-12-03-d104-tarifas-iva.sql. (${err?.code || err?.message})`);
+    }
+  }
+
   async function obtenerDatosD104(idCompania: number, periodo: string) {
+    const catalogoTarifas = await tarifasIvaCatalogo();
     if (dbConnected && pool) {
       const [companyRows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [idCompania]);
       const company: Company | undefined = (companyRows as any[]).map(row => normalizeRow(row, 'id_compania'))[0];
@@ -7641,21 +8461,33 @@ async function startServer() {
         "SELECT COALESCE(SUM(ivaAcreditable), 0) AS total FROM cuentas_pagar WHERE idCompania = ? AND fechaRegistro LIKE ? AND estado != 'ANULADA'",
         [idCompania, `${periodo}%`]
       );
-      const creditoFiscal = Number((cxpRows as any[])[0]?.total) || 0;
+      // Las notas de crédito del proveedor restan su IVA del crédito fiscal del mes en que se EMITIERON
+      // (no del mes de la factura que corrigen); si la factura se anuló, su nota ya no cuenta.
+      const [ncCxpRows] = await pool.query(
+        `SELECT COALESCE(SUM(nc.ivaAcreditable), 0) AS total FROM cxp_notas_credito nc
+           JOIN cuentas_pagar c ON c.id = nc.idCuentaPagar
+          WHERE nc.idCompania = ? AND DATE_FORMAT(nc.fecha, '%Y-%m') = ? AND c.estado != 'ANULADA'`,
+        [idCompania, periodo]
+      );
+      const creditoFiscal = creditoFiscalNeto(Number((cxpRows as any[])[0]?.total) || 0, Number((ncCxpRows as any[])[0]?.total) || 0);
 
       const [cierreRows] = await pool.query("SELECT * FROM cierres_fiscales WHERE idCompania = ? AND tipo = 'D104' AND periodo = ?", [idCompania, periodo]);
       const cierre = (cierreRows as any[])[0];
 
-      return { company, facturasMes, notasCreditoMes, notasDebitoMes, creditoFiscal, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null };
+      return { company, facturasMes, notasCreditoMes, notasDebitoMes, creditoFiscal, catalogoTarifas, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null };
     } else {
       const company = localCompanies.find(c => c.id === idCompania);
       if (!company) return null;
       const facturasMes = localFacturas.filter(f => f.idCompania === idCompania && (f.tipoDocumento === "01" || f.tipoDocumento === "04") && f.fechaEmision.startsWith(periodo) && f.ambiente === "PRODUCCION" && esFacturaDeclarableLocal(f));
       const notasCreditoMes = localFacturas.filter(f => f.idCompania === idCompania && f.tipoDocumento === "03" && f.fechaEmision.startsWith(periodo) && f.ambiente === "PRODUCCION" && f.estado === "ACEPTADA");
       const notasDebitoMes = localFacturas.filter(f => f.idCompania === idCompania && f.tipoDocumento === "02" && f.fechaEmision.startsWith(periodo) && f.ambiente === "PRODUCCION" && f.estado === "ACEPTADA");
-      const creditoFiscal = localCuentasPagar.filter(c => c.idCompania === idCompania && c.fechaRegistro.startsWith(periodo) && c.estado !== "ANULADA").reduce((s, c) => s + (c.ivaAcreditable || 0), 0);
+      const cuentasVigentes = new Set(localCuentasPagar.filter(c => c.idCompania === idCompania && c.estado !== "ANULADA").map(c => c.id));
+      const creditoFiscal = creditoFiscalNeto(
+        localCuentasPagar.filter(c => c.idCompania === idCompania && c.fechaRegistro.startsWith(periodo) && c.estado !== "ANULADA").reduce((s, c) => s + (c.ivaAcreditable || 0), 0),
+        localCxpNotasCredito.filter(n => n.idCompania === idCompania && n.fecha.startsWith(periodo) && cuentasVigentes.has(n.idCuentaPagar)).reduce((s, n) => s + n.ivaAcreditable, 0)
+      );
       const cierre = localCierresFiscales.find(c => c.idCompania === idCompania && c.tipo === "D104" && c.periodo === periodo);
-      return { company, facturasMes, notasCreditoMes, notasDebitoMes, creditoFiscal, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null };
+      return { company, facturasMes, notasCreditoMes, notasDebitoMes, creditoFiscal, catalogoTarifas, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null };
     }
   }
 
@@ -7695,9 +8527,9 @@ async function startServer() {
       if (!/^\d{4}-\d{2}$/.test(periodo)) return res.status(400).json({ error: "Periodo inválido. Use el formato YYYY-MM." });
       const datos = await obtenerDatosD104(idCompania, periodo);
       if (!datos) return res.status(404).json({ error: "Empresa no encontrada." });
-      res.json(construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, datos.yaCerrado, datos.fechaCierre));
+      res.json(construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, datos.yaCerrado, datos.fechaCierre, datos.catalogoTarifas));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
     }
   });
 
@@ -7715,7 +8547,7 @@ async function startServer() {
       }
 
       const creadoEn = new Date().toISOString();
-      const reporte = { ...construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, true, creadoEn) };
+      const reporte = { ...construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, true, creadoEn, datos.catalogoTarifas) };
 
       if (dbConnected && pool) {
         try {
@@ -7808,6 +8640,55 @@ async function startServer() {
     }
   });
 
+  // Bienes de capital de la empresa (cuentas por pagar no anuladas con esBienCapital) con su
+  // depreciación del año; cuentan sin importar el año de la compra.
+  async function bienesCapitalDelAnio(idCompania: number, anio: number) {
+    let cuentas: Parameters<typeof calcularBienesCapital>[0];
+    if (dbConnected && pool) {
+      const [rows] = await pool.query(
+        `SELECT c.id, c.numeroFacturaProveedor, DATE_FORMAT(c.fechaRegistro, '%Y-%m-%d') AS fechaRegistro, c.fechaInicioUso,
+                c.montoTotal, c.ivaAcreditable, p.nombre AS proveedor, a.nombre AS categoria, a.tasaDepreciacionAnual
+           FROM cuentas_pagar c
+           LEFT JOIN proveedores p ON p.id = c.idProveedor
+           LEFT JOIN activos_categorias a ON a.id = c.idCategoriaActivo
+          WHERE c.idCompania = ? AND c.esBienCapital = 1 AND c.estado != 'ANULADA'`,
+        [idCompania]
+      );
+      const notas = await fetchNotasCreditoPorCuenta((rows as any[]).map(r => r.id));
+      cuentas = (rows as any[]).map(r => ({
+        idCuentaPagar: r.id,
+        proveedor: String(r.proveedor ?? ""),
+        numeroFactura: r.numeroFacturaProveedor ?? null,
+        fechaRegistro: String(r.fechaRegistro),
+        fechaInicioUso: r.fechaInicioUso || null,
+        categoria: r.categoria ?? null,
+        tasaAnual: Number(r.tasaDepreciacionAnual) || 0,
+        montoTotal: Number(r.montoTotal),
+        ivaAcreditable: Number(r.ivaAcreditable) || 0,
+        notasCredito: notas.get(r.id) || []
+      }));
+    } else {
+      cuentas = localCuentasPagar
+        .filter(c => c.idCompania === idCompania && c.esBienCapital && c.estado !== "ANULADA")
+        .map(c => {
+          const categoria = localActivosCategorias.find(a => a.id === c.idCategoriaActivo);
+          return {
+            idCuentaPagar: c.id,
+            proveedor: localProveedores.find(p => p.id === c.idProveedor)?.nombre ?? "",
+            numeroFactura: c.numeroFacturaProveedor,
+            fechaRegistro: c.fechaRegistro,
+            fechaInicioUso: c.fechaInicioUso || null,
+            categoria: categoria?.nombre ?? null,
+            tasaAnual: categoria?.tasaDepreciacionAnual ?? 0,
+            montoTotal: c.montoTotal,
+            ivaAcreditable: c.ivaAcreditable || 0,
+            notasCredito: localCxpNotasCredito.filter(n => n.idCuentaPagar === c.id)
+          };
+        });
+    }
+    return calcularBienesCapital(cuentas, anio);
+  }
+
   async function obtenerDatosD101(idCompania: number, anio: number) {
     const anioStr = String(anio);
     if (dbConnected && pool) {
@@ -7840,11 +8721,23 @@ async function startServer() {
       // Lo deducible de una compra es su costo SIN IVA: el IVA acreditable ya se recupera como
       // crédito fiscal en el D-104, y deducirlo también aquí lo contaba dos veces (corrección del
       // POS de restaurante, d104Compras.ts). Lo que el proveedor cobra sin IVA propio sí queda deducible.
+      // Los bienes de capital NO se deducen aquí: se depreciaron aparte (bienesCapital).
       const [cxpRows] = await pool.query(
-        "SELECT COALESCE(SUM(montoTotal - ivaAcreditable), 0) AS total FROM cuentas_pagar WHERE idCompania = ? AND fechaRegistro LIKE ? AND estado != 'ANULADA'",
+        "SELECT COALESCE(SUM(montoTotal - ivaAcreditable), 0) AS total FROM cuentas_pagar WHERE idCompania = ? AND fechaRegistro LIKE ? AND estado != 'ANULADA' AND esBienCapital = 0",
         [idCompania, `${anioStr}%`]
       );
-      const comprasCxPAnio = Number((cxpRows as any[])[0]?.total) || 0;
+      // Menos la base (total − IVA) de las notas de crédito del proveedor emitidas en el año
+      // (las de un bien de capital ya rebajan su costo depreciable, no el gasto del año).
+      const [ncAnioRows] = await pool.query(
+        `SELECT nc.montoTotal, nc.ivaAcreditable FROM cxp_notas_credito nc
+           JOIN cuentas_pagar c ON c.id = nc.idCuentaPagar
+          WHERE nc.idCompania = ? AND DATE_FORMAT(nc.fecha, '%Y') = ? AND c.estado != 'ANULADA' AND c.esBienCapital = 0`,
+        [idCompania, anioStr]
+      );
+      const comprasCxPAnio = comprasDeduciblesNetas(
+        Number((cxpRows as any[])[0]?.total) || 0,
+        (ncAnioRows as any[]).map(n => ({ montoTotal: Number(n.montoTotal), ivaAcreditable: Number(n.ivaAcreditable) }))
+      );
 
       const [gmRows] = await pool.query("SELECT * FROM d101_gastos_manuales WHERE idCompania = ? AND anio = ?", [idCompania, anio]);
       const gm = (gmRows as any[])[0];
@@ -7855,20 +8748,25 @@ async function startServer() {
       const [cierreRows] = await pool.query("SELECT * FROM cierres_fiscales WHERE idCompania = ? AND tipo = 'D101' AND periodo = ?", [idCompania, anioStr]);
       const cierre = (cierreRows as any[])[0];
 
-      return { company, facturasAnio, notasCreditoAnio, notasDebitoAnio, comprasCxPAnio, gastosManuales, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null, parametrosRenta: await obtenerParametrosRenta(anio) };
+      return { company, facturasAnio, notasCreditoAnio, notasDebitoAnio, comprasCxPAnio, gastosManuales, bienesCapital: await bienesCapitalDelAnio(idCompania, anio), yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null, parametrosRenta: await obtenerParametrosRenta(anio) };
     } else {
       const company = localCompanies.find(c => c.id === idCompania);
       if (!company) return null;
       const facturasAnio = localFacturas.filter(f => f.idCompania === idCompania && (f.tipoDocumento === "01" || f.tipoDocumento === "04") && f.fechaEmision.startsWith(anioStr) && f.ambiente === "PRODUCCION" && esFacturaDeclarableLocal(f));
       const notasCreditoAnio = localFacturas.filter(f => f.idCompania === idCompania && f.tipoDocumento === "03" && f.fechaEmision.startsWith(anioStr) && f.ambiente === "PRODUCCION" && f.estado === "ACEPTADA");
       const notasDebitoAnio = localFacturas.filter(f => f.idCompania === idCompania && f.tipoDocumento === "02" && f.fechaEmision.startsWith(anioStr) && f.ambiente === "PRODUCCION" && f.estado === "ACEPTADA");
-      const comprasCxPAnio = localCuentasPagar.filter(c => c.idCompania === idCompania && c.fechaRegistro.startsWith(anioStr) && c.estado !== "ANULADA").reduce((s, c) => s + c.montoTotal - (c.ivaAcreditable || 0), 0);
+      const cuentasVigentes = new Set(localCuentasPagar.filter(c => c.idCompania === idCompania && c.estado !== "ANULADA").map(c => c.id));
+      const cuentasDeducibles = new Set(Array.from(cuentasVigentes).filter(id => !localCuentasPagar.find(c => c.id === id)?.esBienCapital));
+      const comprasCxPAnio = comprasDeduciblesNetas(
+        localCuentasPagar.filter(c => c.idCompania === idCompania && c.fechaRegistro.startsWith(anioStr) && c.estado !== "ANULADA" && !c.esBienCapital).reduce((s, c) => s + c.montoTotal - (c.ivaAcreditable || 0), 0),
+        localCxpNotasCredito.filter(n => n.idCompania === idCompania && n.fecha.startsWith(anioStr) && cuentasDeducibles.has(n.idCuentaPagar))
+      );
       const gm = localGastosManuales.find(g => g.idCompania === idCompania && g.anio === anio);
       const gastosManuales: GastosManualesAnuales = gm
         ? { alquileres: gm.alquileres, servicios: gm.servicios, planilla: gm.planilla, otros: gm.otros }
         : { alquileres: 0, servicios: 0, planilla: 0, otros: 0 };
       const cierre = localCierresFiscales.find(c => c.idCompania === idCompania && c.tipo === "D101" && c.periodo === anioStr);
-      return { company, facturasAnio, notasCreditoAnio, notasDebitoAnio, comprasCxPAnio, gastosManuales, yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null, parametrosRenta: await obtenerParametrosRenta(anio) };
+      return { company, facturasAnio, notasCreditoAnio, notasDebitoAnio, comprasCxPAnio, gastosManuales, bienesCapital: await bienesCapitalDelAnio(idCompania, anio), yaCerrado: !!cierre, fechaCierre: cierre ? cierre.creadoEn : null, parametrosRenta: await obtenerParametrosRenta(anio) };
     }
   }
 
@@ -7879,7 +8777,7 @@ async function startServer() {
       if (!Number.isFinite(anio) || anio < 2000 || anio > 2100) return res.status(400).json({ error: "Año inválido." });
       const datos = await obtenerDatosD101(idCompania, anio);
       if (!datos) return res.status(404).json({ error: "Empresa no encontrada." });
-      res.json(construirReporteD101(anio, datos.company, datos.facturasAnio, datos.notasCreditoAnio, datos.notasDebitoAnio, datos.comprasCxPAnio, datos.gastosManuales, datos.yaCerrado, datos.fechaCierre, datos.parametrosRenta));
+      res.json(construirReporteD101(anio, datos.company, datos.facturasAnio, datos.notasCreditoAnio, datos.notasDebitoAnio, datos.comprasCxPAnio, datos.gastosManuales, datos.yaCerrado, datos.fechaCierre, datos.parametrosRenta, datos.bienesCapital));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -7933,7 +8831,7 @@ async function startServer() {
       }
 
       const creadoEn = new Date().toISOString();
-      const reporte = construirReporteD101(anio, datos.company, datos.facturasAnio, datos.notasCreditoAnio, datos.notasDebitoAnio, datos.comprasCxPAnio, datos.gastosManuales, true, creadoEn, datos.parametrosRenta);
+      const reporte = construirReporteD101(anio, datos.company, datos.facturasAnio, datos.notasCreditoAnio, datos.notasDebitoAnio, datos.comprasCxPAnio, datos.gastosManuales, true, creadoEn, datos.parametrosRenta, datos.bienesCapital);
 
       if (dbConnected && pool) {
         try {
@@ -8294,6 +9192,7 @@ async function startServer() {
   // Cierra el ciclo de un comprobante: IMPORTADA (con la CxP que creó el importador) o DESCARTADA.
   app.post("/api/facturas-correo/:id/estado", requireAuth, async (req, res) => {
     try {
+      if (!exigirAdministradorCxp(req, res, "procesar los comprobantes de la bandeja de correo")) return;
       if (!dbConnected || !pool) return sinBdCorreo(res);
       const idCompania = sessionOf(req).idCompania;
       const { estado, idCuentaPagar, motivoDescarte } = req.body || {};
@@ -8326,16 +9225,25 @@ async function startServer() {
 
   // ¿La compra ya está registrada (importada a mano o tecleada)? Mismo criterio que el importador
   // usa para rechazar duplicados: consecutivo del proveedor + su cédula, sin contar anuladas.
-  async function buscarCxPExistente(idCompania: number, numeroConsecutivo: string, emisorIdentificacion: string): Promise<number | null> {
-    if (!numeroConsecutivo) return null;
+  async function buscarCxPExistente(idCompania: number, numeroConsecutivo: string, emisorIdentificacion: string, clave: string): Promise<number | null> {
+    if (!numeroConsecutivo && !clave) return null;
     const [rows] = await pool!.query(
       `SELECT c.id FROM cuentas_pagar c JOIN proveedores p ON p.id = c.idProveedor
-        WHERE c.idCompania = ? AND c.numeroFacturaProveedor = ? AND c.estado != 'ANULADA'
-          AND REPLACE(REPLACE(p.identificacion, '-', ''), ' ', '') = ?
+        WHERE c.idCompania = ? AND c.estado != 'ANULADA'
+          AND (c.claveComprobante = ?
+               OR (c.numeroFacturaProveedor = ? AND REPLACE(REPLACE(p.identificacion, '-', ''), ' ', '') = ?))
         LIMIT 1`,
-      [idCompania, numeroConsecutivo.slice(0, 100), emisorIdentificacion]
+      [idCompania, clave, numeroConsecutivo.slice(0, 100), emisorIdentificacion]
     );
     return (rows as any[])[0]?.id ?? null;
+  }
+
+  // Una nota de crédito ya aplicada (se identifica por su clave) entra a la bandeja ya IMPORTADA,
+  // apuntando a la cuenta que rebajó.
+  async function buscarNotaCreditoExistente(idCompania: number, clave: string): Promise<number | null> {
+    if (!clave) return null;
+    const [rows] = await pool!.query("SELECT idCuentaPagar FROM cxp_notas_credito WHERE idCompania = ? AND claveComprobante = ? LIMIT 1", [idCompania, clave]);
+    return (rows as any[])[0]?.idCuentaPagar ?? null;
   }
 
   async function revisarBuzonEmpresa(idCompania: number, row: any) {
@@ -8346,7 +9254,8 @@ async function startServer() {
       let avance: Record<string, AvanceCarpeta> = {};
       try { avance = row.avance ? JSON.parse(row.avance) : {}; } catch { /* ilegible: se relee la ventana, que es recuperable */ }
 
-      const resultado = await recolectarComprobantes(configImapDe(row), { avance, identificacionEmpresa: empresa?.identificacion || "" });
+      const diasHaciaAtras = await parametroEntero("cxp_correo_dias_hacia_atras");
+      const resultado = await recolectarComprobantes(configImapDe(row), { avance, identificacionEmpresa: empresa?.identificacion || "", diasHaciaAtras });
 
       let nuevos = 0;
       let yaRegistrados = 0;
@@ -8355,7 +9264,9 @@ async function startServer() {
         try {
           // Una compra que ya está en CxP entra YA importada: queda el rastro del correo pero nadie
           // la ve como pendiente ni puede registrarla dos veces.
-          const cxpExistente = await buscarCxPExistente(idCompania, c.meta.numeroConsecutivo, c.meta.emisorIdentificacion);
+          const cxpExistente = c.meta.tipoDocumento === "03"
+            ? await buscarNotaCreditoExistente(idCompania, c.meta.clave)
+            : await buscarCxPExistente(idCompania, c.meta.numeroConsecutivo, c.meta.emisorIdentificacion, c.meta.clave);
           const ahora = new Date().toISOString();
           const [insert] = await pool!.query(
             `INSERT IGNORE INTO facturas_proveedor_correo
@@ -8412,7 +9323,7 @@ async function startServer() {
         res.json(await revisarBuzonEmpresa(idCompania, row));
       } catch (err: any) {
         console.error(`[CORREO PROVEEDORES] Revisión manual fallida para la empresa ${idCompania}:`, err.message || err);
-        res.status(502).json({ error: err.message || "No se pudo revisar el buzón de correo." });
+        res.status(err instanceof ParametroFaltanteError ? 503 : 502).json({ error: err.message || "No se pudo revisar el buzón de correo." });
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });

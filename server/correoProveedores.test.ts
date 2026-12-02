@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extraerMetadatosComprobante, esCompraDeLaEmpresa, partesXmlDelMensaje, carpetasDe, describirErrorImap } from './correoProveedores';
+import { extraerMetadatosComprobante, esCompraDeLaEmpresa, partesXmlDelMensaje, carpetasDe, describirErrorImap, fechaDesdeCorreo } from './correoProveedores';
 
 describe('describirErrorImap', () => {
   it('credenciales rechazadas en Gmail: pide contraseña de aplicación', () => {
@@ -66,8 +66,8 @@ describe('extraerMetadatosComprobante', () => {
     expect(m.tipoDocumento).toBe('04');
     expect(m.receptorIdentificacion).toBe('');
   });
-  it('rechaza notas de crédito y débito (el importador no las soporta)', () => {
-    expect(extraerMetadatosComprobante(comprobante('NotaCreditoElectronica'))).toBeNull();
+  it('acepta la nota de crédito y rechaza la de débito', () => {
+    expect(extraerMetadatosComprobante(comprobante('NotaCreditoElectronica'))!.tipoDocumento).toBe('03');
     expect(extraerMetadatosComprobante(comprobante('NotaDebitoElectronica'))).toBeNull();
   });
   it('rechaza el MensajeHacienda y XML inválido', () => {
@@ -118,4 +118,20 @@ describe('partesXmlDelMensaje', () => {
 describe('carpetasDe', () => {
   it('separa por coma, recorta y quita duplicados', () => expect(carpetasDe(' INBOX, Facturas ,INBOX,')).toEqual(['INBOX', 'Facturas']));
   it('por defecto INBOX', () => expect(carpetasDe('')).toEqual(['INBOX']));
+});
+
+describe('fechaDesdeCorreo', () => {
+  it('resta los días indicados', () => {
+    const ahora = new Date(2026, 11, 1, 10, 0, 0);
+    const desde = fechaDesdeCorreo(45, ahora);
+    expect(desde.getFullYear()).toBe(2026);
+    expect(desde.getMonth()).toBe(9);
+    expect(desde.getDate()).toBe(17);
+    expect(ahora.getDate()).toBe(1);
+  });
+  it('rechaza valores inválidos', () => {
+    expect(() => fechaDesdeCorreo(0)).toThrow();
+    expect(() => fechaDesdeCorreo(1.5)).toThrow();
+    expect(() => fechaDesdeCorreo(NaN)).toThrow();
+  });
 });

@@ -79,13 +79,15 @@ export function tipoDocReferencia(tipoDocumentoOriginal: string | null | undefin
 
 // --- Catálogos (hacienda_catalogos) ---
 
-export type TipoCatalogo = "CONDICION_VENTA" | "MEDIO_PAGO" | "CODIGO_DESCUENTO" | "UNIDAD_MEDIDA";
+export type TipoCatalogo = "CONDICION_VENTA" | "MEDIO_PAGO" | "CODIGO_DESCUENTO" | "UNIDAD_MEDIDA" | "CODIGO_TARIFA_IVA";
 
 export interface EntradaCatalogo {
   tipo: TipoCatalogo;
   codigo: string;
   descripcion: string;
   orden: number;
+  /** Solo CODIGO_TARIFA_IVA: porcentaje de la tarifa (columna hacienda_catalogos.tarifa). */
+  tarifa?: number | null;
 }
 
 /** Códigos activos de un tipo de catálogo. */
@@ -125,7 +127,19 @@ export const CATALOGOS_SIN_BD: EntradaCatalogo[] = [
   { tipo: "UNIDAD_MEDIDA", codigo: "Alc", descripcion: "Alquiler de uso comercial", orden: 70 },
   { tipo: "UNIDAD_MEDIDA", codigo: "Cm", descripcion: "Comisiones", orden: 80 },
   { tipo: "UNIDAD_MEDIDA", codigo: "I", descripcion: "Intereses", orden: 90 },
-  { tipo: "UNIDAD_MEDIDA", codigo: "Unid", descripcion: "Unidad (bienes y servicios)", orden: 100 }
+  { tipo: "UNIDAD_MEDIDA", codigo: "Unid", descripcion: "Unidad (bienes y servicios)", orden: 100 },
+  // Código de tarifa de IVA (Nota 8.1, v4.4); el orden es el de las filas del D-104.
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "08", descripcion: "Tarifa general 13%", orden: 10, tarifa: 13 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "04", descripcion: "Tarifa reducida 4%", orden: 20, tarifa: 4 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "03", descripcion: "Tarifa reducida 2%", orden: 30, tarifa: 2 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "02", descripcion: "Tarifa reducida 1%", orden: 40, tarifa: 1 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "09", descripcion: "Tarifa reducida 0.5%", orden: 50, tarifa: 0.5 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "01", descripcion: "Tarifa 0% (Art. 32, num. 1, RLIVA)", orden: 60, tarifa: 0 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "10", descripcion: "Tarifa exenta", orden: 70, tarifa: 0 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "11", descripcion: "Tarifa 0% sin derecho a crédito", orden: 80, tarifa: 0 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "05", descripcion: "Transitorio 0%", orden: 90, tarifa: 0 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "06", descripcion: "Transitorio 4%", orden: 100, tarifa: 4 },
+  { tipo: "CODIGO_TARIFA_IVA", codigo: "07", descripcion: "Transitorio 8%", orden: 110, tarifa: 8 }
 ];
 
 /** Unidades de servicio del modo SIN BD (con BD salen de parametros_sistema.hacienda_unidades_servicio). */

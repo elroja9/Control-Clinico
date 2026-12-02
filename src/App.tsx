@@ -78,6 +78,7 @@ import {
   Servicio,
   Factura,
   CuentaCobrar,
+  SaldoFavorCliente,
   Proveedor,
   CuentaPagar,
   CasoLegal
@@ -95,7 +96,8 @@ import OnlineBookingShare from './components/OnlineBookingShare';
 import FacturacionManager from './components/FacturacionManager';
 import CxCManager from './components/CxCManager';
 import ProveedorManager from './components/ProveedorManager';
-import CxPManager from './components/CxPManager';
+import CxPManager, { type ImportarXmlResultado } from './components/CxPManager';
+import { postConConfirmacionPeriodo } from './utils/periodoCerrado';
 import ReportesFiscales from './components/ReportesFiscales';
 import ReporteriaClinica from './components/ReporteriaClinica';
 import CasosLegalesManager from './components/CasosLegalesManager';
@@ -228,6 +230,7 @@ export default function App() {
   const [companyPayments, setCompanyPayments] = useState<CompanyPayment[]>([]);
   const [facturas, setFacturas] = useState<Factura[]>([]);
   const [cxc, setCxc] = useState<CuentaCobrar[]>([]);
+  const [saldosFavor, setSaldosFavor] = useState<SaldoFavorCliente[]>([]);
   const [proveedores, setProveedores] = useState<Proveedor[]>([]);
   const [cxp, setCxp] = useState<CuentaPagar[]>([]);
   const [casos, setCasos] = useState<CasoLegal[]>([]);
@@ -337,6 +340,11 @@ export default function App() {
       .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
       .then(data => { if (data) setCxc(data); })
       .catch(err => console.log("MySQL offline, no CxC history available"));
+
+    fetch('/api/saldos-favor')
+      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
+      .then(data => { if (data) setSaldosFavor(data); })
+      .catch(err => console.log("MySQL offline, no saldos a favor available"));
 
     fetch('/api/proveedores')
       .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
@@ -910,9 +918,10 @@ export default function App() {
   // recarga lo que pudo cambiar — también cuando la operación falla, porque la Nota fallida igual
   // queda registrada.
   const recargarFacturacion = async () => {
-    const [resFacturas, resCxc, resServicios] = await Promise.all([fetch('/api/facturas'), fetch('/api/cxc'), fetch('/api/servicios')]);
+    const [resFacturas, resCxc, resServicios, resSaldos] = await Promise.all([fetch('/api/facturas'), fetch('/api/cxc'), fetch('/api/servicios'), fetch('/api/saldos-favor')]);
     if (resFacturas.ok) setFacturas(await resFacturas.json());
     if (resCxc.ok) setCxc(await resCxc.json());
+    if (resSaldos.ok) setSaldosFavor(await resSaldos.json());
     if (resServicios.ok) {
       const data = await resServicios.json();
       if (data && data.length > 0) setServicios(data);
@@ -996,17 +1005,47 @@ export default function App() {
     return data;
   };
 
-  const handleRegistrarPagoCxc = async (idCuentaCobrar: number, monto: number, medioPago: string, referencia: string): Promise<void> => {
+  const handleRegistrarPagoCxc = async (idCuentaCobrar: number, monto: number, medioPago: string, referencia: string, fecha: string): Promise<void> => {
     const res = await fetch(`/api/cxc/${idCuentaCobrar}/pagos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ monto, medioPago, referencia })
+      body: JSON.stringify({ monto, medioPago, referencia, fecha })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'No se pudo registrar el abono.');
     setCxc(prev => prev.map(c => c.id === idCuentaCobrar
       ? { ...c, saldoPendiente: data.saldoPendiente, estado: data.estado, pagos: [...c.pagos, data.pago] }
       : c));
+  };
+
+  // Aplicar o devolver un saldo a favor mueve a la vez el saldo, la cuenta por cobrar y sus abonos:
+  // se recarga lo que pudo cambiar en vez de imitar las reglas aquí.
+  const recargarCxcYSaldos = async () => {
+    const [resCxc, resSaldos] = await Promise.all([fetch('/api/cxc'), fetch('/api/saldos-favor')]);
+    if (resCxc.ok) setCxc(await resCxc.json());
+    if (resSaldos.ok) setSaldosFavor(await resSaldos.json());
+  };
+
+  const handleAplicarSaldoFavor = async (idSaldo: number, idCuentaCobrar: number, monto: number): Promise<void> => {
+    const res = await fetch(`/api/saldos-favor/${idSaldo}/aplicar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idCuentaCobrar, monto })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo aplicar el saldo a favor.');
+    await recargarCxcYSaldos();
+  };
+
+  const handleDevolverSaldoFavor = async (idSaldo: number, devolucion: { monto: number; medioPago: string; referencia: string; fecha: string }): Promise<void> => {
+    const res = await fetch(`/api/saldos-favor/${idSaldo}/devolver`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(devolucion)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo registrar la devolución.');
+    await recargarCxcYSaldos();
   };
 
   const handleSaveProveedor = async (proveedor: Partial<Proveedor>): Promise<void> => {
@@ -1032,56 +1071,88 @@ export default function App() {
     notas: string;
     ivaAcreditable: number;
     lineas?: Array<{ idServicio: number; cantidad: number; costoUnitario: number }>;
-  }): Promise<void> => {
-    const res = await fetch('/api/cxp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'No se pudo registrar la cuenta por pagar.');
-    setCxp(prev => [data, ...prev]);
-    if (!payload.esServicio) {
-      const res2 = await fetch('/api/servicios');
-      if (res2.ok) {
-        const serviciosData = await res2.json();
-        if (serviciosData && serviciosData.length > 0) setServicios(serviciosData);
-      }
+    fechaFactura?: string;
+    claveComprobante?: string;
+    esBienCapital?: boolean;
+    idCategoriaActivo?: number;
+    fechaInicioUso?: string;
+  }): Promise<string[]> => {
+    const { ok, data } = await postConConfirmacionPeriodo('/api/cxp', payload);
+    if (!ok) throw new Error(data.error || 'No se pudo registrar la cuenta por pagar.');
+    const { avisos, ...cuenta } = data;
+    setCxp(prev => [cuenta as CuentaPagar, ...prev]);
+    if (!payload.esServicio) await recargarServiciosCxp();
+    return Array.isArray(avisos) ? avisos : [];
+  };
+
+  // Clasifica una cuenta como bien de capital (o quita la clasificación); devuelve los avisos del servidor.
+  const handleClasificarCxp = async (idCuentaPagar: number, clasificacion: { esBienCapital: boolean; idCategoriaActivo?: number | null; fechaInicioUso?: string | null }): Promise<string[]> => {
+    const { ok, data } = await postConConfirmacionPeriodo(`/api/cxp/${idCuentaPagar}/clasificacion`, clasificacion);
+    if (!ok) throw new Error(data.error || 'No se pudo guardar la clasificación.');
+    const { avisos, ...cuenta } = data;
+    setCxp(prev => prev.map(c => c.id === idCuentaPagar ? (cuenta as CuentaPagar) : c));
+    return Array.isArray(avisos) ? avisos : [];
+  };
+
+  // Tras una compra de artículos (o su anulación) cambian las existencias.
+  const recargarServiciosCxp = async () => {
+    const res = await fetch('/api/servicios');
+    if (res.ok) {
+      const serviciosData = await res.json();
+      if (serviciosData && serviciosData.length > 0) setServicios(serviciosData);
     }
   };
 
-  const handleRegistrarPagoCxp = async (idCuentaPagar: number, monto: number, medioPago: string, referencia: string): Promise<void> => {
+  const handleRegistrarPagoCxp = async (idCuentaPagar: number, pago: { monto: number; medioPago: string; referencia: string; fecha: string }): Promise<void> => {
     const res = await fetch(`/api/cxp/${idCuentaPagar}/pagos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ monto, medioPago, referencia })
+      body: JSON.stringify(pago)
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'No se pudo registrar el abono.');
     setCxp(prev => prev.map(c => c.id === idCuentaPagar
       ? { ...c, saldoPendiente: data.saldoPendiente, estado: data.estado, pagos: [...c.pagos, data.pago] }
       : c));
   };
 
-  const handleImportarXmlCxp = async (xmlTexto: string, alimentaInventario: boolean): Promise<{ cxp: CuentaPagar; proveedor: Proveedor; articulosAfectados: number; avisoCreditoFiscal?: string | null; avisosUnidades?: string[] }> => {
-    const res = await fetch('/api/cxp/importar-xml', {
+  const handleAnularCxp = async (idCuentaPagar: number, motivo: string): Promise<string[]> => {
+    const { ok, data } = await postConConfirmacionPeriodo(`/api/cxp/${idCuentaPagar}/anular`, { motivo });
+    if (!ok) throw new Error(data.error || 'No se pudo anular la cuenta por pagar.');
+    const { avisos, ...cuenta } = data;
+    setCxp(prev => prev.map(c => c.id === idCuentaPagar ? (cuenta as CuentaPagar) : c));
+    await recargarServiciosCxp();
+    return Array.isArray(avisos) ? avisos : [];
+  };
+
+  const handleAnularPagoCxp = async (idCuentaPagar: number, idPago: number, motivo: string): Promise<void> => {
+    const res = await fetch(`/api/cxp/${idCuentaPagar}/pagos/${idPago}/anular`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ xmlTexto, alimentaInventario })
+      body: JSON.stringify({ motivo })
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'No se pudo importar el archivo XML.');
-    setCxp(prev => [data.cxp, ...prev]);
-    setProveedores(prev => {
-      const exists = prev.some(p => p.id === data.proveedor.id);
-      return exists ? prev.map(p => p.id === data.proveedor.id ? data.proveedor : p) : [...prev, data.proveedor];
-    });
-    if (alimentaInventario) {
-      const res2 = await fetch('/api/servicios');
-      if (res2.ok) {
-        const serviciosData = await res2.json();
-        if (serviciosData && serviciosData.length > 0) setServicios(serviciosData);
-      }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo revertir el abono.');
+    setCxp(prev => prev.map(c => c.id === idCuentaPagar
+      ? { ...c, saldoPendiente: data.saldoPendiente, estado: data.estado, pagos: c.pagos.map(p => p.id === idPago ? data.pago : p) }
+      : c));
+  };
+
+  const handleImportarXmlCxp = async (xmlTexto: string, alimentaInventario: boolean, idFacturaCorreo?: number): Promise<ImportarXmlResultado> => {
+    const { ok, data } = await postConConfirmacionPeriodo('/api/cxp/importar-xml', { xmlTexto, alimentaInventario, ...(idFacturaCorreo ? { idFacturaCorreo } : {}) });
+    if (!ok) throw new Error(data.error || 'No se pudo importar el archivo XML.');
+    if (data.proveedor) {
+      setProveedores(prev => {
+        const exists = prev.some(p => p.id === data.proveedor.id);
+        return exists ? prev.map(p => p.id === data.proveedor.id ? data.proveedor : p) : [...prev, data.proveedor];
+      });
+    }
+    if (data.tipo === 'NOTA_CREDITO') {
+      // La nota rebaja una cuenta ya registrada: se reemplaza por la versión actualizada.
+      setCxp(prev => prev.map(c => c.id === data.cxp.id ? data.cxp : c));
+    } else {
+      setCxp(prev => [data.cxp, ...prev]);
+      if (alimentaInventario) await recargarServiciosCxp();
     }
     return data;
   };
@@ -2225,6 +2296,10 @@ export default function App() {
                   cxc={cxc.filter(c => c.idCompania === selectedCompanyId)}
                   patients={filteredPatientsByCompany}
                   onRegistrarPago={handleRegistrarPagoCxc}
+                  saldosFavor={saldosFavor.filter(s => s.idCompania === selectedCompanyId)}
+                  onAplicarSaldoFavor={handleAplicarSaldoFavor}
+                  onDevolverSaldoFavor={handleDevolverSaldoFavor}
+                  puedeGestionarSaldos={currentUser?.rol === 'Administrador'}
                   soloLectura={esContador}
                 />
               </div>
@@ -2244,9 +2319,12 @@ export default function App() {
                   articulos={servicios.filter(s => s.idCompania === selectedCompanyId && s.tipo === 'ARTICULO')}
                   plazoCreditoDefecto={activeCompany.plazoCreditoProveedoresDias}
                   onCrearCxp={handleCrearCxp}
+                  onClasificarCxp={handleClasificarCxp}
                   onRegistrarPago={handleRegistrarPagoCxp}
                   onImportarXml={handleImportarXmlCxp}
-                  soloLectura={esContador}
+                  onAnularCxp={handleAnularCxp}
+                  onAnularPago={handleAnularPagoCxp}
+                  soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
                 />
               </div>
             )}

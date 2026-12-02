@@ -176,7 +176,7 @@ export interface CompaniaImapConfig {
 
 export interface FacturaCorreo {
   id: number;
-  tipoDocumento: '01' | '04';
+  tipoDocumento: '01' | '03' | '04';
   clave: string;
   numeroConsecutivo: string;
   fechaEmision: string;
@@ -1028,6 +1028,45 @@ export interface PagoCuentaCobrar {
   creadoEn: string;
 }
 
+// Saldo a favor del cliente: crédito real que nace al anular una factura con abonos ('ANULACION')
+// o cuando una Nota de Crédito supera lo que debía ('NOTA_CREDITO'). Se aplica a otra factura
+// pendiente del mismo cliente o se devuelve.
+export type OrigenSaldoFavor = 'ANULACION' | 'NOTA_CREDITO';
+export type EstadoSaldoFavorCliente = 'DISPONIBLE' | 'AGOTADO' | 'REVERTIDO';
+
+export interface MovimientoSaldoFavor {
+  id: number;
+  idCompania: number;
+  idSaldoFavor: number;
+  tipo: 'APLICACION' | 'DEVOLUCION';
+  monto: number;
+  fecha: string; // 'YYYY-MM-DD'
+  idCuentaCobrar: number | null;
+  idPagoCxc: number | null;
+  medioPago: string | null;
+  referencia: string | null;
+  registradoPor: string | null;
+  creadoEn: string;
+}
+
+export interface SaldoFavorCliente {
+  id: number;
+  idCompania: number;
+  idPaciente: number;
+  origen: OrigenSaldoFavor;
+  idFacturaOrigen: number | null;
+  idCuentaCobrarOrigen: number | null;
+  monto: number;
+  saldoDisponible: number;
+  estado: EstadoSaldoFavorCliente;
+  creadoEn: string;
+  creadoPor: string | null;
+  // Que agrega GET /api/saldos-favor
+  clienteNombre?: string | null;
+  consecutivoOrigen?: string | null;
+  movimientos: MovimientoSaldoFavor[];
+}
+
 export const defaultFacturas: Factura[] = [];
 
 // CXP — Cuentas por Pagar (proveedores). A diferencia de CXC (que solo nace de una factura de
@@ -1055,6 +1094,15 @@ export interface LineaCuentaPagar {
 
 export type EstadoCuentaPagar = 'PENDIENTE' | 'PAGADA' | 'ANULADA';
 
+/** Categoría de activo depreciable (tabla activos_categorias); la tasa es el porcentaje anual de línea recta. */
+export interface CategoriaActivo {
+  id: number;
+  nombre: string;
+  tasaDepreciacionAnual: number;
+  activo: boolean;
+  orden: number;
+}
+
 export interface CuentaPagar {
   id: number;
   idCompania: number;
@@ -1068,10 +1116,23 @@ export interface CuentaPagar {
   montoTotal: number;
   saldoPendiente: number;
   estado: EstadoCuentaPagar;
-  ivaAcreditable: number; // IVA de la factura de compra recibida — crédito fiscal para el D-104, se ingresa a mano
+  ivaAcreditable: number; // crédito fiscal del D-104: solo con comprobante electrónico (claveComprobante) a nombre de la empresa
+  /** Clave de 50 dígitos del comprobante electrónico del proveedor (null = compra sin comprobante). */
+  claveComprobante?: string | null;
+  /** Bien de capital (activo depreciable): no se deduce como gasto del año, se deprecia en el D-101. */
+  esBienCapital?: boolean;
+  idCategoriaActivo?: number | null;
+  /** Fecha en que el bien empieza a usarse, 'YYYY-MM-DD' (por omisión la de la factura). */
+  fechaInicioUso?: string | null;
   notas: string | null;
   creadaEn: string;
+  /** Anulación: cuándo, quién (nombre de usuario) y por qué. */
+  anuladaEn?: string | null;
+  anuladaPor?: string | null;
+  motivoAnulacion?: string | null;
   pagos: PagoCuentaPagar[];
+  /** Notas de crédito del proveedor aplicadas a esta cuenta. */
+  notasCredito?: NotaCreditoProveedor[];
 }
 
 export interface PagoCuentaPagar {
@@ -1080,10 +1141,36 @@ export interface PagoCuentaPagar {
   idCuentaPagar: number;
   fecha: string; // 'YYYY-MM-DD'
   monto: number;
-  medioPago: string; // catálogo Hacienda: '01' Efectivo, '02' Tarjeta, '03' Transferencia/SINPE, '04' Cheque
+  medioPago: string; // catálogo Hacienda MEDIO_PAGO (hacienda_catalogos)
   referencia: string | null;
   registradoPor: string | null;
   creadoEn: string;
+  /** Un abono revertido no cuenta en el saldo ni en los totales. */
+  anulado?: boolean;
+  anuladoEn?: string | null;
+  anuladoPor?: string | null;
+  motivoAnulacion?: string | null;
+}
+
+/** Nota de crédito electrónica del proveedor que rebaja una cuenta por pagar. */
+export interface NotaCreditoProveedor {
+  id: number;
+  idCompania: number;
+  idCuentaPagar: number;
+  claveComprobante: string;
+  numeroComprobante: string | null;
+  fecha: string; // 'YYYY-MM-DD' — fecha de emisión de la nota (período del D-104)
+  montoTotal: number;
+  ivaAcreditable: number; // IVA que se resta del crédito fiscal del período de la nota
+  montoAplicado: number; // lo que rebajó del saldo pendiente
+  saldoAFavor: number; // exceso sobre el saldo (ya pagado de más al proveedor)
+  creadaEn: string;
+}
+
+/** Respuesta 409 cuando la operación toca un período del D-104/D-101 ya cerrado. */
+export interface AvisoPeriodoCerrado {
+  error: string;
+  requiereConfirmacion: 'PERIODO_CERRADO';
 }
 
 // Reportes fiscales D-104 (IVA mensual) y D-101 (Renta anual). Se calculan siempre en el
@@ -1094,16 +1181,29 @@ export interface TarifaIvaDesglose {
   iva: number;
 }
 
+/** Una fila del D-104 por código de tarifa de Hacienda (catálogo CODIGO_TARIFA_IVA). */
+export interface TarifaD104Fila {
+  codigo: string; // '08' = 13 %, '09' = 0,5 %, '10' = exenta...
+  descripcion: string;
+  tarifa: number; // porcentaje
+  base: number;
+  iva: number;
+}
+
+/** Forma antigua (cierres guardados antes de agrupar por código de tarifa). */
+export interface TarifasD104Legacy {
+  t13: TarifaIvaDesglose;
+  t4: TarifaIvaDesglose;
+  t2: TarifaIvaDesglose;
+  t1: TarifaIvaDesglose;
+  exento: TarifaIvaDesglose;
+}
+
 export interface ReporteD104 {
   periodo: string; // 'YYYY-MM'
   regimenSimplificado: boolean;
-  tarifas: {
-    t13: TarifaIvaDesglose;
-    t4: TarifaIvaDesglose;
-    t2: TarifaIvaDesglose;
-    t1: TarifaIvaDesglose;
-    exento: TarifaIvaDesglose;
-  };
+  /** Arreglo por código de tarifa; los cierres antiguos traen el objeto legado (ver src/utils/d104Tarifas.ts). */
+  tarifas: TarifaD104Fila[] | TarifasD104Legacy;
   debitoFiscal: number; // suma de IVA de todas las tarifas (ventas + notas de débito - notas de crédito del período)
   creditoFiscal: number; // IVA acreditable de compras (CXP) registradas en el período
   saldoAPagar: number; // debitoFiscal - creditoFiscal (negativo = saldo a favor)
@@ -1112,6 +1212,20 @@ export interface ReporteD104 {
   cantidadNotasDebito: number;
   yaCerrado: boolean;
   fechaCierre: string | null;
+}
+
+/** Bien de capital depreciable listado en el D-101. */
+export interface BienCapitalD101 {
+  idCuentaPagar: number;
+  proveedor: string;
+  numeroFactura: string | null;
+  fecha: string;
+  fechaInicioUso: string;
+  categoria: string | null;
+  costo: number;
+  tasaAnual: number;
+  depreciacionAnio: number;
+  depreciacionAcumulada: number;
 }
 
 export interface GastosManualesAnuales {
@@ -1127,10 +1241,15 @@ export interface ReporteD101 {
   tipoContribuyente: 'fisica' | 'juridica';
   ventasNetas: number;
   ivaAnual: number;
-  comprasCxP: number; // derivado de Cuentas por Pagar del año, sin el IVA acreditable (va al D-104)
+  comprasCxP: number; // derivado de Cuentas por Pagar del año, sin el IVA acreditable (va al D-104) y sin bienes de capital
   gastosManuales: GastosManualesAnuales;
+  /** Depreciación del año de los bienes de capital (ausente en cierres anteriores a esta función). */
+  depreciacion?: number;
+  bienesCapital?: BienCapitalD101[];
   totalGastosDeducibles: number;
-  utilidadNeta: number;
+  utilidadNeta: number; // renta neta gravable; 0 si hubo pérdida
+  /** Pérdida del período (positiva) cuando los gastos superan los ingresos; el impuesto queda en 0. */
+  perdidaPeriodo?: number;
   impuestoRenta: number;
   tramos: string[];
   referenciaTramos?: string | null; // decreto de los tramos usados; ausente en cierres guardados antes de parametrizarlos

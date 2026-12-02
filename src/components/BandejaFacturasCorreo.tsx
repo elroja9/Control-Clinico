@@ -141,7 +141,7 @@ export default function BandejaFacturasCorreo({ version, onImportar, soloLectura
             <li key={f.id} className="p-3 flex flex-col sm:flex-row sm:items-center gap-3 text-xs">
               <div className="min-w-0 flex-1">
                 <p className="font-semibold text-fg text-body break-words sm:truncate">
-                  {f.emisorNombre} <span className="font-normal text-fg-muted text-xs">· {f.tipoDocumento === '04' ? 'Tiquete' : 'Factura'} {f.numeroConsecutivo}</span>
+                  {f.emisorNombre} <span className="font-normal text-fg-muted text-xs">· {f.tipoDocumento === '03' ? 'Nota de crédito' : f.tipoDocumento === '04' ? 'Tiquete' : 'Factura'} {f.numeroConsecutivo}</span>
                 </p>
                 <p className="text-fg-muted break-words sm:truncate">
                   {f.fechaEmision.slice(0, 10)} · <span className="font-semibold text-fg tabular-nums">{colones(f.montoTotal)}</span>

@@ -313,7 +313,10 @@ const secciones = (perfil: string): Seccion[] => {
           sub: 'Cuentas por cobrar',
           pasos: [
             'Debajo del historial se listan las facturas a crédito, las vencidas primero, con los días que faltan o que lleva de atraso.',
-            'Pulse "Registrar Abono" para anotar un pago con su monto, medio de pago y referencia (por ejemplo, el número de SINPE).'
+            'Pulse el botón de abono para anotar un pago: indique el monto ("Cobrar saldo completo" llena el saldo exacto), el medio de pago (obligatorio), la fecha del pago (no puede ser futura ni anterior a la factura) y la referencia (por ejemplo, el número de SINPE).',
+            'Si anula una factura que ya tenía abonos, o emite una Nota de Crédito por más de lo que el cliente debía, lo cobrado de más queda como "Saldo a favor" del cliente (también se muestra en el resumen de la parte superior).',
+            'En "Saldos a favor", el Administrador puede "Aplicar a factura pendiente" (a otra factura del mismo cliente, queda como abono) o "Registrar devolución" (monto, medio de pago, fecha y referencia; el dinero se devuelve fuera del sistema). Si Hacienda rechaza la Nota de Crédito que lo originó y nadie lo había usado, el saldo se revierte solo.',
+            'Si una factura rechazada se reenvía con clave nueva, su cuenta por cobrar toma la fecha nueva y conserva el mismo plazo en días.'
           ]
         }
       ]
@@ -347,8 +350,26 @@ const secciones = (perfil: string): Seccion[] => {
         {
           sub: 'Pagos',
           pasos: [
-            'Cada cuenta muestra su estado: Pendiente, Pagado o Vencido.',
-            'Pulse "Registrar Abono" para anotar un pago parcial o total.'
+            'Cada cuenta muestra su estado: Pendiente, Pagado, Vencido o Anulada.',
+            'Pulse el botón de abono para anotar un pago parcial o total: indique monto, fecha, medio de pago y referencia ("Pagar saldo completo" llena el saldo exacto).',
+            'Si un abono se registró por error, pulse "Revertir" junto al abono e indique el motivo; el monto vuelve al saldo y el abono queda tachado en el historial.'
+          ]
+        },
+        {
+          sub: 'Crédito fiscal, notas de crédito y anulación',
+          pasos: [
+            'Para acreditar IVA en una compra manual debe digitar la clave de 50 dígitos de la factura electrónica del proveedor (también indique la fecha de la factura); sin la clave el campo de IVA queda deshabilitado.',
+            'Las notas de crédito del proveedor se cargan con "Cargar Factura XML" o desde la bandeja de correo: rebajan el saldo de la factura original y, si ya estaba pagada, queda un saldo a favor del proveedor.',
+            'Pulse "Anular" para anular una cuenta completa (indique el motivo): se descuentan del inventario los artículos comprados, se revierten sus pagos y la cuenta sale del D-104 y del D-101. Si el período fiscal ya está cerrado, el sistema le pedirá confirmación.',
+            'Solo el Administrador puede registrar, pagar, revertir o anular; el Contador consulta.'
+          ]
+        },
+        {
+          sub: 'Bienes de capital',
+          pasos: [
+            'Un equipo, mobiliario, vehículo o mejora de larga duración se marca como "Bien de capital (activo depreciable)" al registrar la compra, eligiendo su categoría y la fecha de inicio de uso (por omisión, la de la factura).',
+            'En una cuenta ya registrada o importada, pulse "Clasificar como bien de capital" (o "Quitar clasificación"). Una cuenta clasificada muestra la etiqueta "Bien de capital".',
+            'En el D-101 el bien no se deduce completo en el año de la compra: se deprecia por años con la tasa de su categoría. El crédito fiscal (IVA) del D-104 no cambia. Si el D-101 de un año afectado ya está cerrado, el sistema le pedirá confirmación.'
           ]
         }
       ]
@@ -363,8 +384,10 @@ const secciones = (perfil: string): Seccion[] => {
           img: f('reportes-fiscales'),
           pasos: [
             'Elija el período (D-104) o el año fiscal (D-101).',
-            'El D-104 muestra el débito fiscal de las ventas, el crédito fiscal de las compras y las ventas exentas.',
+            'El D-104 muestra el débito fiscal de las ventas, el crédito fiscal de las compras y las ventas exentas. El desglose tiene una fila por cada código de tarifa de Hacienda usado en el período (13%, 4%, 2%, 1%, 0,5%, exento…), con su base e IVA.',
             'El D-101 calcula ventas netas, gastos deducibles, utilidad neta y el impuesto de renta estimado con los tramos del período (indica el decreto usado). Agregue los gastos anuales que no pasan por Cuentas por Pagar y pulse "Guardar gastos y recalcular" antes de presentar.',
+            'Los bienes de capital (compras clasificadas como tales en Cuentas por Pagar) no entran como compras del año: el D-101 deduce su depreciación anual y los lista con su costo, tasa y depreciación acumulada. Las tasas las define el contador en la tabla de categorías de activos.',
+            'Si los gastos superan a los ingresos, el D-101 muestra la pérdida del período y el impuesto queda en cero. Este sistema no traslada pérdidas a años futuros (confirme con su contador).',
             'Una persona jurídica con ingresos brutos sobre el tope del período paga la tarifa general en lugar de la escala reducida.',
             'Si hay comprobantes sin resolver en Hacienda, el sistema le avisa: verifíquelos antes de declarar.'
           ]

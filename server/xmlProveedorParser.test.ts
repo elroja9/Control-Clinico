@@ -108,9 +108,93 @@ describe('parsearFacturaProveedorXML — archivos inválidos', () => {
     expect(() => parsearFacturaProveedorXML('esto no es un xml')).toThrow();
   });
 
-  it('explica que las Notas de Crédito del proveedor no se importan', () => {
+  it('rechaza la Nota de Débito con un mensaje claro', () => {
+    expect(() => parsearFacturaProveedorXML(facturaXml({ raiz: 'NotaDebitoElectronica', lineas: LINEA_GUANTES, total: '5500' })))
+      .toThrow(/Nota de Débito/);
+  });
+
+  it('una Nota de Crédito sin InformacionReferencia no se puede aplicar', () => {
     expect(() => parsearFacturaProveedorXML(facturaXml({ raiz: 'NotaCreditoElectronica', lineas: LINEA_GUANTES, total: '5500' })))
-      .toThrow(/Nota de Crédito\/Débito/);
+      .toThrow(/InformacionReferencia/);
+  });
+});
+
+const CLAVE_ORIGINAL = '50601092600310112345600100001010000000100100000001';
+
+describe('parsearFacturaProveedorXML — clave y factura', () => {
+  it('lee la clave de 50 dígitos y deja referencia en null', () => {
+    const parsed = parsearFacturaProveedorXML(facturaXml({ lineas: LINEA_GUANTES, total: '5500' }));
+    expect(parsed.tipoComprobante).toBe('01');
+    expect(parsed.clave).toBe('50630092600310112345600100001010000000123100000001');
+    expect(parsed.referencia).toBeNull();
+  });
+
+  it('una clave que no tiene 50 dígitos se ignora (null)', () => {
+    const xml = facturaXml({ lineas: LINEA_GUANTES, total: '5500' }).replace(/<Clave>\d+<\/Clave>/, '<Clave>123</Clave>');
+    expect(parsearFacturaProveedorXML(xml).clave).toBeNull();
+  });
+});
+
+describe('parsearFacturaProveedorXML — nota de crédito', () => {
+  const ncXml = (referencia: string) => facturaXml({ raiz: 'NotaCreditoElectronica', lineas: LINEA_GUANTES, total: '5500' })
+    .replace('</ResumenFactura>', `</ResumenFactura>${referencia}`);
+
+  it('se acepta y trae la referencia v4.4 (TipoDocIR)', () => {
+    const parsed = parsearFacturaProveedorXML(ncXml(`<InformacionReferencia><TipoDocIR>01</TipoDocIR><Numero>${CLAVE_ORIGINAL}</Numero><FechaEmisionIR>2026-09-01T00:00:00-06:00</FechaEmisionIR><Codigo>01</Codigo><Razon>Anula</Razon></InformacionReferencia>`));
+    expect(parsed.tipoComprobante).toBe('03');
+    expect(parsed.referencia).toEqual({ numero: CLAVE_ORIGINAL, tipoDoc: '01' });
+    expect(parsed.montoTotal).toBe(5500);
+  });
+
+  it('acepta la referencia v4.3 (TipoDoc)', () => {
+    const parsed = parsearFacturaProveedorXML(ncXml(`<InformacionReferencia><TipoDoc>01</TipoDoc><Numero>${CLAVE_ORIGINAL}</Numero></InformacionReferencia>`));
+    expect(parsed.referencia?.tipoDoc).toBe('01');
+  });
+});
+
+describe('parsearFacturaProveedorXML — TotalImpuesto', () => {
+  it('lo lee de ResumenFactura', () => {
+    const xml = facturaXml({ lineas: LINEA_GUANTES, total: '5500' }).replace('</ResumenFactura>', '<TotalImpuesto>500.00000</TotalImpuesto></ResumenFactura>');
+    expect(parsearFacturaProveedorXML(xml).totalImpuesto).toBe(500);
+  });
+
+  it('es null si no viene', () => {
+    expect(parsearFacturaProveedorXML(facturaXml({ lineas: LINEA_GUANTES, total: '5500' })).totalImpuesto).toBeNull();
+  });
+
+  it('se convierte a colones en otra moneda', () => {
+    const xml = facturaXml({ moneda: 'USD', tipoCambio: '500', lineas: LINEA_GUANTES, total: '11' })
+      .replace('</ResumenFactura>', '<TotalImpuesto>1.00000</TotalImpuesto></ResumenFactura>');
+    expect(parsearFacturaProveedorXML(xml).totalImpuesto).toBe(500);
+  });
+});
+
+describe('parsearFacturaProveedorXML — IVA neto de la línea', () => {
+  it('usa ImpuestoNeto cuando todos los impuestos de la línea son IVA', () => {
+    const linea = LINEA_GUANTES.replace('<MontoTotalLinea>', '<ImpuestoNeto>500.00000</ImpuestoNeto><MontoTotalLinea>');
+    expect(parsearFacturaProveedorXML(facturaXml({ lineas: linea, total: '5500' })).lineas[0].montoIva).toBe(500);
+  });
+
+  it('con otros impuestos en la línea ignora ImpuestoNeto y suma solo el IVA neto', () => {
+    const linea = LINEA_CERVEZA.replace('<MontoTotalLinea>', '<ImpuestoNeto>6576.87000</ImpuestoNeto><MontoTotalLinea>');
+    expect(parsearFacturaProveedorXML(facturaXml({ lineas: linea, total: '1' })).lineas[0].montoIva).toBeCloseTo(3287.87, 5);
+  });
+});
+
+describe('parsearFacturaProveedorXML — medio de pago', () => {
+  it('v4.4: ResumenFactura/MedioPago/TipoMedioPago (el primero)', () => {
+    const xml = facturaXml({ lineas: LINEA_GUANTES, total: '5500' })
+      .replace('</ResumenFactura>', '<MedioPago><TipoMedioPago>04</TipoMedioPago><MedioPagoOtros>x</MedioPagoOtros></MedioPago><MedioPago><TipoMedioPago>02</TipoMedioPago></MedioPago></ResumenFactura>');
+    expect(parsearFacturaProveedorXML(xml).medioPago).toBe('04');
+  });
+
+  it('v4.3: <MedioPago> en la raíz', () => {
+    const xml = facturaXml({ lineas: LINEA_GUANTES, total: '5500' }).replace('<CondicionVenta>', '<MedioPago>02</MedioPago><CondicionVenta>');
+    expect(parsearFacturaProveedorXML(xml).medioPago).toBe('02');
+  });
+
+  it('es null si no lo trae', () => {
+    expect(parsearFacturaProveedorXML(facturaXml({ lineas: LINEA_GUANTES, total: '5500' })).medioPago).toBeNull();
   });
 });
 

@@ -18,17 +18,30 @@ const MAX_MENSAJES_POR_PASADA = 200;
 const PRESUPUESTO_MS_POR_BUZON = 120000;
 
 // Un comprobante de Hacienda ronda 5-15 KB; un "XML" de varios MB no es una factura.
-const MAX_XML_BYTES = 2 * 1024 * 1024;
+export const MAX_XML_BYTES = 2 * 1024 * 1024;
+
+// Techo técnico de archivos .xml que se leen de UN adjunto .zip: un zip hostil con miles de entradas
+// no puede agotar memoria ni tiempo.
+export const MAX_XML_POR_ZIP = 50;
 
 // Ventana máxima hacia atrás, también en la primera corrida: un buzón con años de historia tardaría
-// horas y traería compras ya registradas. 45 y no 30: el D-104 se declara hasta el 15 del mes
-// siguiente, así que al cerrar el mes hay que alcanzar facturas de los primeros días del anterior.
-const DIAS_HACIA_ATRAS = 45;
+// horas y traería compras ya registradas. Los días vienen de parametros_sistema
+// (cxp_correo_dias_hacia_atras; se recomienda 45 y no 30: el D-104 se declara hasta el 15 del mes
+// siguiente, así que al cerrar el mes hay que alcanzar facturas de los primeros días del anterior).
 
-// Solo lo que el importador de CxP sabe registrar hoy (ver parsearFacturaProveedorXML): las notas de
-// crédito/débito del proveedor se ajustan a mano.
-const TIPOS_COMPROBANTE: Record<string, "01" | "04"> = {
+/** Fecha desde la cual se leen correos: `dias` días antes de `ahora`. */
+export function fechaDesdeCorreo(dias: number, ahora: Date = new Date()): Date {
+  if (!Number.isInteger(dias) || dias < 1) throw new Error("Los días hacia atrás del buzón deben ser un entero mayor o igual a 1.");
+  const desde = new Date(ahora);
+  desde.setDate(desde.getDate() - dias);
+  return desde;
+}
+
+// Solo lo que el importador de CxP sabe registrar (ver parsearFacturaProveedorXML): facturas,
+// tiquetes y notas de crédito. Las notas de débito y el MensajeHacienda se excluyen.
+const TIPOS_COMPROBANTE: Record<string, "01" | "03" | "04"> = {
   FacturaElectronica: "01",
+  NotaCreditoElectronica: "03",
   TiqueteElectronico: "04"
 };
 
@@ -42,7 +55,7 @@ export interface ConfigImap {
 }
 
 export interface MetadatosComprobante {
-  tipoDocumento: "01" | "04";
+  tipoDocumento: "01" | "03" | "04";
   clave: string; // 50 dígitos — llave natural de deduplicación
   numeroConsecutivo: string;
   fechaEmision: string;
@@ -211,8 +224,8 @@ export async function listarCarpetas(config: ConfigImap): Promise<{ ruta: string
 }
 
 /**
- * Metadatos de un comprobante. null si no es una Factura/Tiquete (típicamente el MensajeHacienda
- * que viaja en el mismo correo, o una nota de crédito) o si no tiene una clave válida.
+ * Metadatos de un comprobante. null si no es una Factura/Tiquete/Nota de Crédito (típicamente el
+ * MensajeHacienda que viaja en el mismo correo, o una nota de débito) o si no tiene una clave válida.
  */
 export function extraerMetadatosComprobante(xmlTexto: string): MetadatosComprobante | null {
   let errorDeParseo = false;
@@ -283,8 +296,11 @@ export function extraerXmlDeZip(buffer: Buffer): Promise<{ nombre: string; conte
     const salida: { nombre: string; contenido: Buffer }[] = [];
     yauzl.fromBuffer(buffer, { lazyEntries: true }, (err, zip) => {
       if (err || !zip) return resolve(salida); // zip corrupto: se descarta el adjunto, no el correo
+      let xmlLeidos = 0;
       zip.on("entry", (entry) => {
         if (!/\.xml$/i.test(entry.fileName) || entry.uncompressedSize > MAX_XML_BYTES) return zip.readEntry();
+        // Pasado el tope no se lee ni se sigue recorriendo el zip.
+        if (++xmlLeidos > MAX_XML_POR_ZIP) { zip.close(); return resolve(salida); }
         zip.openReadStream(entry, (errStream, stream) => {
           if (errStream || !stream) return zip.readEntry();
           const trozos: Buffer[] = [];
@@ -349,8 +365,9 @@ async function leerParte(client: ImapFlow, uid: number, part: string): Promise<B
  */
 export async function recolectarComprobantes(
   config: ConfigImap,
-  opciones: { avance: Record<string, AvanceCarpeta>; identificacionEmpresa: string }
+  opciones: { avance: Record<string, AvanceCarpeta>; identificacionEmpresa: string; diasHaciaAtras: number }
 ): Promise<ResultadoRecoleccion> {
+  const desde = fechaDesdeCorreo(opciones.diasHaciaAtras);
   const client = crearClienteImap(config);
   const comprobantes: ComprobanteRecibido[] = [];
   const avance: Record<string, AvanceCarpeta> = { ...opciones.avance };
@@ -375,7 +392,7 @@ export async function recolectarComprobantes(
         continue;
       }
       try {
-        const r = await revisarCarpeta(client, carpeta, { avance: opciones.avance[carpeta], identificacionEmpresa: opciones.identificacionEmpresa, limiteTiempo });
+        const r = await revisarCarpeta(client, carpeta, { avance: opciones.avance[carpeta], identificacionEmpresa: opciones.identificacionEmpresa, limiteTiempo, desde });
         comprobantes.push(...r.comprobantes);
         avance[carpeta] = r.avance;
         mensajesRevisados += r.mensajesRevisados;
@@ -398,7 +415,7 @@ export async function recolectarComprobantes(
 async function revisarCarpeta(
   client: ImapFlow,
   carpeta: string,
-  opciones: { avance?: AvanceCarpeta; identificacionEmpresa: string; limiteTiempo: number }
+  opciones: { avance?: AvanceCarpeta; identificacionEmpresa: string; limiteTiempo: number; desde: Date }
 ): Promise<{ comprobantes: ComprobanteRecibido[]; avance: AvanceCarpeta; mensajesRevisados: number; descartados: number; alDia: boolean }> {
   const comprobantes: ComprobanteRecibido[] = [];
   let mensajesRevisados = 0;
@@ -411,8 +428,7 @@ async function revisarCarpeta(
   const desdeUid = previo && previo.uidValidity !== 0 && previo.uidValidity === uidValidity ? previo.uid : 0;
   let ultimoUid = desdeUid;
 
-  const desde = new Date();
-  desde.setDate(desde.getDate() - DIAS_HACIA_ATRAS);
+  const desde = opciones.desde;
 
   // "N:*" siempre devuelve al menos el último mensaje aunque no haya nada más nuevo que N: se filtra a mano.
   const criterio = desdeUid > 0 ? { since: desde, uid: `${desdeUid + 1}:*` } : { since: desde };

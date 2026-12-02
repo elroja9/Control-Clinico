@@ -83,7 +83,7 @@ export interface LineaFacturaCalculada extends LineaFacturaInput {
  * real de este negocio; si alguna vez se factura una venta que sí califica bajo el artículo 32
  * num. 1 RLIVA, debe codificarse aparte (no hay forma de distinguirlo hoy solo con el %).
  */
-function mapearCodigoTarifaIva(porcentajeIva: number): string {
+export function mapearCodigoTarifaIva(porcentajeIva: number): string {
   if (porcentajeIva >= 12.5) return "08"; // 13% general
   if (porcentajeIva >= 3.5) return "04"; // 4%
   if (porcentajeIva >= 1.5) return "03"; // 2%

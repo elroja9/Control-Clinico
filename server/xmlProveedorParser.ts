@@ -34,10 +34,20 @@ export interface FacturaProveedorParseada {
     correo: string | null;
     direccion: string | null;
   };
-  // "01" Factura Electrónica o "04" Tiquete Electrónico. Solo una factura a nombre de la empresa
-  // (receptorIdentificacion = su cédula) da derecho a crédito fiscal; un tiquete no.
-  tipoComprobante: "01" | "04";
+  // "01" Factura Electrónica, "03" Nota de Crédito Electrónica o "04" Tiquete Electrónico. Solo una
+  // factura a nombre de la empresa (receptorIdentificacion = su cédula) da derecho a crédito fiscal;
+  // un tiquete no.
+  tipoComprobante: "01" | "03" | "04";
   receptorIdentificacion: string | null;
+  // Clave de 50 dígitos del comprobante (null si el XML no la trae o no tiene 50 dígitos).
+  clave: string | null;
+  // Solo en la Nota de Crédito: el documento que corrige (su clave y su tipo, p. ej. "01").
+  referencia: { numero: string; tipoDoc: string | null } | null;
+  // Medio de pago declarado por el proveedor (v4.4: ResumenFactura/MedioPago/TipoMedioPago; v4.3:
+  // <MedioPago> en la raíz). null si no lo trae.
+  medioPago: string | null;
+  // ResumenFactura/TotalImpuesto en colones (null si no lo trae): sirve para cruzar contra el IVA de las líneas.
+  totalImpuesto: number | null;
   numeroFacturaProv: string;
   fechaEmision: string;
   condicionVenta: "01" | "02";
@@ -59,6 +69,15 @@ function textoDe(padre: Element | null, tag: string): string {
   return padre.getElementsByTagName(tag)[0]?.textContent?.trim() || "";
 }
 
+/** Primer hijo DIRECTO con ese nombre (getElementsByTagName también baja a los nietos). */
+function hijoDirecto(padre: Element | null, tag: string): Element | null {
+  if (!padre) return null;
+  for (let n = padre.firstChild; n; n = n.nextSibling) {
+    if (n.nodeType === 1 && (n as Element).tagName === tag) return n as Element;
+  }
+  return null;
+}
+
 export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorParseada {
   // xmldom no lanza ante un XML mal formado: lo reporta al errorHandler y devuelve lo que alcanzó
   // a leer. Sin esto, un archivo truncado o que no es XML terminaba con un mensaje engañoso
@@ -76,11 +95,11 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
   }
 
   const raiz = doc.documentElement;
-  if (raiz && (raiz.tagName === "NotaCreditoElectronica" || raiz.tagName === "NotaDebitoElectronica")) {
-    throw new Error("Este XML es una Nota de Crédito/Débito del proveedor. Por ahora solo se pueden importar Facturas y Tiquetes; ajuste la cuenta por pagar a mano.");
+  if (raiz && raiz.tagName === "NotaDebitoElectronica") {
+    throw new Error("Este XML es una Nota de Débito del proveedor. No se puede importar; ajuste la cuenta por pagar a mano.");
   }
-  if (!raiz || (raiz.tagName !== "FacturaElectronica" && raiz.tagName !== "TiqueteElectronico")) {
-    throw new Error("El archivo no es una Factura o Tiquete Electrónico (se esperaba <FacturaElectronica> o <TiqueteElectronico> como elemento raíz).");
+  if (!raiz || (raiz.tagName !== "FacturaElectronica" && raiz.tagName !== "TiqueteElectronico" && raiz.tagName !== "NotaCreditoElectronica")) {
+    throw new Error("El archivo no es una Factura, Tiquete o Nota de Crédito Electrónica (se esperaba <FacturaElectronica>, <TiqueteElectronico> o <NotaCreditoElectronica> como elemento raíz).");
   }
 
   const emisorEl = doc.getElementsByTagName("Emisor")[0] || null;
@@ -119,7 +138,20 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
   const tipoCambio = enOtraMoneda ? tipoCambioRaw : 1;
   const aColones = (monto: number): number => enOtraMoneda ? Math.round(monto * tipoCambio * 100) / 100 : monto;
 
-  const tipoComprobante: "01" | "04" = raiz.tagName === "TiqueteElectronico" ? "04" : "01";
+  const tipoComprobante: "01" | "03" | "04" = raiz.tagName === "TiqueteElectronico" ? "04" : raiz.tagName === "NotaCreditoElectronica" ? "03" : "01";
+  const claveTexto = (hijoDirecto(raiz, "Clave")?.textContent || "").replace(/\D/g, "");
+  const clave = claveTexto.length === 50 ? claveTexto : null;
+
+  // La nota de crédito corrige otro comprobante: <InformacionReferencia><Numero> trae la clave de la
+  // factura original y <TipoDocIR> (v4.4) o <TipoDoc> (v4.3) su tipo. Sin ella no hay a qué aplicarla.
+  let referencia: FacturaProveedorParseada["referencia"] = null;
+  if (tipoComprobante === "03") {
+    const refEl = doc.getElementsByTagName("InformacionReferencia")[0] || null;
+    const numeroRef = textoDe(refEl, "Numero").replace(/\D/g, "");
+    if (!numeroRef) throw new Error("La Nota de Crédito no indica la factura que corrige (<InformacionReferencia><Numero>), así que no se puede aplicar.");
+    referencia = { numero: numeroRef, tipoDoc: textoDe(refEl, "TipoDocIR") || textoDe(refEl, "TipoDoc") || null };
+  }
+
   const receptorEl = doc.getElementsByTagName("Receptor")[0] || null;
   const receptorIdentificacion = textoDe(receptorEl?.getElementsByTagName("Identificacion")[0] || null, "Numero").replace(/[^0-9]/g, "") || null;
   const numeroFacturaProv = textoDe(raiz, "NumeroConsecutivo");
@@ -159,18 +191,26 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
     // <Impuesto>, así que esas líneas quedaban con tarifas imposibles (4.5%, 11.66%...) y con el
     // impuesto equivocado como crédito fiscal. Un <Impuesto> sin <Codigo> se toma como IVA. Lo
     // exonerado no se pagó, así que no da crédito.
-    const impuestosIva = Array.from(lineaEl.getElementsByTagName("Impuesto")).filter(imp => {
+    const todosImpuestos = Array.from(lineaEl.getElementsByTagName("Impuesto"));
+    const impuestosIva = todosImpuestos.filter(imp => {
       const codigo = imp.getElementsByTagName("Codigo")[0]?.textContent?.trim();
       return !codigo || CODIGOS_IVA.has(codigo);
     });
     const tarifaStr = impuestosIva.map(imp => textoDe(imp, "Tarifa")).find(t => !!t) || "";
     const porcentajeIva = tarifaStr ? parseFloat(tarifaStr) : 0;
-    const montoIva = impuestosIva.reduce((sum, imp) => {
-      const montoStr = textoDe(imp, "Monto");
-      const monto = montoStr ? parseFloat(montoStr) : subtotal * (porcentajeIva / 100);
-      const exonerado = parseFloat(textoDe(imp.getElementsByTagName("Exoneracion")[0] || null, "MontoExoneracion")) || 0;
-      return sum + monto - exonerado;
-    }, 0);
+    // IVA NETO de la línea. <ImpuestoNeto> (v4.4) ya trae el impuesto menos lo exonerado, pero suma
+    // TODOS los impuestos de la línea: solo se usa si todos son IVA. Si no, o si no viene, se calcula
+    // por <Impuesto>: Monto − Exoneracion/MontoExoneracion (lo exonerado no se pagó).
+    const impuestoNetoStr = textoDe(lineaEl, "ImpuestoNeto");
+    const impuestoNeto = impuestoNetoStr ? parseFloat(impuestoNetoStr) : NaN;
+    const montoIva = Number.isFinite(impuestoNeto) && todosImpuestos.length === impuestosIva.length
+      ? impuestoNeto
+      : impuestosIva.reduce((sum, imp) => {
+        const montoStr = textoDe(imp, "Monto");
+        const monto = montoStr ? parseFloat(montoStr) : subtotal * (porcentajeIva / 100);
+        const exonerado = parseFloat(textoDe(imp.getElementsByTagName("Exoneracion")[0] || null, "MontoExoneracion")) || 0;
+        return sum + monto - exonerado;
+      }, 0);
 
     return {
       codigoCabys,
@@ -191,5 +231,14 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
   // Las líneas ya vienen convertidas, así que el respaldo por suma NO se vuelve a convertir.
   const montoTotal = montoTotalStr ? aColones(parseFloat(montoTotalStr)) : lineas.reduce((sum, l) => sum + l.total, 0);
 
-  return { proveedor, tipoComprobante, receptorIdentificacion, numeroFacturaProv, fechaEmision, condicionVenta, plazoDias, moneda, tipoCambio, lineas, montoTotal };
+  const totalImpuestoStr = textoDe(resumenEl, "TotalImpuesto");
+  const totalImpuestoRaw = totalImpuestoStr ? parseFloat(totalImpuestoStr) : NaN;
+  const totalImpuesto = Number.isFinite(totalImpuestoRaw) ? aColones(totalImpuestoRaw) : null;
+
+  // v4.4: <ResumenFactura><MedioPago><TipoMedioPago> (puede repetirse: se toma el primero).
+  // v4.3: <MedioPago> con el código directo en la raíz.
+  const medioPagoRaw = textoDe(hijoDirecto(resumenEl, "MedioPago"), "TipoMedioPago") || (hijoDirecto(raiz, "MedioPago")?.textContent || "").trim();
+  const medioPago = /^\d{2}$/.test(medioPagoRaw) ? medioPagoRaw : null;
+
+  return { proveedor, tipoComprobante, receptorIdentificacion, clave, referencia, medioPago, totalImpuesto, numeroFacturaProv, fechaEmision, condicionVenta, plazoDias, moneda, tipoCambio, lineas, montoTotal };
 }

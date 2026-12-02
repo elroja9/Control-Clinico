@@ -3,6 +3,7 @@ import { Company, ReporteD104, ReporteD101, GastosManualesAnuales, CierreFiscal 
 import { FileSpreadsheet, AlertTriangle, Lock, CheckCircle, Archive } from 'lucide-react';
 import { confirmar } from './ui/Feedback';
 import { colones } from '../utils/facturacion';
+import { filasTarifasD104 } from '../utils/d104Tarifas';
 import { PageHeader } from './ui/PageHeader';
 import { StatCard } from './ui/StatCard';
 import { Card, CardHeader, CardBody } from './ui/Card';
@@ -69,6 +70,9 @@ export default function ReportesFiscales({ company, soloLectura = false }: Repor
   };
 
   useEffect(() => { cargarD104(periodo); }, [periodo]);
+
+  // Los cierres antiguos traen `tarifas` como objeto; esto lo unifica con el arreglo por código.
+  const filasD104 = d104 ? filasTarifasD104(d104) : [];
 
   // Cierra un período. Si el servidor responde que hay comprobantes que Hacienda todavía no resolvió,
   // los muestra y solo cierra con una segunda confirmación explícita.
@@ -268,27 +272,18 @@ export default function ReportesFiscales({ company, soloLectura = false }: Repor
                 <CardHeader title="Desglose por tarifa" description="Base gravable e IVA del período" />
                 {/* Móvil: cada tarifa como fila apilada (sin scroll horizontal) */}
                 <dl className="sm:hidden divide-y divide-border text-sm">
-                  {([
-                    ['13% (Tarifa General)', d104.tarifas.t13],
-                    ['4% (Reducida)', d104.tarifas.t4],
-                    ['2% (Reducida)', d104.tarifas.t2],
-                    ['1% (Reducida)', d104.tarifas.t1]
-                  ] as const).map(([etiqueta, t]) => (
-                    <div key={etiqueta} className="px-4 py-3">
-                      <dt className="font-medium text-fg">{etiqueta}</dt>
+                  {filasD104.map(t => (
+                    <div key={t.codigo} className="px-4 py-3">
+                      <dt className="font-medium text-fg">{t.descripcion} <span className="text-xs text-fg-muted">(código {t.codigo})</span></dt>
                       <dd className="mt-1 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 text-xs">
                         <span className="text-fg-muted">Base <span className="block text-sm text-fg tabular-nums">{colones(t.base)}</span></span>
-                        <span className="text-fg-muted text-right">IVA <span className="block text-sm font-semibold text-brand-ink tabular-nums">{colones(t.iva)}</span></span>
+                        <span className="text-fg-muted text-right">IVA {t.tarifa > 0
+                          ? <span className="block text-sm font-semibold text-brand-ink tabular-nums">{colones(t.iva)}</span>
+                          : <span className="block text-sm text-fg-subtle">—</span>}</span>
                       </dd>
                     </div>
                   ))}
-                  <div className="px-4 py-3">
-                    <dt className="font-medium text-fg">Exento</dt>
-                    <dd className="mt-1 grid grid-cols-[repeat(2,minmax(0,1fr))] gap-2 text-xs">
-                      <span className="text-fg-muted">Base <span className="block text-sm text-fg tabular-nums">{colones(d104.tarifas.exento.base)}</span></span>
-                      <span className="text-fg-muted text-right">IVA <span className="block text-sm text-fg-subtle">—</span></span>
-                    </dd>
-                  </div>
+                  {filasD104.length === 0 && <p className="px-4 py-3 text-xs text-fg-muted">Sin ventas declarables en este período.</p>}
                 </dl>
                 <div className="hidden sm:block overflow-x-auto">
                   <table className="w-full text-sm border-collapse min-w-[22rem]">
@@ -300,11 +295,16 @@ export default function ReportesFiscales({ company, soloLectura = false }: Repor
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border">
-                      <tr><td className="py-3 px-4 sm:px-6 text-fg">13% (Tarifa General)</td><td className="py-3 px-4 text-right tabular-nums text-fg">{colones(d104.tarifas.t13.base)}</td><td className="py-3 px-4 sm:px-6 text-right tabular-nums font-semibold text-brand-ink">{colones(d104.tarifas.t13.iva)}</td></tr>
-                      <tr><td className="py-3 px-4 sm:px-6 text-fg">4% (Reducida)</td><td className="py-3 px-4 text-right tabular-nums text-fg">{colones(d104.tarifas.t4.base)}</td><td className="py-3 px-4 sm:px-6 text-right tabular-nums font-semibold text-brand-ink">{colones(d104.tarifas.t4.iva)}</td></tr>
-                      <tr><td className="py-3 px-4 sm:px-6 text-fg">2% (Reducida)</td><td className="py-3 px-4 text-right tabular-nums text-fg">{colones(d104.tarifas.t2.base)}</td><td className="py-3 px-4 sm:px-6 text-right tabular-nums font-semibold text-brand-ink">{colones(d104.tarifas.t2.iva)}</td></tr>
-                      <tr><td className="py-3 px-4 sm:px-6 text-fg">1% (Reducida)</td><td className="py-3 px-4 text-right tabular-nums text-fg">{colones(d104.tarifas.t1.base)}</td><td className="py-3 px-4 sm:px-6 text-right tabular-nums font-semibold text-brand-ink">{colones(d104.tarifas.t1.iva)}</td></tr>
-                      <tr><td className="py-3 px-4 sm:px-6 text-fg">Exento</td><td className="py-3 px-4 text-right tabular-nums text-fg">{colones(d104.tarifas.exento.base)}</td><td className="py-3 px-4 sm:px-6 text-right text-fg-subtle">—</td></tr>
+                      {filasD104.map(t => (
+                        <tr key={t.codigo}>
+                          <td className="py-3 px-4 sm:px-6 text-fg">{t.descripcion} <span className="text-xs text-fg-muted">(código {t.codigo})</span></td>
+                          <td className="py-3 px-4 text-right tabular-nums text-fg">{colones(t.base)}</td>
+                          {t.tarifa > 0
+                            ? <td className="py-3 px-4 sm:px-6 text-right tabular-nums font-semibold text-brand-ink">{colones(t.iva)}</td>
+                            : <td className="py-3 px-4 sm:px-6 text-right text-fg-subtle">—</td>}
+                        </tr>
+                      ))}
+                      {filasD104.length === 0 && <tr><td colSpan={3} className="py-3 px-4 sm:px-6 text-xs text-fg-muted">Sin ventas declarables en este período.</td></tr>}
                     </tbody>
                   </table>
                 </div>
@@ -376,11 +376,55 @@ export default function ReportesFiscales({ company, soloLectura = false }: Repor
               <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] lg:grid-cols-4 gap-3">
                 <StatCard label="Ventas Netas" value={colones(d101.ventasNetas)} className={STAT_MOVIL} />
                 <div className="min-w-0">
-                  <StatCard label="Compras (CxP, sin IVA)" value={colones(d101.comprasCxP)} delta={{ value: 'El IVA de las compras se recupera en el D-104, no se deduce aquí.' }} className={`h-full ${STAT_MOVIL}`} />
+                  <StatCard label="Compras (CxP, sin IVA)" value={colones(d101.comprasCxP)} delta={{ value: 'El IVA de las compras se recupera en el D-104, no se deduce aquí. Los bienes de capital se deprecian aparte.' }} className={`h-full ${STAT_MOVIL}`} />
                 </div>
                 <StatCard label="Gastos Deducibles" value={colones(d101.totalGastosDeducibles)} className={STAT_MOVIL} />
-                <StatCard label="Utilidad Neta" value={colones(d101.utilidadNeta)} className={`bg-brand-soft border-brand/25 ${STAT_MOVIL}`} />
+                {(d101.perdidaPeriodo ?? 0) > 0
+                  ? <StatCard label="Pérdida del período" value={colones(d101.perdidaPeriodo ?? 0)} className={`bg-warning-soft border-warning/25 ${STAT_MOVIL}`} />
+                  : <StatCard label="Utilidad Neta" value={colones(d101.utilidadNeta)} className={`bg-brand-soft border-brand/25 ${STAT_MOVIL}`} />}
               </div>
+
+              {(d101.perdidaPeriodo ?? 0) > 0 && (
+                <div className="p-3 bg-warning-soft border border-warning/25 rounded-card flex items-start gap-2 text-xs text-warning">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>Los gastos deducibles superan los ingresos: el impuesto de renta es ₡0. Las empresas de servicios no pueden trasladar esta pérdida a años futuros (solo las agrícolas e industriales); este sistema no arrastra pérdidas. Confirme el tratamiento con su contador.</span>
+                </div>
+              )}
+
+              {(d101.bienesCapital?.length ?? 0) > 0 && (
+                <Card className="min-w-0 max-w-full">
+                  <CardHeader title="Bienes de capital" description={`Depreciación de línea recta deducida en ${d101.anio}: ${colones(d101.depreciacion ?? 0)}`} />
+                  <div className="overflow-x-auto max-w-full">
+                    <table className="w-full text-sm border-collapse min-w-[40rem]">
+                      <thead>
+                        <tr className="bg-surface-muted text-fg-muted text-caption uppercase tracking-wider">
+                          <th scope="col" className="text-left py-2.5 px-4 font-semibold">Bien</th>
+                          <th scope="col" className="text-left py-2.5 px-4 font-semibold">Factura</th>
+                          <th scope="col" className="text-right py-2.5 px-4 font-semibold">Costo</th>
+                          <th scope="col" className="text-right py-2.5 px-4 font-semibold">Tasa</th>
+                          <th scope="col" className="text-right py-2.5 px-4 font-semibold whitespace-nowrap">Depreciación del año</th>
+                          <th scope="col" className="text-right py-2.5 px-4 font-semibold whitespace-nowrap">Acumulada</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {d101.bienesCapital!.map(b => (
+                          <tr key={b.idCuentaPagar}>
+                            <td className="py-3 px-4 text-fg">
+                              {b.categoria ?? 'Sin categoría'}
+                              <span className="block text-xs text-fg-muted">{b.proveedor} · en uso desde {b.fechaInicioUso}</span>
+                            </td>
+                            <td className="py-3 px-4 text-fg-muted whitespace-nowrap">{b.numeroFactura ?? '—'}<span className="block text-xs">{b.fecha}</span></td>
+                            <td className="py-3 px-4 text-right tabular-nums text-fg whitespace-nowrap">{colones(b.costo)}</td>
+                            <td className="py-3 px-4 text-right tabular-nums text-fg whitespace-nowrap">{b.tasaAnual}%</td>
+                            <td className="py-3 px-4 text-right tabular-nums font-semibold text-brand-ink whitespace-nowrap">{colones(b.depreciacionAnio)}</td>
+                            <td className="py-3 px-4 text-right tabular-nums text-fg whitespace-nowrap">{colones(b.depreciacionAcumulada)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </Card>
+              )}
 
               <Card>
                 <CardHeader title="Gastos anuales que no pasan por Cuentas por Pagar" description="Se suman a los gastos deducibles del año" />
