@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { slotLibre, haySolapeConCitas, validarTransicionEstado, fechaHoraEsPasada, esFechaHoraValida } from './citasReglas';
+import { slotLibre, haySolapeConCitas, validarTransicionEstado, fechaHoraEsPasada, esFechaHoraValida, validarDatosDomicilio } from './citasReglas';
 
 const tramos = [{ abre: '08:00', cierra: '18:00' }];
 
@@ -67,6 +67,41 @@ describe('validarTransicionEstado', () => {
     expect(validarTransicionEstado('CONFIRMADA', 'COMPLETADA')).toBeNull();
     expect(validarTransicionEstado('CANCELADA', 'PROGRAMADA')).toBeNull();
     expect(validarTransicionEstado('CANCELADA', 'CANCELADA')).toBeNull();
+  });
+});
+
+describe('validarDatosDomicilio', () => {
+  const base = { direccionDomicilio: '  Parque Central, San José  ', pacienteLat: 9.93, pacienteLng: '-84.08', domicilioDetalles: '  Casa azul  ' };
+
+  it('normaliza y acepta coordenadas numéricas en texto', () => {
+    const r = validarDatosDomicilio(base, { exigirDetalles: true });
+    expect(r).toEqual({ ok: true, datos: { direccionDomicilio: 'Parque Central, San José', pacienteLat: 9.93, pacienteLng: -84.08, domicilioDetalles: 'Casa azul' } });
+  });
+  it('detalles vacíos quedan en null si no se exigen y fallan si se exigen', () => {
+    const sin = { ...base, domicilioDetalles: '   ' };
+    const ok = validarDatosDomicilio(sin, { exigirDetalles: false });
+    expect(ok.ok && ok.datos.domicilioDetalles).toBeNull();
+    const err = validarDatosDomicilio(sin, { exigirDetalles: true });
+    expect(err).toEqual({ ok: false, error: 'Indique los detalles adicionales de la ubicación (señas, color de la casa, piso…).' });
+  });
+  it('exige dirección y respeta el máximo de 255', () => {
+    expect(validarDatosDomicilio({ ...base, direccionDomicilio: ' ' }, { exigirDetalles: false }).ok).toBe(false);
+    expect(validarDatosDomicilio({ ...base, direccionDomicilio: 'a'.repeat(256) }, { exigirDetalles: false }).ok).toBe(false);
+    expect(validarDatosDomicilio({ ...base, direccionDomicilio: 'a'.repeat(255) }, { exigirDetalles: false }).ok).toBe(true);
+  });
+  it('rechaza coordenadas ausentes, no numéricas o fuera de rango', () => {
+    const msg = 'Busque y seleccione el punto de referencia en el buscador de Google para ubicar la visita.';
+    for (const parcial of [
+      { pacienteLat: undefined }, { pacienteLng: null }, { pacienteLat: 'abc' }, { pacienteLat: '' },
+      { pacienteLat: NaN }, { pacienteLat: 91 }, { pacienteLng: -181 }, { pacienteLng: Infinity },
+    ]) {
+      expect(validarDatosDomicilio({ ...base, ...parcial }, { exigirDetalles: false })).toEqual({ ok: false, error: msg });
+    }
+    expect(validarDatosDomicilio({ ...base, pacienteLat: -90, pacienteLng: 180 }, { exigirDetalles: false }).ok).toBe(true);
+  });
+  it('respeta el máximo de 500 en detalles', () => {
+    expect(validarDatosDomicilio({ ...base, domicilioDetalles: 'a'.repeat(501) }, { exigirDetalles: false }).ok).toBe(false);
+    expect(validarDatosDomicilio({ ...base, domicilioDetalles: 'a'.repeat(500) }, { exigirDetalles: false }).ok).toBe(true);
   });
 });
 

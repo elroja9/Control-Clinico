@@ -4,9 +4,11 @@ import FacturarModal from './FacturarModal';
 import SelectorPersona from './SelectorPersona';
 import { notify, confirmar } from './ui/Feedback';
 import { Button, Badge, Card, CardBody, EmptyState, Field, Input, PageHeader, ResponsiveModal, SegmentedControl, Select, Textarea } from './ui';
+import { BuscadorLugar } from './ui/BuscadorLugar';
 import { terminoPersona } from '../utils/terminoPersona';
 import { capitalizar, type TerminosEmpresa } from '../utils/terminosEmpresa';
 import { servicioCompatible } from '../utils/modalidad';
+import { cambioVisibleParaPaciente } from '../utils/citaCambios';
 import { formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
 import {
   Calendar as CalendarIcon,
@@ -143,6 +145,12 @@ export default function AgendaCalendar({
   const [formDoctorId, setFormDoctorId] = useState<number>(currentUser.id);
   const [formError, setFormError] = useState<string>('');
   const [formCasoId, setFormCasoId] = useState<string>('');
+  // Modalidad y ubicación de la visita (solo se usan con DOMICILIO)
+  const [formTipoVisita, setFormTipoVisita] = useState<'CONSULTORIO' | 'DOMICILIO'>('CONSULTORIO');
+  const [formDireccion, setFormDireccion] = useState<string>('');
+  const [formLat, setFormLat] = useState<number | null>(null);
+  const [formLng, setFormLng] = useState<number | null>(null);
+  const [formDetalles, setFormDetalles] = useState<string>('');
 
   // Calendar block form state
   const [isBlockFormOpen, setIsBlockFormOpen] = useState(false);
@@ -184,10 +192,21 @@ export default function AgendaCalendar({
 
   // Servicios activos de la empresa, para elegir en el formulario de cita y autocompletar duración
   const companyServicios = servicios.filter(s => s.idCompania === activeCompanyId && s.activo);
-  // El selector solo ofrece servicios compatibles con el tipo de visita de la cita (las citas nuevas son en consultorio);
+  // El selector solo ofrece servicios compatibles con el tipo de visita elegido en el formulario;
   // se conserva el ya elegido para no dejar el campo en blanco al editar una cita antigua.
-  const tipoVisitaForm: 'CONSULTORIO' | 'DOMICILIO' = selectedCita?.tipoVisita === 'DOMICILIO' ? 'DOMICILIO' : 'CONSULTORIO';
-  const serviciosParaForm = companyServicios.filter(s => servicioCompatible(s.modalidad, tipoVisitaForm) || s.id.toString() === formServicioId);
+  const serviciosParaForm = companyServicios.filter(s => servicioCompatible(s.modalidad, formTipoVisita) || s.id.toString() === formServicioId);
+
+  // El traslado guardado solo sigue vigente si la cita ya era a domicilio y el punto no cambió.
+  const ubicacionSinCambios =
+    selectedCita?.tipoVisita === 'DOMICILIO' &&
+    formTipoVisita === 'DOMICILIO' &&
+    formDireccion.trim() === (selectedCita.direccionDomicilio ?? '').trim() &&
+    formLat === (selectedCita.pacienteLat ?? null) &&
+    formLng === (selectedCita.pacienteLng ?? null);
+
+  // Solicitud hecha por el paciente en línea que el personal aún no confirma
+  const esSolicitudEnLinea = (c: Cita) => c.origen === 'EN_LINEA' && c.estadoCita === 'PROGRAMADA';
+  const TEXTO_EN_LINEA = 'En línea · por confirmar';
 
   // Casos abiertos del cliente elegido (más el ya ligado a la cita, aunque esté cerrado, para no perderlo al editar)
   const casosParaForm = esLegal
@@ -281,8 +300,8 @@ export default function AgendaCalendar({
   // Open creation form
   const handleOpenNewCita = (date?: string, timeSlot?: string, prellenado?: { idPaciente: number; idCaso: number | null }) => {
     setSelectedCita(null);
-    const firstPatient = patients[0];
-    setFormPatientId(prellenado ? prellenado.idPaciente.toString() : firstPatient?.id.toString() || '');
+    // Una cita nueva parte sin persona elegida: preseleccionar a la primera de la lista permitía agendar a la equivocada
+    setFormPatientId(prellenado ? prellenado.idPaciente.toString() : '');
     setFormCasoId(prellenado?.idCaso != null ? prellenado.idCaso.toString() : '');
     setFormDate(date || formatDateString(currentDate));
     setFormTime(timeSlot || '09:00');
@@ -293,8 +312,20 @@ export default function AgendaCalendar({
     setFormNotes(casoPrellenado ? `Caso: ${casoPrellenado.titulo}${casoPrellenado.numeroExpediente ? ` · Exp. ${casoPrellenado.numeroExpediente}` : ''}` : '');
     setFormStatus('PROGRAMADA');
     setFormDoctorId(currentUser.id);
+    setFormTipoVisita('CONSULTORIO');
+    setFormDireccion('');
+    setFormLat(null);
+    setFormLng(null);
+    setFormDetalles('');
     setFormError('');
     setIsFormOpen(true);
+  };
+
+  // Cambia la modalidad; si el servicio elegido no es compatible con la nueva, se limpia
+  const cambiarTipoVisita = (nuevo: 'CONSULTORIO' | 'DOMICILIO') => {
+    setFormTipoVisita(nuevo);
+    const elegido = companyServicios.find(s => s.id.toString() === formServicioId);
+    if (elegido && !servicioCompatible(elegido.modalidad, nuevo)) setFormServicioId('');
   };
 
   // Solicitud externa (desde un caso): abre el formulario con cliente y caso ya elegidos
@@ -320,6 +351,11 @@ export default function AgendaCalendar({
     setFormNotes(cita.notas);
     setFormStatus(cita.estadoCita);
     setFormDoctorId(cita.idUsuarioNutricionista);
+    setFormTipoVisita(cita.tipoVisita === 'DOMICILIO' ? 'DOMICILIO' : 'CONSULTORIO');
+    setFormDireccion(cita.direccionDomicilio ?? '');
+    setFormLat(cita.pacienteLat ?? null);
+    setFormLng(cita.pacienteLng ?? null);
+    setFormDetalles(cita.domicilioDetalles ?? '');
     setFormError('');
     setIsFormOpen(true);
   };
@@ -413,6 +449,23 @@ export default function AgendaCalendar({
     const patient = patients.find(p => p.id === parseInt(formPatientId));
     if (!patient) return;
 
+    // Domicilio: el punto debe estar ubicado en Google y, si es nuevo o cambió, llevar detalles.
+    // Solo se exige en alta, al cambiar a domicilio o al cambiar la ubicación: una cita antigua
+    // sin cambios en su ubicación puede cambiar de estado o editarse sin re-ubicarla.
+    if (formTipoVisita === 'DOMICILIO' && !(selectedCita && ubicacionSinCambios)) {
+      const enfocar = (selector: string) => setTimeout(() => (document.querySelector(selector) as HTMLElement | null)?.focus(), 0);
+      if (formLat == null || formLng == null) {
+        setFormError('Busque y seleccione el punto de referencia en el buscador de Google.');
+        enfocar('#agenda-domicilio-lugar');
+        return;
+      }
+      if ((!selectedCita || !ubicacionSinCambios) && !formDetalles.trim()) {
+        setFormError('Indique los detalles adicionales de la ubicación.');
+        enfocar('[data-campo="domicilio-detalles"]');
+        return;
+      }
+    }
+
     const fullFechaHora = `${formDate}T${formTime}`;
 
     const slotChanged = !selectedCita || selectedCita.fechaHora !== fullFechaHora || selectedCita.idUsuarioNutricionista !== formDoctorId;
@@ -464,11 +517,13 @@ export default function AgendaCalendar({
       duracionMinutos: formDuration,
       estadoCita: estado,
       notas: formNotes,
-      tipoVisita: selectedCita ? selectedCita.tipoVisita : 'CONSULTORIO',
-      direccionDomicilio: selectedCita?.direccionDomicilio,
-      pacienteLat: selectedCita?.pacienteLat,
-      pacienteLng: selectedCita?.pacienteLng,
-      tiempoTrasladoMinutos: selectedCita?.tiempoTrasladoMinutos,
+      tipoVisita: formTipoVisita,
+      direccionDomicilio: formTipoVisita === 'DOMICILIO' ? formDireccion : null,
+      pacienteLat: formTipoVisita === 'DOMICILIO' ? formLat : null,
+      pacienteLng: formTipoVisita === 'DOMICILIO' ? formLng : null,
+      domicilioDetalles: formTipoVisita === 'DOMICILIO' ? formDetalles.trim() : null,
+      // El servidor recalcula el traslado; solo se conserva el valor si nada de la ubicación cambió
+      tiempoTrasladoMinutos: ubicacionSinCambios ? selectedCita?.tiempoTrasladoMinutos ?? null : null,
       // Solo el perfil Legal liga citas a casos (el servidor valida que el caso sea del cliente);
       // los demás perfiles envían la cita exactamente como antes, sin el campo.
       ...(esLegal ? { idCaso: formCasoId ? parseInt(formCasoId) : null } : {})
@@ -491,7 +546,13 @@ export default function AgendaCalendar({
     if (citaGuardada.advertencia) notify.warning(citaGuardada.advertencia);
 
     // --- Real SMTP Notification Triggers ---
-    if (activeSmtp.activo) {
+    // Marcar una cita como atendida o no asistida es control interno: no se avisa al paciente
+    // salvo que además cambie la fecha u hora.
+    const soloCierreInterno =
+      !!selectedCita &&
+      (estado === 'COMPLETADA' || estado === 'NO_ASISTIO') &&
+      selectedCita.fechaHora === savedCita.fechaHora;
+    if (activeSmtp.activo && !soloCierreInterno) {
       let tipoNotif: 'CONFIRMACION' | 'CANCELACION' | 'MODIFICACION';
       if (!selectedCita) {
         tipoNotif = 'CONFIRMACION';
@@ -501,6 +562,8 @@ export default function AgendaCalendar({
         tipoNotif = 'CONFIRMACION';
       } else {
         // Cambio de fecha u hora (y cualquier otra edición): MODIFICACION, como antes.
+        // Solo se avisa si cambió algo que el paciente ve (no notas internas).
+        if (!cambioVisibleParaPaciente(selectedCita, savedCita)) return;
         tipoNotif = 'MODIFICACION';
       }
 
@@ -523,7 +586,7 @@ export default function AgendaCalendar({
         })
         .catch((err: any) => {
           console.error('Error enviando notificación SMTP:', err);
-          notify.warning(`La cita se guardó, pero no se pudo enviar la notificación por correo: ${err.message}`);
+          notify.warning('La cita se guardó, pero no se pudo enviar el aviso por correo. Revise Personalizar Clínica › Correo SMTP.');
         });
     }
   };
@@ -574,6 +637,22 @@ export default function AgendaCalendar({
     if (ok) guardarCita('CANCELADA');
   };
 
+  const ETIQUETA_ESTADO_CITA: Record<Cita['estadoCita'], string> = {
+    PROGRAMADA: 'Programada (sin confirmar)',
+    CONFIRMADA: 'Confirmada',
+    CANCELADA: 'Cancelada',
+    COMPLETADA: 'Completada (atendida)',
+    NO_ASISTIO: 'No asistió'
+  };
+  const etiquetaEstadoCita = (estado: Cita['estadoCita']) => ETIQUETA_ESTADO_CITA[estado] ?? estado;
+
+  const handleIniciarConsultaDesdeDialogo = (cita: Cita) => {
+    const paciente = patients.find(p => p.id === cita.idPaciente);
+    if (!paciente) return;
+    setIsFormOpen(false);
+    onStartConsultation(paciente, cita.id);
+  };
+
   const handleAbrirFacturar = (cita: Cita) => {
     setFacturaCita(cita);
   };
@@ -589,6 +668,21 @@ export default function AgendaCalendar({
       default: return 'bg-surface-muted border-border text-fg-muted';
     }
   };
+
+  // Solicitud en línea por confirmar: violeta con borde punteado y barra lateral (no choca con los
+  // colores de estado: celeste, marca, verde, ámbar y gris). El color no es la única señal: también
+  // lleva el texto "En línea · por confirmar".
+  const CLASE_EN_LINEA = 'bg-violet-50 border-violet-500 border-dashed border-l-4 text-violet-900 hover:brightness-95';
+  const colorCita = (cita: Cita) => (esSolicitudEnLinea(cita) ? CLASE_EN_LINEA : getStatusColor(cita.estadoCita));
+
+  const LEYENDA_COLORES: { clave: string; etiqueta: string; clase: string }[] = [
+    { clave: 'EN_LINEA', etiqueta: TEXTO_EN_LINEA, clase: CLASE_EN_LINEA },
+    { clave: 'PROGRAMADA', etiqueta: 'Programada', clase: getStatusColor('PROGRAMADA') },
+    { clave: 'CONFIRMADA', etiqueta: 'Confirmada', clase: getStatusColor('CONFIRMADA') },
+    { clave: 'COMPLETADA', etiqueta: 'Completada', clase: getStatusColor('COMPLETADA') },
+    { clave: 'NO_ASISTIO', etiqueta: 'No asistió', clase: getStatusColor('NO_ASISTIO') },
+    { clave: 'CANCELADA', etiqueta: 'Cancelada', clase: getStatusColor('CANCELADA') }
+  ];
 
   // Rayado suave para horarios bloqueados (usa tokens, no colores fijos)
   const CLASE_BLOQUEO = 'bg-surface-muted bg-[repeating-linear-gradient(45deg,transparent,transparent_6px,var(--color-border)_6px,var(--color-border)_7px)]';
@@ -678,9 +772,9 @@ export default function AgendaCalendar({
                   tabIndex={0}
                   onClick={(e) => handleOpenEditCita(cita, e)}
                   onKeyDown={activarConTeclado(() => handleOpenEditCita(cita))}
-                  className={`px-1 py-0.5 rounded-md text-caption font-semibold truncate border flex items-center gap-0.5 transition-colors ${CLASE_FOCO} ${getStatusColor(cita.estadoCita)}`}
-                  title={`${time} - ${patient?.nombreCompleto}${esDomicilio ? ` · Domicilio: ${cita.direccionDomicilio || 'sin dirección'}` : ''}`}
-                  aria-label={`Cita ${time} con ${patient?.nombreCompleto || persona.minuscula}, ${cita.estadoCita.toLowerCase().replace('_', ' ')}`}
+                  className={`px-1 py-0.5 rounded-md text-caption font-semibold truncate border flex items-center gap-0.5 transition-colors ${CLASE_FOCO} ${colorCita(cita)}`}
+                  title={`${esSolicitudEnLinea(cita) ? `${TEXTO_EN_LINEA} · ` : ''}${time} - ${patient?.nombreCompleto}${esDomicilio ? ` · Domicilio: ${cita.direccionDomicilio || 'sin dirección'}${cita.domicilioDetalles ? ` (${cita.domicilioDetalles})` : ''}` : ''}`}
+                  aria-label={`Cita ${time} con ${patient?.nombreCompleto || persona.minuscula}, ${etiquetaEstadoCita(cita.estadoCita).toLowerCase()}${esSolicitudEnLinea(cita) ? ', solicitud en línea por confirmar' : ''}`}
                 >
                   {esDomicilio && <Home className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />}
                   <span className="truncate">{time} - {patient?.nombreCompleto || persona.singular}</span>
@@ -800,16 +894,18 @@ export default function AgendaCalendar({
                             tabIndex={0}
                             onClick={(e) => handleOpenEditCita(cita, e)}
                             onKeyDown={activarConTeclado(() => handleOpenEditCita(cita))}
-                            aria-label={`Cita ${cita.fechaHora.split('T')[1]} con ${patient?.nombreCompleto || persona.minuscula}, ${cita.estadoCita.toLowerCase().replace('_', ' ')}`}
-                            className={`p-1.5 rounded-lg text-caption font-semibold border leading-tight transition-colors ${CLASE_FOCO} ${getStatusColor(cita.estadoCita)}`}
+                            aria-label={`Cita ${cita.fechaHora.split('T')[1]} con ${patient?.nombreCompleto || persona.minuscula}, ${etiquetaEstadoCita(cita.estadoCita).toLowerCase()}${esSolicitudEnLinea(cita) ? ', solicitud en línea por confirmar' : ''}`}
+                            title={esSolicitudEnLinea(cita) ? `${TEXTO_EN_LINEA} · ${cita.fechaHora.split('T')[1]} - ${patient?.nombreCompleto}${esDomicilio && cita.domicilioDetalles ? ` · ${cita.domicilioDetalles}` : ''}` : undefined}
+                            className={`p-1.5 rounded-lg text-caption font-semibold border leading-tight transition-colors ${CLASE_FOCO} ${colorCita(cita)}`}
                           >
                             <span className="flex items-center gap-1 font-semibold tabular-nums">
                               {iconoVisita(cita, 'w-3 h-3 shrink-0')}
                               {cita.fechaHora.split('T')[1]} ({cita.duracionMinutos}m)
                             </span>
                             <span className="block truncate">{patient?.nombreCompleto}</span>
+                            {esSolicitudEnLinea(cita) && <span className="block truncate font-bold">{TEXTO_EN_LINEA}</span>}
                             {esDomicilio && (
-                              <span className="flex items-center gap-0.5 opacity-80 font-medium truncate" title={cita.direccionDomicilio || 'Visita a domicilio'}>
+                              <span className="flex items-center gap-0.5 opacity-80 font-medium truncate" title={`${cita.direccionDomicilio || 'Visita a domicilio'}${cita.domicilioDetalles ? ` — ${cita.domicilioDetalles}` : ''}`}>
                                 <MapPin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                 <span className="truncate">{cita.direccionDomicilio || 'Domicilio'}</span>
                                 {urlUbicacionCita(cita) && (
@@ -912,16 +1008,23 @@ export default function AgendaCalendar({
                       return (
                         <div
                           key={cita.id}
-                          role="button"
-                          tabIndex={0}
-                          onClick={(e) => handleOpenEditCita(cita, e)}
-                          onKeyDown={activarConTeclado(() => handleOpenEditCita(cita))}
-                          className={`p-3 rounded-control border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 shadow-xs transition-colors ${CLASE_FOCO} ${getStatusColor(cita.estadoCita)}`}
+                          className={`p-3 rounded-control border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 shadow-xs transition-colors ${colorCita(cita)}`}
                         >
-                          <div className="space-y-0.5 min-w-0">
+                          {/* El área de información abre la cita; el botón "Iniciar consulta" queda como hermano (sin interactivos anidados) */}
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => handleOpenEditCita(cita, e)}
+                            onKeyDown={activarConTeclado(() => handleOpenEditCita(cita))}
+                            aria-label={`Gestionar cita de las ${cita.fechaHora.split('T')[1]} con ${patient?.nombreCompleto || persona.minuscula}, ${etiquetaEstadoCita(cita.estadoCita).toLowerCase()}${esSolicitudEnLinea(cita) ? ', solicitud en línea por confirmar' : ''}`}
+                            className={`space-y-0.5 min-w-0 flex-1 cursor-pointer rounded-md ${CLASE_FOCO}`}
+                          >
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-bold tabular-nums">{cita.fechaHora.split('T')[1]}</span>
-                              <span className="text-caption font-semibold uppercase bg-surface/80 px-1.5 py-0.5 rounded-md border border-border text-fg-muted">{cita.estadoCita.replace('_', ' ')}</span>
+                              <span className="text-caption font-semibold bg-surface/80 px-1.5 py-0.5 rounded-md border border-border text-fg-muted">{etiquetaEstadoCita(cita.estadoCita)}</span>
+                              {esSolicitudEnLinea(cita) && (
+                                <span className="text-caption font-bold bg-surface/80 px-1.5 py-0.5 rounded-md border border-dashed border-violet-500 text-violet-900">{TEXTO_EN_LINEA}</span>
+                              )}
                               <span className="text-caption font-semibold uppercase bg-surface/80 text-fg-muted px-1.5 py-0.5 rounded-md border border-border flex items-center gap-0.5">
                                 {esDomicilio ? <Home className="w-2.5 h-2.5" aria-hidden="true" /> : <Building2 className="w-2.5 h-2.5" aria-hidden="true" />}
                                 {esDomicilio ? 'Domicilio' : esLegal ? 'Oficina' : 'Consultorio'}
@@ -950,6 +1053,9 @@ export default function AgendaCalendar({
                                 )}
                               </p>
                             )}
+                            {esDomicilio && cita.domicilioDetalles && (
+                              <p className="text-xs text-fg-muted max-w-sm break-words">Detalles: {cita.domicilioDetalles}</p>
+                            )}
                             <p className="text-xs text-fg-muted line-clamp-2 sm:line-clamp-none sm:truncate max-w-sm">{cita.notas || 'Sin notas internas'}</p>
                           </div>
 
@@ -966,6 +1072,7 @@ export default function AgendaCalendar({
                                   e.stopPropagation();
                                   if (patient) onStartConsultation(patient, cita.id);
                                 }}
+                                aria-label={`Iniciar consulta de ${patient?.nombreCompleto || persona.minuscula}`}
                                 icon={<Activity className="w-4 h-4" aria-hidden="true" />}
                               >
                                 Iniciar consulta
@@ -1077,6 +1184,19 @@ export default function AgendaCalendar({
           </div>
         </div>
       </Card>
+
+      {/* Leyenda de colores */}
+      <ul aria-label="Leyenda de colores de las citas" className="flex flex-wrap items-center gap-x-4 gap-y-1.5 -mt-2 text-caption font-medium text-fg-muted">
+        {LEYENDA_COLORES.map(item => (
+          <li key={item.clave} className="inline-flex items-center gap-1.5">
+            <span className={`w-3.5 h-3.5 rounded border shrink-0 ${item.clase}`} aria-hidden="true" />
+            {item.etiqueta}
+          </li>
+        ))}
+        <li className="inline-flex items-center gap-1.5">
+          <Home className="w-3.5 h-3.5" aria-hidden="true" /> A domicilio
+        </li>
+      </ul>
 
       {/* Render selected view */}
       {view === 'month' && renderMonthView()}
@@ -1205,6 +1325,23 @@ export default function AgendaCalendar({
                 Cerrar
               </Button>
             </div>
+            {selectedCita && selectedCita.estadoCita !== 'CANCELADA' && (
+              selectedCita.idConsulta ? (
+                <Badge tone="success">
+                  <Check className="w-3 h-3" aria-hidden="true" />
+                  Consulta atendida
+                </Badge>
+              ) : esLegal ? null : (
+                <Button
+                  variant="outline"
+                  onClick={() => handleIniciarConsultaDesdeDialogo(selectedCita)}
+                  aria-label={`Iniciar consulta de ${patients.find(p => p.id === selectedCita.idPaciente)?.nombreCompleto || persona.minuscula}`}
+                  icon={<Activity className="w-4 h-4" aria-hidden="true" />}
+                >
+                  Iniciar consulta
+                </Button>
+              )
+            )}
             <Button type="submit" form="form-cita-agenda" icon={<Check className="w-4 h-4" aria-hidden="true" />}>
               {selectedCita ? 'Guardar cambios' : 'Crear cita'}
             </Button>
@@ -1216,6 +1353,16 @@ export default function AgendaCalendar({
                 <div role="alert" className="p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-sm flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
                   <span>{formError}</span>
+                </div>
+              )}
+
+              {/* Solicitud hecha en línea por el paciente: se confirma con un clic */}
+              {selectedCita && esSolicitudEnLinea(selectedCita) && (
+                <div className="p-3 rounded-control border border-dashed border-violet-500 bg-violet-50 text-violet-900 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <p className="text-sm font-semibold">Solicitud en línea por confirmar</p>
+                  <Button type="button" onClick={() => guardarCita('CONFIRMADA')} icon={<Check className="w-4 h-4" aria-hidden="true" />}>
+                    Confirmar solicitud
+                  </Button>
                 </div>
               )}
 
@@ -1295,33 +1442,52 @@ export default function AgendaCalendar({
               {/* Sección: tipo de visita y servicio */}
               <section aria-labelledby="cita-sec-visita" className="space-y-3">
               <h4 id="cita-sec-visita" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">Tipo de visita y servicio</h4>
-              <p className="text-sm text-fg flex items-center gap-2">
-                {tipoVisitaForm === 'DOMICILIO' ? <Home className="w-4 h-4 text-brand-ink" aria-hidden="true" /> : <Building2 className="w-4 h-4 text-brand-ink" aria-hidden="true" />}
-                <span className="font-medium">{tipoVisitaForm === 'DOMICILIO' ? 'Visita a domicilio' : esLegal ? 'En oficina' : 'En consultorio'}</span>
-              </p>
+              <div>
+                <span id="cita-tipo-visita-label" className="block text-xs font-semibold text-fg mb-1.5">Tipo de visita</span>
+                <SegmentedControl
+                  ariaLabelledBy="cita-tipo-visita-label"
+                  value={formTipoVisita}
+                  onChange={cambiarTipoVisita}
+                  options={[
+                    { value: 'CONSULTORIO', label: esLegal ? 'En oficina' : 'En consultorio', icon: <Building2 /> },
+                    { value: 'DOMICILIO', label: 'A domicilio', icon: <Home /> }
+                  ]}
+                />
+              </div>
 
-              {/* Home-visit location (only for existing DOMICILIO citas — staff can't create these directly) */}
-              {selectedCita?.tipoVisita === 'DOMICILIO' && (
-                <div className="p-3 rounded-control bg-warning-soft border border-warning/25 text-sm space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-warning font-semibold">
-                    <MapPin className="w-4 h-4" aria-hidden="true" />
-                    Visita a domicilio
-                  </div>
-                  <p className="text-fg">{selectedCita.direccionDomicilio || 'Dirección no especificada'}</p>
-                  {selectedCita.tiempoTrasladoMinutos != null && (
-                    <p className="text-fg-muted">Tiempo de traslado estimado: {selectedCita.tiempoTrasladoMinutos} min</p>
-                  )}
-                  {urlUbicacionCita(selectedCita) && (
-                    <a
-                      href={urlUbicacionCita(selectedCita)!}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 min-h-10 text-brand-ink font-semibold hover:underline"
-                    >
-                      <Navigation className="w-4 h-4" aria-hidden="true" />
-                      Abrir ubicación del {persona.minuscula}
-                    </a>
-                  )}
+              {/* Ubicación de la visita a domicilio */}
+              {formTipoVisita === 'DOMICILIO' && (
+                <div className="p-3 rounded-control bg-warning-soft border border-warning/25 text-sm space-y-3">
+                  <BuscadorLugar
+                    id="agenda-domicilio-lugar"
+                    label="Punto de referencia (búsqueda en Google)"
+                    required
+                    value={formDireccion}
+                    lat={formLat}
+                    lng={formLng}
+                    onTextoCambia={texto => { setFormDireccion(texto); setFormLat(null); setFormLng(null); }}
+                    onSeleccionar={lugar => { setFormDireccion(lugar.direccion); setFormLat(lugar.lat); setFormLng(lugar.lng); }}
+                  />
+                  <Field
+                    label="Detalles adicionales de la ubicación"
+                    required={!selectedCita || !ubicacionSinCambios}
+                    hint={`${formDetalles.length}/500`}
+                  >
+                    <Textarea
+                      data-campo="domicilio-detalles"
+                      value={formDetalles}
+                      onChange={(e: any) => setFormDetalles(e.target.value)}
+                      placeholder="Ej.: casa esquinera color verde, portón negro, 2.º piso, timbre a la derecha"
+                      maxLength={500}
+                      rows={3}
+                      className="resize-none"
+                    />
+                  </Field>
+                  <p className="text-fg-muted">
+                    {ubicacionSinCambios && selectedCita?.tiempoTrasladoMinutos != null
+                      ? `Tiempo de traslado estimado: ${selectedCita.tiempoTrasladoMinutos} min`
+                      : 'El tiempo de traslado se calculará al guardar.'}
+                  </p>
                 </div>
               )}
 
@@ -1368,11 +1534,9 @@ export default function AgendaCalendar({
                     value={formStatus}
                     onChange={(e: any) => setFormStatus(e.target.value as Cita['estadoCita'])}
                   >
-                    <option value="PROGRAMADA">PROGRAMADA (Sin Confirmar)</option>
-                    <option value="CONFIRMADA">CONFIRMADA</option>
-                    <option value="CANCELADA">CANCELADA</option>
-                    <option value="COMPLETADA">COMPLETADA (Atendida)</option>
-                    <option value="NO_ASISTIO">NO ASISTIÓ</option>
+                    {(Object.keys(ETIQUETA_ESTADO_CITA) as Cita['estadoCita'][]).map(estado => (
+                      <option key={estado} value={estado}>{ETIQUETA_ESTADO_CITA[estado]}</option>
+                    ))}
                   </Select>
                 </Field>
               </div>

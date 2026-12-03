@@ -29,6 +29,8 @@ import {
   type LucideIcon
 } from 'lucide-react';
 import { notify, confirmar } from './components/ui/Feedback';
+import { etiquetaZonaDolor } from './components/PainMapSelector';
+import { TIPOS_IDENTIFICACION } from './utils/identificacion';
 import { Avatar } from './components/ui/Avatar';
 import { Badge } from './components/ui/Badge';
 import { Skeleton } from './components/ui/Skeleton';
@@ -621,6 +623,8 @@ export default function App() {
   
   const [activeConsultationPatient, setActiveConsultationPatient] = useState<Patient | null>(null);
   const [editingConsultation, setEditingConsultation] = useState<Consultation | null>(null);
+  // Cita de la agenda desde la que se inició la consulta en curso (para enlazarla al guardar)
+  const [citaEnConsulta, setCitaEnConsulta] = useState<number | null>(null);
   const [selectedReportConsultation, setSelectedReportConsultation] = useState<Consultation | null>(null);
 
   // Filter patients by active company
@@ -660,8 +664,8 @@ export default function App() {
       });
       setIsAddingPatient(false);
       setEditingPatient(null);
-      // El aviso de éxito es del perfil Legal; los demás perfiles no lo mostraban
       if (activeCompany?.perfilCompania === 'Legal') notify.success(`${singular} guardado.`);
+      else notify.success(`Expediente de ${data.nombreCompleto || savedPatient.nombreCompleto} guardado.`);
       return { ok: true };
     } catch (err) {
       console.error("Error saving patient to MySQL:", err);
@@ -740,27 +744,51 @@ export default function App() {
       .catch(err => notify.error(err.message || 'No se pudo eliminar el paciente.'));
   };
 
-  const handleSaveConsultation = (newConsultation: Consultation) => {
-    fetch('/api/consultations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newConsultation)
-    })
-    .then(res => res.json())
-    .then(data => {
-      setConsultations(prev => {
-        const exists = prev.some(c => c.id === data.id);
-        return exists ? prev.map(c => c.id === data.id ? data : c) : [data, ...prev];
+  // Devuelve true si el servidor guardó la consulta. Si no, el formulario queda abierto con lo digitado
+  // (nunca se simula un guardado) y el formulario habilita de nuevo el botón al recibir false.
+  const handleSaveConsultation = async (newConsultation: Consultation): Promise<boolean> => {
+    let data: Consultation & { error?: string };
+    try {
+      const res = await fetch('/api/consultations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newConsultation)
       });
-      setSelectedReportConsultation(data);
-    })
-    .catch(err => {
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify.error(body.error || 'No se pudo guardar la consulta. Revise los datos e intente de nuevo.');
+        return false;
+      }
+      data = body;
+    } catch (err) {
       console.error("Error saving consultation to MySQL:", err);
-      setConsultations(prev => [newConsultation, ...prev]);
-      setSelectedReportConsultation(newConsultation);
+      notify.error('No se pudo guardar la consulta: revise su conexión e intente de nuevo.');
+      return false;
+    }
+
+    const esNueva = !editingConsultation;
+    setConsultations(prev => {
+      const exists = prev.some(c => c.id === data.id);
+      return exists ? prev.map(c => c.id === data.id ? data : c) : [data, ...prev];
     });
+    setSelectedReportConsultation(data);
     setActiveConsultationPatient(null);
     setEditingConsultation(null);
+
+    // Vincula la cita desde la que se inició la consulta (solo consultas nuevas)
+    const idCita = citaEnConsulta;
+    setCitaEnConsulta(null);
+    if (esNueva && idCita != null) {
+      const cita = citas.find(c => c.id === idCita);
+      try {
+        if (!cita) throw new Error('Cita no encontrada');
+        await handleSaveCita({ ...cita, idConsulta: data.id, estadoCita: 'COMPLETADA' });
+      } catch (err) {
+        console.error("Error marking cita as attended:", err);
+        notify.warning('La consulta se guardó, pero no se pudo marcar la cita como atendida. Márquela manualmente desde la agenda.');
+      }
+    }
+    return true;
   };
 
   const handleConsultationUpdated = (consulta: Consultation) => {
@@ -1290,8 +1318,9 @@ export default function App() {
     });
   };
 
-  const handleSaveUser = (user: User) => {
-    fetch('/api/users', {
+  // Devuelve true si se guardó. `mensajeExito` permite al llamador personalizar el aviso.
+  const handleSaveUser = (user: User, opciones?: { mensajeExito?: string }): Promise<boolean> => {
+    return fetch('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(user)
@@ -1300,17 +1329,21 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         notify.error(data.error || 'No se pudo guardar el colaborador.');
-        return;
+        return false;
       }
       setUsers(prev => {
         const exists = prev.some(u => u.id === data.id);
         return exists ? prev.map(u => u.id === data.id ? data : u) : [...prev, data];
       });
-      notify.success('Datos del colaborador guardados.');
+      // Si se editó a quien tiene la sesión abierta, la app refleja de inmediato su nombre nuevo.
+      setCurrentUser(prev => prev && prev.id === data.id ? { ...prev, ...data } : prev);
+      notify.success(opciones?.mensajeExito || 'Datos del colaborador guardados.');
+      return true;
     })
     .catch(err => {
       console.error("Error saving user to MySQL:", err);
       notify.error('Error de conexión al guardar el colaborador.');
+      return false;
     });
   };
 
@@ -1375,9 +1408,11 @@ export default function App() {
     setLogs(prev => [log, ...prev]);
   };
 
-  const handleStartSoapFromCalendar = (idPaciente: number) => {
+  const handleStartSoapFromCalendar = (idPaciente: number, idCita?: number) => {
     const matched = patients.find(p => p.id === idPaciente);
     if (matched) {
+      setEditingConsultation(null);
+      setCitaEnConsulta(idCita ?? null);
       setActiveConsultationPatient(matched);
       setActiveTab('consultations');
     } else {
@@ -1389,7 +1424,7 @@ export default function App() {
   const getWeightHistoryData = () => {
     // Generate simple chart showing previous weights for nutricion patients
     const nutConsultations = filteredConsultationsByCompany
-      .filter(c => c.tipo === 'Nutrición' && c.antropometria)
+      .filter(c => c.tipo === 'Nutrición' && c.antropometria && c.antropometria.peso)
       .sort((a, b) => new Date(a.fecha).getTime() - new Date(b.fecha).getTime());
 
     return nutConsultations.map(c => ({
@@ -1405,7 +1440,7 @@ export default function App() {
     filteredConsultationsByCompany.forEach(c => {
       if (c.tipo === 'Fisioterapia' && c.fisioterapia) {
         const score = c.fisioterapia.evaDolor;
-        if (score >= 1 && score <= 10) {
+        if (score != null && score >= 1 && score <= 10) {
           count[score] = (count[score] || 0) + 1;
         }
       }
@@ -1460,6 +1495,9 @@ export default function App() {
   // --- Datos derivados para la vista ---
   const hoy = hoyLocal();
   const citasDeLaCompania = citas.filter(c => c.idCompania === selectedCompanyId);
+  const citaDeReporte = selectedReportConsultation
+    ? citasDeLaCompania.find(c => c.idConsulta === selectedReportConsultation.id)
+    : undefined;
   const citasProgramadas = citasDeLaCompania.filter(c => c.estadoCita === 'PROGRAMADA').length;
   const citasHoy = citasDeLaCompania.filter(c => c.fechaHora.startsWith(hoy) && c.estadoCita !== 'CANCELADA').length;
   // Perfil Legal: los "pacientes" son clientes y en lugar de consultas clínicas hay casos.
@@ -1786,6 +1824,10 @@ export default function App() {
       {selectedReportConsultation ? (
         // Open printable Clinical Report view
         <ReportView
+          profesionalNombre={
+            (citaDeReporte && users.find(u => u.id === citaDeReporte.idUsuarioNutricionista)?.nombre) || currentUser.nombre
+          }
+          citaVinculada={citaDeReporte ? { id: citaDeReporte.id, idServicio: citaDeReporte.idServicio ?? null } : null}
           consultation={selectedReportConsultation}
           patient={patients.find(p => p.id === selectedReportConsultation.idPaciente) || patients[0]}
           company={activeCompany}
@@ -1804,7 +1846,7 @@ export default function App() {
             patient={activeConsultationPatient}
             editingConsultation={editingConsultation}
             onSave={handleSaveConsultation}
-            onCancel={() => { setActiveConsultationPatient(null); setEditingConsultation(null); }}
+            onCancel={() => { setActiveConsultationPatient(null); setEditingConsultation(null); setCitaEnConsulta(null); }}
             themeColor={activeCompany.colorPrimario}
             perfilCompania={activeCompany.perfilCompania || 'Ambas'}
             porcentajesDieta={porcentajesDieta}
@@ -2167,7 +2209,7 @@ export default function App() {
                               <Avatar name={p.nombreCompleto} />
                               <div className="min-w-0">
                                 <h3 id={`paciente-${p.id}`} className="font-semibold text-fg text-body truncate">{p.nombreCompleto}</h3>
-                                <p className="text-xs text-fg-muted">{p.identificacion} ({p.tipoIdentificacion})</p>
+                                <p className="text-xs text-fg-muted">{p.identificacion} ({TIPOS_IDENTIFICACION.find(t => t.codigo === p.tipoIdentificacion)?.etiqueta ?? p.tipoIdentificacion})</p>
                                 <p className="text-xs text-fg-muted mt-0.5 truncate">Ocupación: {p.ocupacion || 'No registrada'}</p>
                               </div>
                             </div>
@@ -2241,6 +2283,7 @@ export default function App() {
                               variant="outline"
                               className="flex-1"
                               disabled={!ultimaConsulta}
+                              aria-label={`Editar última consulta de ${p.nombreCompleto}`}
                               onClick={() => {
                                 if (ultimaConsulta) { setEditingConsultation(ultimaConsulta); setActiveConsultationPatient(p); }
                               }}
@@ -2251,7 +2294,8 @@ export default function App() {
                             </Button>
                             <Button
                               className="flex-1"
-                              onClick={() => { setEditingConsultation(null); setActiveConsultationPatient(p); }}
+                              aria-label={`Nueva consulta para ${p.nombreCompleto}`}
+                              onClick={() => { setEditingConsultation(null); setCitaEnConsulta(null); setActiveConsultationPatient(p); }}
                               icon={<Plus className="w-4 h-4" aria-hidden="true" />}
                             >
                               Nueva consulta
@@ -2367,15 +2411,15 @@ export default function App() {
                             <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 text-xs bg-surface-muted p-3.5 rounded-control">
                               <div>
                                 <dt className="text-fg-muted font-medium">Peso</dt>
-                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.peso} kg</dd>
+                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.peso ? `${c.antropometria.peso} kg` : 'No registrado'}</dd>
                               </div>
                               <div>
                                 <dt className="text-fg-muted font-medium">IMC</dt>
-                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.imc}</dd>
+                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.imc || 'No registrado'}</dd>
                               </div>
                               <div>
                                 <dt className="text-fg-muted font-medium">Grasa</dt>
-                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.grasaCorporal}%</dd>
+                                <dd className="font-semibold text-fg tabular-nums">{c.antropometria.grasaCorporal ? `${c.antropometria.grasaCorporal}%` : 'No registrado'}</dd>
                               </div>
                               <div>
                                 <dt className="text-fg-muted font-medium">Masa muscular</dt>
@@ -2388,11 +2432,11 @@ export default function App() {
                             <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 text-xs bg-surface-muted p-3.5 rounded-control">
                               <div>
                                 <dt className="text-fg-muted font-medium">Zona de dolor</dt>
-                                <dd className="font-semibold text-fg uppercase">{c.fisioterapia.zonaDolor}</dd>
+                                <dd className="font-semibold text-fg">{etiquetaZonaDolor(c.fisioterapia.zonaDolor)}</dd>
                               </div>
                               <div>
                                 <dt className="text-fg-muted font-medium">Intensidad EVA</dt>
-                                <dd className="font-semibold text-danger tabular-nums">{c.fisioterapia.evaDolor}/10</dd>
+                                <dd className="font-semibold text-danger tabular-nums">{c.fisioterapia.evaDolor != null ? `${c.fisioterapia.evaDolor}/10` : '—'}</dd>
                               </div>
                               <div>
                                 <dt className="text-fg-muted font-medium">ROM</dt>
@@ -2604,7 +2648,7 @@ export default function App() {
                 currentUser={currentUser}
                 onSaveCita={handleSaveCita}
                 onTriggerNotification={handleAddNotificationLog}
-                onStartConsultation={(patient) => handleStartSoapFromCalendar(patient.id)}
+                onStartConsultation={(patient, citaId) => handleStartSoapFromCalendar(patient.id, citaId)}
                 calendarBlocks={calendarBlocks}
                 onSaveCalendarBlock={handleSaveCalendarBlock}
                 onDeleteCalendarBlock={handleDeleteCalendarBlock}

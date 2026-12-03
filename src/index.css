@@ -202,6 +202,11 @@
   scrollbar-width: thin;
 }
 
+/* Sugerencias de Google Places: viven en <body>, fuera de los modales (z-50) y de los avisos (z-80) */
+.pac-container {
+  z-index: 10000 !important;
+}
+
 /* Zonas seguras de iOS (Dynamic Island, barra de inicio). index.html usa viewport-fit=cover,
    así que en la PWA instalada el contenido llega a los bordes: estas utilidades devuelven el
    espacio. Uso: header sticky -> pt-safe; barras/botones fijos abajo -> pb-safe / bottom-safe;

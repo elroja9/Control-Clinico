@@ -146,6 +146,9 @@ export default function ReporteriaClinica({ company }: ReporteriaClinicaProps) {
             <StatCard label="Sesiones Completadas" icon={<CheckCircle2 />} value={reporte.resumen.sesionesCompletadas} />
             <StatCard label="Tasa de Asistencia" icon={<TrendingUp />} value={`${reporte.resumen.tasaAsistencia}%`} />
           </div>
+          <p className="text-xs text-fg-muted -mt-2">
+            Sesiones y pacientes atendidos cuentan las consultas marcadas como cerradas. La asistencia compara citas atendidas contra canceladas y no asistidas.
+          </p>
 
           <Card className="p-4 sm:p-5">
             <h4 className="text-body font-semibold text-fg mb-4">Tendencia Mensual</h4>

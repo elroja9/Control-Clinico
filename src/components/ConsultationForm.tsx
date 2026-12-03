@@ -3,7 +3,7 @@ import { Patient, Consultation, PorcentajeDieta, PlantillaDieta } from '../data/
 import { Sparkles, Save, X, Calendar, ClipboardList, Activity, Heart, Dumbbell, ChevronRight, Calculator, TrendingDown, TrendingUp, Minus, Apple, Check, AlertTriangle } from 'lucide-react';
 import PainMapSelector from './PainMapSelector';
 import { calcularTMB, calcularPromedioSemanal, aplicarPorcentaje, FACTORES_ACTIVIDAD, FormulaTMB, DireccionPrescripcion } from '../utils/calorieFormulas';
-import { notify } from './ui/Feedback';
+import { notify, confirmar } from './ui/Feedback';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { controlBase } from './ui/Input';
@@ -16,7 +16,8 @@ const ctlBold = `${ctl} font-semibold`;const ctlLabel = 'block text-xs font-semi
 interface ConsultationFormProps {
   patient: Patient;
   editingConsultation: Consultation | null;
-  onSave: (consultation: Consultation) => void;
+  // Devuelve false si el guardado falló: el formulario queda abierto y se vuelve a habilitar
+  onSave: (consultation: Consultation) => void | boolean | Promise<boolean | void>;
   onCancel: () => void;
   themeColor: string;
   perfilCompania: 'Fisioterapia' | 'Nutrición' | 'Ambas';
@@ -31,6 +32,22 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   // in time to block the second one. Without this, a double-click created two separate
   // consultation rows (the backend has no way to tell them apart from two real saves).
   const isSubmittingRef = useRef(false);
+  // true en cuanto la persona modifica cualquier campo: se usa para confirmar antes de descartar
+  const dirtyRef = useRef(false);
+
+  const handleCancelar = async () => {
+    if (dirtyRef.current) {
+      const descartar = await confirmar({
+        title: '¿Descartar la consulta?',
+        message: 'Se perderá lo que escribió.',
+        confirmText: 'Descartar',
+        cancelText: 'Seguir editando',
+        tone: 'warning'
+      });
+      if (!descartar) return;
+    }
+    onCancel();
+  };
   const [tipo, setTipo] = useState<'Nutrición' | 'Fisioterapia'>(() => {
     if (perfilCompania === 'Fisioterapia') return 'Fisioterapia';
     return 'Nutrición';
@@ -45,52 +62,53 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   }, [perfilCompania]);
   const [fecha, setFecha] = useState(new Date().toISOString().split('T')[0]);
   const [motivo, setMotivo] = useState('');
-  const [horasSueno, setHorasSueno] = useState(7);
-  const [compromiso, setCompromiso] = useState(8);
+  // Valores clínicos: una consulta nueva arranca vacía (null); nunca se inventan datos.
+  const [horasSueno, setHorasSueno] = useState<number | null>(null);
+  const [compromiso, setCompromiso] = useState<number | null>(null);
   const [anotaciones, setAnotaciones] = useState('');
 
-  // Nutrition Specific
-  const [peso, setPeso] = useState(75);
-  const [talla, setTalla] = useState(170);
-  const [grasaCorp, setGrasaCorp] = useState(22);
-  const [grasaVisc, setGrasaVisc] = useState(8);
-  const [musculo, setMusculo] = useState(55);
-  const [osea, setOsea] = useState(3.0);
-  const [cintura, setCintura] = useState(85);
-  const [abdominal, setAbdominal] = useState(90);
+  // Nutrition Specific. Las medidas numéricas arrancan en 0 = "sin dato" (los inputs muestran vacío).
+  const [peso, setPeso] = useState(0);
+  const [talla, setTalla] = useState(0);
+  const [grasaCorp, setGrasaCorp] = useState(0);
+  const [grasaVisc, setGrasaVisc] = useState(0);
+  const [musculo, setMusculo] = useState(0);
+  const [osea, setOsea] = useState(0);
+  const [cintura, setCintura] = useState(0);
+  const [abdominal, setAbdominal] = useState(0);
 
   // Advanced Anthropometric
-  const [cMuneca, setCMuneca] = useState(16);
-  const [pctGrasaBalanza, setPctGrasaBalanza] = useState(22);
-  const [pctAgua, setPctAgua] = useState(55);
-  const [kgMagros, setKgMagros] = useState(58.5);
-  const [tmb, setTmb] = useState(1650);
-  const [edadMetabolica, setEdadMetabolica] = useState(30);
-  const [pliegueTriceps, setPliegueTriceps] = useState(12);
-  const [pliegueSubescapular, setPliegueSubescapular] = useState(15);
-  const [pliegueBiceps, setPliegueBiceps] = useState(6);
-  const [pliegueCrestaIliaca, setPliegueCrestaIliaca] = useState(18);
-  const [pliegueSupraespinal, setPliegueSupraespinal] = useState(14);
-  const [pliegueAbdominal, setPliegueAbdominal] = useState(22);
-  const [pliegueMusloMedio, setPliegueMusloMedio] = useState(16);
-  const [plieguePiernaMedial, setPlieguePiernaMedial] = useState(10);
-  const [perimetroBrazoRelajado, setPerimetroBrazoRelajado] = useState(30);
-  const [perimetroBrazoContraido, setPerimetroBrazoContraido] = useState(32);
+  const [cMuneca, setCMuneca] = useState(0);
+  const [pctGrasaBalanza, setPctGrasaBalanza] = useState(0);
+  const [pctAgua, setPctAgua] = useState(0);
+  const [kgMagros, setKgMagros] = useState(0);
+  const [tmb, setTmb] = useState(0);
+  const [edadMetabolica, setEdadMetabolica] = useState(0);
+  const [pliegueTriceps, setPliegueTriceps] = useState(0);
+  const [pliegueSubescapular, setPliegueSubescapular] = useState(0);
+  const [pliegueBiceps, setPliegueBiceps] = useState(0);
+  const [pliegueCrestaIliaca, setPliegueCrestaIliaca] = useState(0);
+  const [pliegueSupraespinal, setPliegueSupraespinal] = useState(0);
+  const [pliegueAbdominal, setPliegueAbdominal] = useState(0);
+  const [pliegueMusloMedio, setPliegueMusloMedio] = useState(0);
+  const [plieguePiernaMedial, setPlieguePiernaMedial] = useState(0);
+  const [perimetroBrazoRelajado, setPerimetroBrazoRelajado] = useState(0);
+  const [perimetroBrazoContraido, setPerimetroBrazoContraido] = useState(0);
 
   // Biochemical
-  const [indiceHoma, setIndiceHoma] = useState(1.5);
-  const [hb1ac, setHb1ac] = useState(5.4);
-  const [vitD, setVitD] = useState(32);
-  const [glicemia, setGlicemia] = useState(90);
-  const [insulinemia, setInsulinemia] = useState(6.5);
-  const [hematocrito, setHematocrito] = useState(42);
-  const [hemoglobina, setHemoglobina] = useState(14);
-  const [albumina, setAlbumina] = useState(4.2);
-  const [acidoUrico, setAcidoUrico] = useState(5.0);
-  const [trigliceridos, setTrigliceridos] = useState(120);
-  const [colesterolTotal, setColesterolTotal] = useState(180);
-  const [colesterolHdl, setColesterolHdl] = useState(55);
-  const [colesterolLdl, setColesterolLdl] = useState(101);
+  const [indiceHoma, setIndiceHoma] = useState(0);
+  const [hb1ac, setHb1ac] = useState(0);
+  const [vitD, setVitD] = useState(0);
+  const [glicemia, setGlicemia] = useState(0);
+  const [insulinemia, setInsulinemia] = useState(0);
+  const [hematocrito, setHematocrito] = useState(0);
+  const [hemoglobina, setHemoglobina] = useState(0);
+  const [albumina, setAlbumina] = useState(0);
+  const [acidoUrico, setAcidoUrico] = useState(0);
+  const [trigliceridos, setTrigliceridos] = useState(0);
+  const [colesterolTotal, setColesterolTotal] = useState(0);
+  const [colesterolHdl, setColesterolHdl] = useState(0);
+  const [colesterolLdl, setColesterolLdl] = useState(0);
   const [intolerancias, setIntolerancias] = useState('');
   const [alergiasNutri, setAlergiasNutri] = useState('');
 
@@ -116,20 +134,20 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   const [alimentosPreferidos, setAlimentosPreferidos] = useState('');
 
   // Segmented Body Composition
-  const [grasaTotal, setGrasaTotal] = useState(22);
-  const [grasaManoIzq, setGrasaManoIzq] = useState(15);
-  const [grasaManoDer, setGrasaManoDer] = useState(15);
-  const [grasaPiernaIzq, setGrasaPiernaIzq] = useState(24);
-  const [grasaPiernaDer, setGrasaPiernaDer] = useState(24);
-  const [grasaTronco, setGrasaTronco] = useState(21);
+  const [grasaTotal, setGrasaTotal] = useState(0);
+  const [grasaManoIzq, setGrasaManoIzq] = useState(0);
+  const [grasaManoDer, setGrasaManoDer] = useState(0);
+  const [grasaPiernaIzq, setGrasaPiernaIzq] = useState(0);
+  const [grasaPiernaDer, setGrasaPiernaDer] = useState(0);
+  const [grasaTronco, setGrasaTronco] = useState(0);
   const [grasaCalificacion, setGrasaCalificacion] = useState('Normal');
 
-  const [musculoTotal, setMusculoTotal] = useState(55);
-  const [musculoManoIzq, setMusculoManoIzq] = useState(3.2);
-  const [musculoManoDer, setMusculoManoDer] = useState(3.4);
-  const [musculoPiernaIzq, setMusculoPiernaIzq] = useState(9.1);
-  const [musculoPiernaDer, setMusculoPiernaDer] = useState(9.3);
-  const [musculoTronco, setMusculoTronco] = useState(25);
+  const [musculoTotal, setMusculoTotal] = useState(0);
+  const [musculoManoIzq, setMusculoManoIzq] = useState(0);
+  const [musculoManoDer, setMusculoManoDer] = useState(0);
+  const [musculoPiernaIzq, setMusculoPiernaIzq] = useState(0);
+  const [musculoPiernaDer, setMusculoPiernaDer] = useState(0);
+  const [musculoTronco, setMusculoTronco] = useState(0);
 
   // Lifestyle
   const [realizaEjercicio, setRealizaEjercicio] = useState(false);
@@ -149,7 +167,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   const [cantidadFumado, setCantidadFumado] = useState('');
 
   // Diet Specific
-  const [calorias, setCalorias] = useState(1800);
+  const [calorias, setCalorias] = useState(0);
   const [desayuno, setDesayuno] = useState('');
   const [meriendaMan, setMeriendaMan] = useState('');
   const [almuerzo, setAlmuerzo] = useState('');
@@ -160,9 +178,9 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   // Fisioterapia Specific
   const [mecanismoLesion, setMecanismoLesion] = useState('');
   const [diagnosticoMedico, setDiagnosticoMedico] = useState('');
-  const [evaDolor, setEvaDolor] = useState(5);
-  const [zonaDolor, setZonaDolor] = useState('lumbar');
-  const [tipoDolor, setTipoDolor] = useState('Punzante');
+  const [evaDolor, setEvaDolor] = useState<number | null>(null);
+  const [zonaDolor, setZonaDolor] = useState('');
+  const [tipoDolor, setTipoDolor] = useState('');
   const [factoresAgravantes, setFactoresAgravantes] = useState('');
   const [factoresAtenuantes, setFactoresAtenuantes] = useState('');
   const [posturaObservaciones, setPosturaObservaciones] = useState('');
@@ -173,7 +191,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   const [agentesFisicos, setAgentesFisicos] = useState('');
   const [terapiaManual, setTerapiaManual] = useState('');
   const [ejercicioTerapeutico, setEjercicioTerapeutico] = useState('');
-  const [sesionesSugeridas, setSesionesSugeridas] = useState(10);
+  const [sesionesSugeridas, setSesionesSugeridas] = useState<number | null>(null);
 
   // SOAP SOAP SOAP
   const [soapSubjetivo, setSoapSubjetivo] = useState('');
@@ -211,7 +229,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   };
 
   // Sin sexo o sin edad registrada no se calcula TMB (no se usan valores inventados).
-  const tmbPorFormula = patient.sexo && patient.edad != null ? {
+  const tmbPorFormula = patient.sexo && patient.edad != null && peso > 0 && talla > 0 ? {
     HARRIS_BENEDICT_OBESOS: calcularTMB('HARRIS_BENEDICT_OBESOS', patient.sexo, peso, talla, patient.edad),
     MIFFLIN_ST_JEOR: calcularTMB('MIFFLIN_ST_JEOR', patient.sexo, peso, talla, patient.edad),
     MULLER: calcularTMB('MULLER', patient.sexo, peso, talla, patient.edad),
@@ -293,8 +311,8 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
     setTipo(c.tipo);
     setFecha(c.fecha);
     setMotivo(c.motivo);
-    setHorasSueno(c.horasSueno);
-    setCompromiso(c.compromiso);
+    setHorasSueno(c.horasSueno ?? null);
+    setCompromiso(c.compromiso ?? null);
     setAnotaciones(c.anotacionesGenerales || '');
 
     if (a) {
@@ -308,37 +326,37 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
       setAbdominal(a.abdominal);
     }
     if (ea) {
-      setCMuneca(ea.c_muneca ?? 16);
-      setPctGrasaBalanza(ea.porcentaje_grasa_balanza ?? 22);
-      setPctAgua(ea.porcentaje_agua ?? 55);
-      setKgMagros(ea.kg_magros ?? 58.5);
-      setTmb(ea.tmb ?? 1650);
-      setEdadMetabolica(ea.edad_metabolica ?? 30);
-      setPliegueTriceps(ea.pliegue_triceps ?? 12);
-      setPliegueSubescapular(ea.pliegue_subescapular ?? 15);
-      setPliegueBiceps(ea.pliegue_biceps ?? 6);
-      setPliegueCrestaIliaca(ea.pliegue_cresta_iliaca ?? 18);
-      setPliegueSupraespinal(ea.pliegue_supraespinal ?? 14);
-      setPliegueAbdominal(ea.pliegue_abdominal ?? 22);
-      setPliegueMusloMedio(ea.pliegue_muslo_medio ?? 16);
-      setPlieguePiernaMedial(ea.pliegue_pierna_medial ?? 10);
-      setPerimetroBrazoRelajado(ea.perimetro_brazo_relajado ?? 30);
-      setPerimetroBrazoContraido(ea.perimetro_brazo_contraido ?? 32);
+      setCMuneca(ea.c_muneca ?? 0);
+      setPctGrasaBalanza(ea.porcentaje_grasa_balanza ?? 0);
+      setPctAgua(ea.porcentaje_agua ?? 0);
+      setKgMagros(ea.kg_magros ?? 0);
+      setTmb(ea.tmb ?? 0);
+      setEdadMetabolica(ea.edad_metabolica ?? 0);
+      setPliegueTriceps(ea.pliegue_triceps ?? 0);
+      setPliegueSubescapular(ea.pliegue_subescapular ?? 0);
+      setPliegueBiceps(ea.pliegue_biceps ?? 0);
+      setPliegueCrestaIliaca(ea.pliegue_cresta_iliaca ?? 0);
+      setPliegueSupraespinal(ea.pliegue_supraespinal ?? 0);
+      setPliegueAbdominal(ea.pliegue_abdominal ?? 0);
+      setPliegueMusloMedio(ea.pliegue_muslo_medio ?? 0);
+      setPlieguePiernaMedial(ea.pliegue_pierna_medial ?? 0);
+      setPerimetroBrazoRelajado(ea.perimetro_brazo_relajado ?? 0);
+      setPerimetroBrazoContraido(ea.perimetro_brazo_contraido ?? 0);
     }
     if (eb) {
-      setIndiceHoma(eb.indice_homa ?? 1.5);
-      setHb1ac(eb.hb1ac_glicosilada ?? 5.4);
-      setVitD(eb.vit_d ?? 32);
-      setGlicemia(eb.glicemia ?? 90);
-      setInsulinemia(eb.insulinemia ?? 6.5);
-      setHematocrito(eb.hematocrito ?? 42);
-      setHemoglobina(eb.hemoglobina ?? 14);
-      setAlbumina(eb.albumina ?? 4.2);
-      setAcidoUrico(eb.acido_urico ?? 5.0);
-      setTrigliceridos(eb.trigliceridos ?? 120);
-      setColesterolTotal(eb.colesterol_total ?? 180);
-      setColesterolHdl(eb.colesterol_hdl ?? 55);
-      setColesterolLdl(eb.colesterol_ldl ?? 101);
+      setIndiceHoma(eb.indice_homa ?? 0);
+      setHb1ac(eb.hb1ac_glicosilada ?? 0);
+      setVitD(eb.vit_d ?? 0);
+      setGlicemia(eb.glicemia ?? 0);
+      setInsulinemia(eb.insulinemia ?? 0);
+      setHematocrito(eb.hematocrito ?? 0);
+      setHemoglobina(eb.hemoglobina ?? 0);
+      setAlbumina(eb.albumina ?? 0);
+      setAcidoUrico(eb.acido_urico ?? 0);
+      setTrigliceridos(eb.trigliceridos ?? 0);
+      setColesterolTotal(eb.colesterol_total ?? 0);
+      setColesterolHdl(eb.colesterol_hdl ?? 0);
+      setColesterolLdl(eb.colesterol_ldl ?? 0);
       setIntolerancias(eb.intolerancias_alimentarias || '');
       setAlergiasNutri(eb.alergias || '');
     }
@@ -390,21 +408,21 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
       }
     }
     if (cs?.grasa) {
-      setGrasaTotal(cs.grasa.total ?? 22);
-      setGrasaManoIzq(cs.grasa.mano_izquierda ?? 15);
-      setGrasaManoDer(cs.grasa.mano_derecha ?? 15);
-      setGrasaPiernaIzq(cs.grasa.pierna_izquierda ?? 24);
-      setGrasaPiernaDer(cs.grasa.pierna_derecha ?? 24);
-      setGrasaTronco(cs.grasa.tronco ?? 21);
+      setGrasaTotal(cs.grasa.total ?? 0);
+      setGrasaManoIzq(cs.grasa.mano_izquierda ?? 0);
+      setGrasaManoDer(cs.grasa.mano_derecha ?? 0);
+      setGrasaPiernaIzq(cs.grasa.pierna_izquierda ?? 0);
+      setGrasaPiernaDer(cs.grasa.pierna_derecha ?? 0);
+      setGrasaTronco(cs.grasa.tronco ?? 0);
       setGrasaCalificacion(cs.grasa.calificacion_grasa || 'Normal');
     }
     if (cs?.musculo) {
-      setMusculoTotal(cs.musculo.total ?? 55);
-      setMusculoManoIzq(cs.musculo.mano_izquierda ?? 3.2);
-      setMusculoManoDer(cs.musculo.mano_derecha ?? 3.4);
-      setMusculoPiernaIzq(cs.musculo.pierna_izquierda ?? 9.1);
-      setMusculoPiernaDer(cs.musculo.pierna_derecha ?? 9.3);
-      setMusculoTronco(cs.musculo.tronco ?? 25);
+      setMusculoTotal(cs.musculo.total ?? 0);
+      setMusculoManoIzq(cs.musculo.mano_izquierda ?? 0);
+      setMusculoManoDer(cs.musculo.mano_derecha ?? 0);
+      setMusculoPiernaIzq(cs.musculo.pierna_izquierda ?? 0);
+      setMusculoPiernaDer(cs.musculo.pierna_derecha ?? 0);
+      setMusculoTronco(cs.musculo.tronco ?? 0);
     }
     if (ev) {
       setRealizaEjercicio(ev.realiza_ejercicio ?? false);
@@ -426,9 +444,9 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
     if (f) {
       setMecanismoLesion(f.mecanismoLesion);
       setDiagnosticoMedico(f.diagnosticoMedico);
-      setEvaDolor(f.evaDolor);
-      setZonaDolor(f.zonaDolor);
-      setTipoDolor(f.tipoDolor);
+      setEvaDolor(f.evaDolor ?? null);
+      setZonaDolor(f.zonaDolor ?? '');
+      setTipoDolor(f.tipoDolor ?? '');
       setFactoresAgravantes(f.factoresAgravantes);
       setFactoresAtenuantes(f.factoresAtenuantes);
       setPosturaObservaciones(f.posturaObservaciones);
@@ -439,7 +457,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
       setAgentesFisicos(f.agentesFisicos);
       setTerapiaManual(f.terapiaManual);
       setEjercicioTerapeutico(f.ejercicioTerapeutico);
-      setSesionesSugeridas(f.sesionesSugeridas);
+      setSesionesSugeridas(f.sesionesSugeridas ?? null);
       setSoapSubjetivo(f.soapSubjetivo);
       setSoapObjetivo(f.soapObjetivo);
       setSoapAnalisis(f.soapAnalisis);
@@ -447,7 +465,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
     }
   }, [editingConsultation]);
 
-  const handleFormSubmit = (e: React.FormEvent) => {
+  const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingRef.current) return;
     if (!motivo.trim()) {
@@ -469,8 +487,9 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
       fecha,
       tipo,
       motivo,
-      horasSueno,
-      compromiso,
+      // Columnas nulables: vacío se envía como null (el tipo Consultation los declara number)
+      horasSueno: horasSueno as number,
+      compromiso: compromiso as number,
       anotacionesGenerales: anotaciones,
       ...(tipo === 'Nutrición' ? {
         antropometria: {
@@ -617,9 +636,9 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
         fisioterapia: {
           mecanismoLesion,
           diagnosticoMedico,
-          evaDolor,
-          zonaDolor,
-          tipoDolor,
+          evaDolor: evaDolor as number,
+          zonaDolor: (zonaDolor || null) as string,
+          tipoDolor: (tipoDolor || null) as string,
           factoresAgravantes,
           factoresAtenuantes,
           posturaObservaciones,
@@ -630,7 +649,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
           agentesFisicos,
           terapiaManual,
           ejercicioTerapeutico,
-          sesionesSugeridas,
+          sesionesSugeridas: sesionesSugeridas as number,
           soapSubjetivo,
           soapObjetivo,
           soapAnalisis,
@@ -639,7 +658,16 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
       })
     };
 
-    onSave(newConsultation);
+    let guardada: boolean | void = false;
+    try {
+      guardada = await onSave(newConsultation);
+    } catch (err) {
+      console.error('Error al guardar la consulta:', err);
+    }
+    if (guardada === false) {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   // Índice de secciones del formulario (UI): cada id coincide con el de su bloque en el JSX
@@ -692,7 +720,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   };
 
   return (
-    <form onSubmit={handleFormSubmit} className="bg-surface rounded-panel border border-border shadow-sm overflow-clip text-body text-fg">
+    <form onSubmit={handleFormSubmit} onChange={() => { dirtyRef.current = true; }} className="bg-surface rounded-panel border border-border shadow-sm overflow-clip text-body text-fg">
       {/* Acento con el color de la clínica */}
       <div className="h-1" style={{ backgroundColor: themeColor }} aria-hidden="true" />
       {/* Encabezado: paciente y especialidad */}
@@ -771,8 +799,11 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
             <input id="consultati-horas-promedio-de-sueno"
               type="number"
               step="0.5"
-              value={horasSueno}
-              onChange={(e) => setHorasSueno(parseFloat(e.target.value))}
+              value={horasSueno ?? ''}
+              onChange={(e) => {
+                const n = parseFloat(e.target.value);
+                setHorasSueno(Number.isNaN(n) ? null : n);
+              }}
               className={ctl}
             />
           </div>
@@ -782,8 +813,11 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
               type="number"
               min="1"
               max="10"
-              value={compromiso}
-              onChange={(e) => setCompromiso(parseInt(e.target.value))}
+              value={compromiso ?? ''}
+              onChange={(e) => {
+                const n = parseInt(e.target.value);
+                setCompromiso(Number.isNaN(n) ? null : n);
+              }}
               className={ctlBold}
             />
           </div>
@@ -819,7 +853,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-peso-kg"
                     type="number"
                     step="0.1"
-                    value={peso}
+                    value={peso || ''}
                     onChange={(e) => setPeso(parseFloat(e.target.value) || 0)}
                     className={ctlBold}
                   />
@@ -828,7 +862,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-estatura-talla-cm" className={ctlLabel}>Estatura / Talla (cm)</label>
                   <input id="consultati-estatura-talla-cm"
                     type="number"
-                    value={talla}
+                    value={talla || ''}
                     onChange={(e) => setTalla(parseInt(e.target.value) || 0)}
                     className={ctlBold}
                   />
@@ -836,10 +870,12 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                 <div>
                   <label htmlFor="consultati-imc-calculado-grasa-corporal" className={ctlLabel}>IMC Calculado</label>
                   <div className="w-full min-h-11 bg-brand-soft border border-brand/20 rounded-control px-3 py-2 text-heading text-brand-ink font-semibold tabular-nums flex justify-between items-center gap-2" aria-live="polite">
-                    <span>{calculatedImc}</span>
-                    <Badge tone={calculatedImc >= 30 ? 'danger' : calculatedImc >= 25 ? 'warning' : 'success'}>
-                      {calculatedImc >= 30 ? 'Obesidad' : calculatedImc >= 25 ? 'Sobrepeso' : 'Normal'}
-                    </Badge>
+                    <span>{calculatedImc ? calculatedImc : '—'}</span>
+                    {calculatedImc ? (
+                      <Badge tone={calculatedImc >= 30 ? 'danger' : calculatedImc >= 25 ? 'warning' : 'success'}>
+                        {calculatedImc >= 30 ? 'Obesidad' : calculatedImc >= 25 ? 'Sobrepeso' : 'Normal'}
+                      </Badge>
+                    ) : null}
                   </div>
                 </div>
                 <div>
@@ -847,7 +883,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-imc-calculado-grasa-corporal"
                     type="number"
                     step="0.1"
-                    value={grasaCorp}
+                    value={grasaCorp || ''}
                     onChange={(e) => setGrasaCorp(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -856,7 +892,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-grasa-visceral-nivel" className={ctlLabel}>Grasa Visceral (Nivel)</label>
                   <input id="consultati-grasa-visceral-nivel"
                     type="number"
-                    value={grasaVisc}
+                    value={grasaVisc || ''}
                     onChange={(e) => setGrasaVisc(parseInt(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -866,7 +902,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-masa-muscular-kg"
                     type="number"
                     step="0.1"
-                    value={musculo}
+                    value={musculo || ''}
                     onChange={(e) => setMusculo(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -875,7 +911,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-cintura-cm" className={ctlLabel}>Cintura (cm)</label>
                   <input id="consultati-cintura-cm"
                     type="number"
-                    value={cintura}
+                    value={cintura || ''}
                     onChange={(e) => setCintura(parseInt(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -884,7 +920,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-abdominal-cm" className={ctlLabel}>Abdominal (cm)</label>
                   <input id="consultati-abdominal-cm"
                     type="number"
-                    value={abdominal}
+                    value={abdominal || ''}
                     onChange={(e) => setAbdominal(parseInt(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -894,7 +930,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-circunferencia-muneca-cm"
                     type="number"
                     step="0.1"
-                    value={cMuneca}
+                    value={cMuneca || ''}
                     onChange={(e) => setCMuneca(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -904,7 +940,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-grasa-balanza"
                     type="number"
                     step="0.1"
-                    value={pctGrasaBalanza}
+                    value={pctGrasaBalanza || ''}
                     onChange={(e) => setPctGrasaBalanza(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -914,7 +950,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-porcentaje-agua"
                     type="number"
                     step="0.1"
-                    value={pctAgua}
+                    value={pctAgua || ''}
                     onChange={(e) => setPctAgua(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -924,7 +960,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-kilogramos-magros-kg"
                     type="number"
                     step="0.1"
-                    value={kgMagros}
+                    value={kgMagros || ''}
                     onChange={(e) => setKgMagros(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -934,7 +970,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <input id="consultati-masa-osea-kg"
                     type="number"
                     step="0.1"
-                    value={osea}
+                    value={osea || ''}
                     onChange={(e) => setOsea(parseFloat(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -943,7 +979,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-tmb-kcal-dia" className={ctlLabel}>TMB (Kcal/día)</label>
                   <input id="consultati-tmb-kcal-dia"
                     type="number"
-                    value={tmb}
+                    value={tmb || ''}
                     onChange={(e) => setTmb(parseInt(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -952,7 +988,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                   <label htmlFor="consultati-edad-metabolica-anos" className={ctlLabel}>Edad Metabólica (Años)</label>
                   <input id="consultati-edad-metabolica-anos"
                     type="number"
-                    value={edadMetabolica}
+                    value={edadMetabolica || ''}
                     onChange={(e) => setEdadMetabolica(parseInt(e.target.value) || 0)}
                     className={ctl}
                   />
@@ -976,7 +1012,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-triceps-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueTriceps}
+                      value={pliegueTriceps || ''}
                       onChange={(e) => setPliegueTriceps(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -986,7 +1022,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-subescapular-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueSubescapular}
+                      value={pliegueSubescapular || ''}
                       onChange={(e) => setPliegueSubescapular(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -996,7 +1032,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-biceps-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueBiceps}
+                      value={pliegueBiceps || ''}
                       onChange={(e) => setPliegueBiceps(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1006,7 +1042,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-cresta-iliaca-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueCrestaIliaca}
+                      value={pliegueCrestaIliaca || ''}
                       onChange={(e) => setPliegueCrestaIliaca(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1016,7 +1052,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-supraespinal-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueSupraespinal}
+                      value={pliegueSupraespinal || ''}
                       onChange={(e) => setPliegueSupraespinal(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1026,7 +1062,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-abdominal-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueAbdominal}
+                      value={pliegueAbdominal || ''}
                       onChange={(e) => setPliegueAbdominal(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1036,7 +1072,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-muslo-medio-mm"
                       type="number"
                       step="0.1"
-                      value={pliegueMusloMedio}
+                      value={pliegueMusloMedio || ''}
                       onChange={(e) => setPliegueMusloMedio(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1046,7 +1082,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-pliegue-pierna-medial-mm"
                       type="number"
                       step="0.1"
-                      value={plieguePiernaMedial}
+                      value={plieguePiernaMedial || ''}
                       onChange={(e) => setPlieguePiernaMedial(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1059,7 +1095,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-perimetro-brazo-relajado-cm"
                       type="number"
                       step="0.1"
-                      value={perimetroBrazoRelajado}
+                      value={perimetroBrazoRelajado || ''}
                       onChange={(e) => setPerimetroBrazoRelajado(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1069,7 +1105,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-perimetro-brazo-contraido-flexionado"
                       type="number"
                       step="0.1"
-                      value={perimetroBrazoContraido}
+                      value={perimetroBrazoContraido || ''}
                       onChange={(e) => setPerimetroBrazoContraido(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1097,7 +1133,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-grasa-total"
                         type="number"
                         step="0.1"
-                        value={grasaTotal}
+                        value={grasaTotal || ''}
                         onChange={(e) => setGrasaTotal(parseFloat(e.target.value) || 0)}
                         className={ctlBold}
                       />
@@ -1107,7 +1143,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-mano-izquierda"
                         type="number"
                         step="0.1"
-                        value={grasaManoIzq}
+                        value={grasaManoIzq || ''}
                         onChange={(e) => setGrasaManoIzq(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1117,7 +1153,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-mano-derecha"
                         type="number"
                         step="0.1"
-                        value={grasaManoDer}
+                        value={grasaManoDer || ''}
                         onChange={(e) => setGrasaManoDer(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1127,7 +1163,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-pierna-izquierda"
                         type="number"
                         step="0.1"
-                        value={grasaPiernaIzq}
+                        value={grasaPiernaIzq || ''}
                         onChange={(e) => setGrasaPiernaIzq(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1137,7 +1173,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-pierna-derecha"
                         type="number"
                         step="0.1"
-                        value={grasaPiernaDer}
+                        value={grasaPiernaDer || ''}
                         onChange={(e) => setGrasaPiernaDer(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1147,7 +1183,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-tronco"
                         type="number"
                         step="0.1"
-                        value={grasaTronco}
+                        value={grasaTronco || ''}
                         onChange={(e) => setGrasaTronco(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1174,7 +1210,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-musculo-total-kg"
                         type="number"
                         step="0.1"
-                        value={musculoTotal}
+                        value={musculoTotal || ''}
                         onChange={(e) => setMusculoTotal(parseFloat(e.target.value) || 0)}
                         className={ctlBold}
                       />
@@ -1184,7 +1220,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-mano-izquierda-kg"
                         type="number"
                         step="0.1"
-                        value={musculoManoIzq}
+                        value={musculoManoIzq || ''}
                         onChange={(e) => setMusculoManoIzq(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1194,7 +1230,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-mano-derecha-kg"
                         type="number"
                         step="0.1"
-                        value={musculoManoDer}
+                        value={musculoManoDer || ''}
                         onChange={(e) => setMusculoManoDer(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1204,7 +1240,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-pierna-izquierda-kg"
                         type="number"
                         step="0.1"
-                        value={musculoPiernaIzq}
+                        value={musculoPiernaIzq || ''}
                         onChange={(e) => setMusculoPiernaIzq(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1214,7 +1250,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-pierna-derecha-kg"
                         type="number"
                         step="0.1"
-                        value={musculoPiernaDer}
+                        value={musculoPiernaDer || ''}
                         onChange={(e) => setMusculoPiernaDer(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1224,7 +1260,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       <input id="consultati-tronco-kg"
                         type="number"
                         step="0.1"
-                        value={musculoTronco}
+                        value={musculoTronco || ''}
                         onChange={(e) => setMusculoTronco(parseFloat(e.target.value) || 0)}
                         className={ctl}
                       />
@@ -1249,7 +1285,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-glicemia-mg-dl" className={ctlLabel}>Glicemia (mg/dL)</label>
                     <input id="consultati-glicemia-mg-dl"
                       type="number"
-                      value={glicemia}
+                      value={glicemia || ''}
                       onChange={(e) => setGlicemia(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1259,7 +1295,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-insulinemia-ui-ml"
                       type="number"
                       step="0.1"
-                      value={insulinemia}
+                      value={insulinemia || ''}
                       onChange={(e) => setInsulinemia(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1269,7 +1305,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-indice-homa-ir"
                       type="number"
                       step="0.1"
-                      value={indiceHoma}
+                      value={indiceHoma || ''}
                       onChange={(e) => setIndiceHoma(parseFloat(e.target.value) || 0)}
                       className={ctlBold}
                     />
@@ -1279,7 +1315,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-hba1c-glicosilada"
                       type="number"
                       step="0.1"
-                      value={hb1ac}
+                      value={hb1ac || ''}
                       onChange={(e) => setHb1ac(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1288,7 +1324,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-vitamina-d-ng-ml" className={ctlLabel}>Vitamina D (ng/mL)</label>
                     <input id="consultati-vitamina-d-ng-ml"
                       type="number"
-                      value={vitD}
+                      value={vitD || ''}
                       onChange={(e) => setVitD(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1298,7 +1334,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-hemoglobina-g-dl"
                       type="number"
                       step="0.1"
-                      value={hemoglobina}
+                      value={hemoglobina || ''}
                       onChange={(e) => setHemoglobina(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1307,7 +1343,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-hematocrito" className={ctlLabel}>Hematocrito (%)</label>
                     <input id="consultati-hematocrito"
                       type="number"
-                      value={hematocrito}
+                      value={hematocrito || ''}
                       onChange={(e) => setHematocrito(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1317,7 +1353,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-albumina-g-dl"
                       type="number"
                       step="0.1"
-                      value={albumina}
+                      value={albumina || ''}
                       onChange={(e) => setAlbumina(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1327,7 +1363,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <input id="consultati-acido-urico-mg-dl"
                       type="number"
                       step="0.1"
-                      value={acidoUrico}
+                      value={acidoUrico || ''}
                       onChange={(e) => setAcidoUrico(parseFloat(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1336,7 +1372,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-trigliceridos-mg-dl" className={ctlLabel}>Triglicéridos (mg/dL)</label>
                     <input id="consultati-trigliceridos-mg-dl"
                       type="number"
-                      value={trigliceridos}
+                      value={trigliceridos || ''}
                       onChange={(e) => setTrigliceridos(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1345,7 +1381,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-colesterol-total-mg-dl" className={ctlLabel}>Colesterol Total (mg/dL)</label>
                     <input id="consultati-colesterol-total-mg-dl"
                       type="number"
-                      value={colesterolTotal}
+                      value={colesterolTotal || ''}
                       onChange={(e) => setColesterolTotal(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1354,7 +1390,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-colesterol-hdl-mg-dl" className={ctlLabel}>Colesterol HDL (mg/dL)</label>
                     <input id="consultati-colesterol-hdl-mg-dl"
                       type="number"
-                      value={colesterolHdl}
+                      value={colesterolHdl || ''}
                       onChange={(e) => setColesterolHdl(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1363,7 +1399,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label htmlFor="consultati-colesterol-ldl-mg-dl" className={ctlLabel}>Colesterol LDL (mg/dL)</label>
                     <input id="consultati-colesterol-ldl-mg-dl"
                       type="number"
-                      value={colesterolLdl}
+                      value={colesterolLdl || ''}
                       onChange={(e) => setColesterolLdl(parseInt(e.target.value) || 0)}
                       className={ctl}
                     />
@@ -1994,7 +2030,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                     <label className={ctlLabel}>Presupuesto Calórico Diario (kcal)</label>
                     <input id="consultati-3-direccion-y-porcentaje"
                       type="number"
-                      value={calorias}
+                      value={calorias || ''}
                       onChange={(e) => setCalorias(parseInt(e.target.value) || 0)}
                       className={ctlBold}
                     />
@@ -2131,7 +2167,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
               <div>
                 <PainMapSelector
                   selectedZone={zonaDolor}
-                  onSelectZone={(zoneId) => setZonaDolor(zoneId)}
+                  onSelectZone={(zoneId) => { dirtyRef.current = true; setZonaDolor(zoneId); }}
                   painScore={evaDolor}
                 />
               </div>
@@ -2167,6 +2203,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       onChange={(e) => setTipoDolor(e.target.value)}
                       className={ctl}
                     >
+                      <option value="">Seleccione…</option>
                       <option value="Punzante">Punzante</option>
                       <option value="Opresivo">Opresivo</option>
                       <option value="Quemante">Quemante</option>
@@ -2180,8 +2217,11 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                       type="number"
                       min="0"
                       max="10"
-                      value={evaDolor}
-                      onChange={(e) => setEvaDolor(parseInt(e.target.value) || 0)}
+                      value={evaDolor ?? ''}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value);
+                        setEvaDolor(Number.isNaN(n) ? null : Math.min(10, Math.max(0, n)));
+                      }}
                       className={ctlBold}
                     />
                   </div>
@@ -2310,8 +2350,12 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
                 <label htmlFor="consultati-sesiones-sugeridas-para-el" className={ctlLabel}>Sesiones sugeridas para el ciclo</label>
                 <input id="consultati-sesiones-sugeridas-para-el"
                   type="number"
-                  value={sesionesSugeridas}
-                  onChange={(e) => setSesionesSugeridas(parseInt(e.target.value))}
+                  min="0"
+                  value={sesionesSugeridas ?? ''}
+                  onChange={(e) => {
+                    const n = parseInt(e.target.value);
+                    setSesionesSugeridas(Number.isNaN(n) ? null : n);
+                  }}
                   className={ctlBold}
                 />
               </div>
@@ -2381,7 +2425,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
 
       {/* Action triggers */}
       <div className="sticky bottom-0 z-20 px-4 sm:px-6 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-surface/95 backdrop-blur-sm border-t border-border shadow-[0_-4px_12px_rgba(15,23,42,0.06)] flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5">
-        <Button variant="secondary" onClick={onCancel} icon={<X className="w-4 h-4" aria-hidden="true" />} className="max-sm:w-full">
+        <Button variant="secondary" onClick={handleCancelar} icon={<X className="w-4 h-4" aria-hidden="true" />} className="max-sm:w-full">
           Cancelar
         </Button>
         <Button type="submit" loading={isSubmitting} icon={isSubmitting ? undefined : <Save className="w-4 h-4" aria-hidden="true" />} className="max-sm:w-full">

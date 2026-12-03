@@ -7,8 +7,26 @@ import { notify } from './ui/Feedback';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
 import { cx } from './ui/cx';
+import { TIPOS_IDENTIFICACION } from '../utils/identificacion';
+import { etiquetaZonaDolor } from './PainMapSelector';
+
+const NO_REGISTRADO = 'No registrado';
+
+/** 'YYYY-MM-DD' (o con hora) como fecha local legible; new Date('YYYY-MM-DD') la toma en UTC y corre un día en Costa Rica. */
+function formatearFechaLarga(fecha: string | null | undefined): string {
+  if (!fecha) return NO_REGISTRADO;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(fecha);
+  if (!m) return fecha;
+  const local = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (isNaN(local.getTime())) return fecha;
+  return local.toLocaleDateString('es-CR', { day: 'numeric', month: 'long', year: 'numeric' });
+}
 
 interface ReportViewProps {
+  /** Nombre del profesional que atendió (si el llamador lo conoce); se imprime con una línea de firma. */
+  profesionalNombre?: string | null;
+  /** Cita ligada a esta consulta; preselecciona su servicio al facturar. */
+  citaVinculada?: { id: number; idServicio: number | null } | null;
   consultation: Consultation;
   patient: Patient;
   company: Company;
@@ -61,6 +79,11 @@ function SectionHeading({ icon, color, children }: { icon?: ReactNode; color: st
   );
 }
 
+/** Medida numérica: 0/null/undefined significa "sin dato" y se imprime "No registrado". */
+function medida(valor: number | null | undefined, sufijo = '', prefijo = ''): string {
+  return valor ? `${prefijo}${valor}${sufijo}` : 'No registrado';
+}
+
 /** Dato destacado: etiqueta pequeña y valor. */
 function Metric({ label, value, tone, compact }: { label: string; value: ReactNode; tone?: 'danger' | 'success' | 'brand'; compact?: boolean }) {
   return (
@@ -98,7 +121,7 @@ function MealRow({ label, accent, children }: { label: string; accent: string; c
   );
 }
 
-export default function ReportView({ consultation, patient, company, servicios, facturas, onClose, onNotificationSent, onConsultationUpdated, onCrearFactura, onVerificarEstadoFactura }: ReportViewProps) {
+export default function ReportView({ profesionalNombre, citaVinculada, consultation, patient, company, servicios, facturas, onClose, onNotificationSent, onConsultationUpdated, onCrearFactura, onVerificarEstadoFactura }: ReportViewProps) {
   const [emailSent, setEmailSent] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [facturando, setFacturando] = useState(false);
@@ -127,6 +150,7 @@ export default function ReportView({ consultation, patient, company, servicios, 
       if (!res.ok) throw new Error(data.error || 'No se pudo actualizar el estado de la consulta.');
       setEstadoActual(nuevoEstado);
       onConsultationUpdated(data);
+      if (nuevoEstado === 'CERRADA') notify.success('Consulta cerrada. Ya cuenta en la reportería.');
     } catch (err) {
       notify.error(err instanceof Error ? err.message : 'No se pudo actualizar el estado de la consulta.');
     } finally {
@@ -240,13 +264,13 @@ export default function ReportView({ consultation, patient, company, servicios, 
             <div>
               <h2 className="text-title font-semibold tracking-tight text-fg">{company.nombreComercial}</h2>
               <p className="text-xs text-fg-muted mt-0.5">{company.razonSocial}</p>
-              <p className="text-caption text-fg-muted">ID Hacienda: {company.identificacion} | Cédula Jurídica</p>
+              <p className="text-caption text-fg-muted">ID Hacienda: {company.identificacion} | {TIPOS_IDENTIFICACION.find(t => t.codigo === company.tipoIdentificacion)?.etiqueta ?? 'Identificación'}</p>
             </div>
           </div>
 
           <div className="sm:text-right text-xs text-fg-muted">
             <span className="block font-bold tracking-wide" style={{ color }}>REPORTE CLÍNICO INTEGRADO</span>
-            <span className="block mt-1">Fecha: {consultation.fecha}</span>
+            <span className="block mt-1">Fecha: {formatearFechaLarga(consultation.fecha)}</span>
             <span className="block">Folio Consulta: #{consultation.id.toString().slice(-6)}</span>
             <span className="inline-block text-caption bg-surface-muted text-fg-muted border border-border px-2 py-0.5 rounded-md mt-1.5 print:bg-transparent">
               {consultation.tipo === 'Nutrición' ? 'Especialidad: Nutrición Humana' : 'Especialidad: Fisioterapia y Kinesiología'}
@@ -295,17 +319,17 @@ export default function ReportView({ consultation, patient, company, servicios, 
                   Composición Corporal y Antropometría
                 </SectionHeading>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <Metric label="Peso Corporal" value={`${consultation.antropometria.peso} kg`} />
-                  <Metric label="IMC" value={consultation.antropometria.imc} />
-                  <Metric label="Grasa Corporal" value={`${consultation.antropometria.grasaCorporal}%`} tone="danger" />
-                  <Metric label="Masa Muscular" value={`${consultation.antropometria.masaMuscular} kg`} tone="success" />
+                  <Metric label="Peso Corporal" value={medida(consultation.antropometria.peso, ' kg')} />
+                  <Metric label="IMC" value={medida(consultation.antropometria.imc)} />
+                  <Metric label="Grasa Corporal" value={medida(consultation.antropometria.grasaCorporal, '%')} tone="danger" />
+                  <Metric label="Masa Muscular" value={medida(consultation.antropometria.masaMuscular, ' kg')} tone="success" />
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3">
-                  <Metric compact label="Grasa Visceral" value={`Nivel ${consultation.antropometria.grasaVisceral}`} />
-                  <Metric compact label="Masa Ósea" value={`${consultation.antropometria.masaOsea} kg`} />
-                  <Metric compact label="Circunferencia Cintura" value={`${consultation.antropometria.cintura} cm`} />
-                  <Metric compact label="Perímetro Abdominal" value={`${consultation.antropometria.abdominal} cm`} />
+                  <Metric compact label="Grasa Visceral" value={medida(consultation.antropometria.grasaVisceral, '', 'Nivel ')} />
+                  <Metric compact label="Masa Ósea" value={medida(consultation.antropometria.masaOsea, ' kg')} />
+                  <Metric compact label="Circunferencia Cintura" value={medida(consultation.antropometria.cintura, ' cm')} />
+                  <Metric compact label="Perímetro Abdominal" value={medida(consultation.antropometria.abdominal, ' cm')} />
                 </div>
               </div>
 
@@ -392,16 +416,22 @@ export default function ReportView({ consultation, patient, company, servicios, 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-border pt-5 text-xs">
                 <div className="bg-surface-muted/60 p-3 rounded-card border border-border text-center break-inside-avoid print:bg-transparent">
                   <span className="text-caption text-fg-muted block uppercase font-bold mb-1">Foco de Dolor</span>
-                  <span className="text-sm font-bold text-fg uppercase flex items-center justify-center gap-1"><MapPin className="w-4 h-4 text-danger" aria-hidden="true" />{consultation.fisioterapia.zonaDolor}</span>
+                  <span className="text-sm font-bold text-fg uppercase flex items-center justify-center gap-1"><MapPin className="w-4 h-4 text-danger" aria-hidden="true" />{consultation.fisioterapia.zonaDolor ? etiquetaZonaDolor(consultation.fisioterapia.zonaDolor) : NO_REGISTRADO}</span>
                 </div>
                 <div className="bg-surface-muted/60 p-3 rounded-card border border-border text-center break-inside-avoid print:bg-transparent">
                   <span className="text-caption text-fg-muted block uppercase font-bold mb-1">Escala de Dolor EVA</span>
-                  <span className="text-lg font-bold text-danger block">{consultation.fisioterapia.evaDolor} de 10</span>
-                  <span className="text-caption font-bold text-fg-muted uppercase">{getEvaLabel(consultation.fisioterapia.evaDolor)}</span>
+                  {(consultation.fisioterapia.evaDolor as number | null | undefined) == null ? (
+                    <span className="text-sm font-semibold text-fg block">{NO_REGISTRADO}</span>
+                  ) : (
+                    <>
+                      <span className="text-lg font-bold text-danger block">{consultation.fisioterapia.evaDolor} de 10</span>
+                      <span className="text-caption font-bold text-fg-muted uppercase">{getEvaLabel(consultation.fisioterapia.evaDolor)}</span>
+                    </>
+                  )}
                 </div>
                 <div className="bg-surface-muted/60 p-3 rounded-card border border-border text-center break-inside-avoid print:bg-transparent">
                   <span className="text-caption text-fg-muted block uppercase font-bold mb-1">Tipo de Dolor</span>
-                  <span className="text-sm font-semibold text-fg block">{consultation.fisioterapia.tipoDolor}</span>
+                  <span className="text-sm font-semibold text-fg block">{consultation.fisioterapia.tipoDolor || NO_REGISTRADO}</span>
                 </div>
               </div>
 
@@ -443,7 +473,7 @@ export default function ReportView({ consultation, patient, company, servicios, 
               <div className="bg-surface-muted/60 border border-border p-5 rounded-card space-y-4 break-inside-avoid print:bg-transparent">
                 <div className="flex flex-wrap justify-between items-center gap-1 border-b border-border pb-2">
                   <span className="text-caption font-bold text-brand-ink uppercase tracking-wider">Nota SOAP Oficial de Terapia Física</span>
-                  <span className="text-caption text-fg-muted">Ciclo Sugerido: {consultation.fisioterapia.sesionesSugeridas} Sesiones</span>
+                  <span className="text-caption text-fg-muted">Ciclo sugerido: {consultation.fisioterapia.sesionesSugeridas ? `${consultation.fisioterapia.sesionesSugeridas} sesiones` : 'No registrado'}</span>
                 </div>
                 <div className="grid grid-cols-1 min-[480px]:grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <div className="bg-surface p-3 rounded-control border border-border">
@@ -478,11 +508,14 @@ export default function ReportView({ consultation, patient, company, servicios, 
           )}
         </div>
 
-        {/* Pie con indicador de firma electrónica */}
+        {/* Pie: profesional que atendió y línea para su firma (el reporte no lleva firma digital) */}
         <div className="border-t border-border pt-6 flex flex-col sm:flex-row justify-between items-center text-caption text-fg-muted gap-3 break-inside-avoid">
-          <div className="flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-success inline-block" aria-hidden="true"></span>
-            <span>Firmado Digitalmente conforme a Resolución Hacienda Costa Rica GT-R-48</span>
+          <div className="flex flex-wrap items-end gap-x-2 gap-y-1">
+            <span>Atendido por: <span className="font-semibold text-fg">{profesionalNombre || ''}</span></span>
+            {!profesionalNombre && <span className="inline-block w-40 border-b border-fg-muted" aria-hidden="true"></span>}
+            <span aria-hidden="true">·</span>
+            <span>Firma:</span>
+            <span className="inline-block w-40 border-b border-fg-muted" aria-hidden="true"></span>
           </div>
           <div>
             <span>TuanisBooking | Eliecer Rojas Informática Médica</span>
@@ -494,7 +527,8 @@ export default function ReportView({ consultation, patient, company, servicios, 
         <FacturarModal
           idCompania={company.id}
           idPaciente={patient.id}
-          idCita={null}
+          idCita={citaVinculada?.id ?? null}
+          cantidadesIniciales={citaVinculada?.idServicio ? { [citaVinculada.idServicio]: 1 } : undefined}
           idConsulta={consultation.id}
           nombrePaciente={patient.nombreCompleto}
           paciente={patient}

@@ -399,7 +399,8 @@ export async function listarComprobantesEmitidos(params: {
       signal: AbortSignal.timeout(params.timeoutMs ?? HACIENDA_FETCH_TIMEOUT_MS)
     });
   } catch (err: any) {
-    return { items: [], errorCausa: `No se pudo comunicar con Hacienda (${err?.name === "TimeoutError" ? "tiempo de espera agotado" : err?.message || err}).` };
+    console.error("[hacienda] No se pudo comunicar con Hacienda:", err?.name === "TimeoutError" ? "tiempo de espera agotado" : err?.message || err);
+    return { items: [], errorCausa: err?.name === "TimeoutError" ? "Se agotó el tiempo de espera de Hacienda. Intente de nuevo en unos minutos." : "No se pudo comunicar con Hacienda. Intente de nuevo en unos minutos." };
   }
 
   if (!res.ok) {

@@ -80,7 +80,8 @@ async function obtenerJson(url: string): Promise<unknown | null> {
     res = await fetch(url, { headers: { "Accept": "application/json" }, signal: AbortSignal.timeout(HACIENDA_FETCH_TIMEOUT_MS) });
   } catch (err: any) {
     const motivo = err?.name === "TimeoutError" ? "tiempo de espera agotado" : (err?.message || String(err));
-    throw new HaciendaPublicaError(`No se pudo comunicar con Hacienda (${motivo}). Intente de nuevo en unos minutos.`, 502);
+    console.error(`[hacienda] No se pudo comunicar con Hacienda (${motivo}):`, url);
+    throw new HaciendaPublicaError(err?.name === "TimeoutError" ? "Se agotó el tiempo de espera de Hacienda. Intente de nuevo en unos minutos." : "No se pudo comunicar con Hacienda. Intente de nuevo en unos minutos.", 502);
   }
   if (res.status === 404) return null;
   if (!res.ok) {

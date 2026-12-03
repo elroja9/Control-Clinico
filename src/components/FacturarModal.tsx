@@ -326,6 +326,11 @@ export default function FacturarModal({
   const etiqueta = 'block text-fg text-xs font-semibold mb-1.5';
   // Una línea válida de ₡0 cuenta; solo se bloquea si no hay ninguna línea elegida.
   const sinLineas = lineasActivas.length === 0 && lineasVariables.length === 0;
+  // Motivos por los que "Emitir" está deshabilitado, en orden de prioridad (único lugar donde se calculan).
+  const motivosBloqueo: string[] = [];
+  if (sinLineas) motivosBloqueo.push('Agregue al menos un servicio.');
+  if (faltaActividad && mensajeActividad) motivosBloqueo.push(mensajeActividad);
+  const botonBloqueado = enviando || sinLineas || faltaActividad;
   const advertencias =((resultado as (Factura & { advertencias?: string[] }) | null)?.advertencias ?? []).filter(Boolean);
 
   return (
@@ -341,10 +346,10 @@ export default function FacturarModal({
         <Button variant="secondary" fullWidth onClick={onClose}>Cerrar</Button>
       ) : (
         <>
-          {sinLineas && <p role="status" className="w-full text-xs text-fg-muted sm:mr-auto sm:w-auto sm:self-center">Agregue al menos un servicio.</p>}
+          {!enviando && motivosBloqueo.length > 0 && <p role="status" className="w-full text-xs text-fg-muted sm:mr-auto sm:w-auto sm:max-w-md sm:self-center">{motivosBloqueo[0]}</p>}
           <Button variant="secondary" onClick={onClose} disabled={enviando}>Cancelar</Button>
           <Button
-            disabled={enviando || faltaActividad || sinLineas}
+            disabled={botonBloqueado}
             onClick={handleEmitir}
             icon={enviando ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Check className="w-4 h-4" aria-hidden="true" />}
           >

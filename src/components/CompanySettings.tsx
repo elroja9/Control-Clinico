@@ -11,6 +11,8 @@ import { useCatalogosHacienda } from '../utils/facturacion';
 import { TIPOS_IDENTIFICACION, errorIdentificacion, normalizarIdentificacion } from '../utils/identificacion';
 import type { TipoIdentificacion } from '../utils/identificacion';
 import ActividadEmpresaField from './ActividadEmpresaField';
+import { ChipsSugeridos } from './hacienda/CabysSelector';
+import { useCabysSugeridos } from './hacienda/haciendaCliente';
 import { aceptaReservaEnLinea, normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
@@ -170,7 +172,7 @@ interface CompanySettingsProps {
   onUpdateSmtpConfig: (config: SmtpConfigInput) => void;
   users: User[];
   currentUser: User;
-  onSaveUser: (user: User) => void;
+  onSaveUser: (user: User, opciones?: { mensajeExito?: string }) => Promise<boolean>;
   servicios: Servicio[];
   /** Devuelve true si se guardó (false = el servidor lo rechazó y el formulario debe seguir abierto). */
   onSaveServicio: (servicio: Servicio) => Promise<boolean> | void;
@@ -188,6 +190,12 @@ interface CompanySettingsProps {
   seccionInicial?: SeccionId | null;
   /** Avisa si el formulario de Empresa tiene cambios sin guardar (para confirmar al salir de la pestaña). */
   onCambiosSinGuardar?: (hay: boolean) => void;
+}
+
+/** Sugeridos de CABYS del perfil de la empresa; el hook carga solo mientras el formulario está abierto. */
+function CabysSugeridosServicio({ seleccionado, onSelect }: { seleccionado: string; onSelect: (codigo: string) => void }) {
+  const sugeridos = useCabysSugeridos();
+  return <ChipsSugeridos {...sugeridos} titulo="Códigos sugeridos" seleccionado={seleccionado} onSelect={(item) => onSelect(item.codigo)} />;
 }
 
 export default function CompanySettings({
@@ -232,6 +240,10 @@ export default function CompanySettings({
 
   // New collaborator ("Usuarios" section) form
   const [isAddingUser, setIsAddingUser] = useState(false);
+  const [editUserId, setEditUserId] = useState<number | null>(null);
+  const [editUserNombre, setEditUserNombre] = useState('');
+  const [editUserCorreo, setEditUserCorreo] = useState('');
+  const [guardandoEditUser, setGuardandoEditUser] = useState(false);
   const [newUserNombre, setNewUserNombre] = useState('');
   const [newUserUsuario, setNewUserUsuario] = useState('');
   const [newUserCorreo, setNewUserCorreo] = useState('');
@@ -285,7 +297,9 @@ export default function CompanySettings({
   const [servicioCodigoBarras, setServicioCodigoBarras] = useState('');
   const [servicioModalidad, setServicioModalidad] = useState<'CONSULTORIO' | 'DOMICILIO' | 'AMBOS'>('AMBOS');
   const [servicioPrecioVariable, setServicioPrecioVariable] = useState(false);
-  const [cabysResultados, setCabysResultados] = useState<Array<{ codigo: string; descripcion: string }>>([]);
+  const [cabysResultados, setCabysResultados] = useState<Array<{ codigo: string; descripcion: string; impuesto?: number | null }>>([]);
+  // La última búsqueda de CABYS falló (Hacienda no respondió): no es lo mismo que "sin resultados"
+  const [cabysError, setCabysError] = useState(false);
   const [buscandoCabys, setBuscandoCabys] = useState(false);
   // Texto de la última búsqueda de CABYS que terminó sin resultados ('' = ninguna)
   const [cabysSinResultados, setCabysSinResultados] = useState('');
@@ -997,6 +1011,26 @@ export default function CompanySettings({
     setNewUserRol('Profesional');
   };
 
+  const iniciarEdicionUsuario = (user: User) => {
+    setEditUserId(user.id);
+    setEditUserNombre(user.nombre);
+    setEditUserCorreo(user.correo || '');
+  };
+
+  const handleEditUser = async (e: React.FormEvent, user: User) => {
+    e.preventDefault();
+    const nombre = editUserNombre.trim();
+    const correo = editUserCorreo.trim();
+    if (!nombre || !correo) {
+      notify.warning('Complete el nombre y el correo del usuario.');
+      return;
+    }
+    setGuardandoEditUser(true);
+    const ok = await onSaveUser({ ...user, nombre, correo }, { mensajeExito: `Datos de ${nombre} actualizados.` });
+    setGuardandoEditUser(false);
+    if (ok) setEditUserId(null);
+  };
+
   const handleToggleUserActivo = (user: User) => {
     onSaveUser({ ...user, activo: !user.activo });
   };
@@ -1080,23 +1114,26 @@ export default function CompanySettings({
 
   const buscarCabys = (q: string) => {
     setCabysSinResultados('');
+    setCabysError(false);
     if (q.trim().length < 3) {
       setCabysResultados([]);
       return;
     }
     setBuscandoCabys(true);
-    fetch(`/api/cabys?q=${encodeURIComponent(q.trim())}`)
-      .then(res => res.json())
-      .then(data => {
-        const lista = Array.isArray(data) ? data : (data?.cabys || []);
+    fetch(`/api/hacienda/cabys?q=${encodeURIComponent(q.trim())}`)
+      .then(async res => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error('Hacienda no respondió');
+        const lista: any[] = Array.isArray(data) ? data : (data?.items || data?.cabys || []);
         // Solo una búsqueda que terminó bien y sin resultados (no si falló)
         if (lista.length === 0) setCabysSinResultados(q.trim());
         setCabysResultados(lista.slice(0, 8).map((item: any) => ({
           codigo: item.codigo || item.code || '',
-          descripcion: item.descripcion || item.description || ''
+          descripcion: item.descripcion || item.description || '',
+          impuesto: item.impuesto ?? null
         })));
       })
-      .catch(() => setCabysResultados([]))
+      .catch(() => { setCabysResultados([]); setCabysError(true); })
       .finally(() => setBuscandoCabys(false));
   };
 
@@ -1920,6 +1957,14 @@ export default function CompanySettings({
                                 {!buscandoCabys && !cabysCompleto && cabysSinResultados !== '' && cabysSinResultados === servicioCabys.trim() && cabysResultados.length === 0 && (
                                   <p role="status" className="mt-1.5 text-xs text-fg-muted">Sin resultados para “{cabysSinResultados}”. Pruebe con otra palabra.</p>
                                 )}
+                                {!buscandoCabys && !cabysCompleto && cabysError && (
+                                  <p role="status" className="mt-1.5 text-xs text-warning">No se pudo consultar el catálogo de Hacienda en este momento. Puede escribir el código de 13 dígitos o elegir uno sugerido.</p>
+                                )}
+                                {!cabysCompleto && cabysResultados.length === 0 && (
+                                  <div className="mt-2">
+                                    <CabysSugeridosServicio seleccionado={servicioCabys.trim()} onSelect={(codigo) => { setServicioCabys(codigo); setCabysError(false); setCabysSinResultados(''); }} />
+                                  </div>
+                                )}
                                 {cabysResultados.length > 0 && (
                                   <div className="absolute z-20 mt-1 w-full max-h-[min(18rem,50vh)] overflow-y-auto overscroll-contain bg-surface border border-border rounded-control shadow-lg">
                                     {cabysResultados.map((r: any) => (
@@ -2133,7 +2178,29 @@ export default function CompanySettings({
                     )}
 
                     <ul className="divide-y divide-border border border-border rounded-card overflow-hidden">
-                      {companyUsers.map(u => (
+                      {companyUsers.map(u => editUserId === u.id ? (
+                        <li key={u.id} className="px-3 py-3 sm:px-4 bg-surface-muted/50">
+                          <form onSubmit={(e) => handleEditUser(e, u)} className="space-y-4">
+                            <div className="grid grid-cols-2 gap-3 sm:gap-4">
+                              <Field label="Nombre completo" required className="col-span-2 sm:col-span-1">
+                                <Input type="text" autoComplete="off" maxLength={150} value={editUserNombre} onChange={(e) => setEditUserNombre(e.target.value)} />
+                              </Field>
+                              <Field label="Correo" required className="col-span-2 sm:col-span-1">
+                                <Input type="email" inputMode="email" autoComplete="off" value={editUserCorreo} onChange={(e) => setEditUserCorreo(e.target.value)} />
+                              </Field>
+                            </div>
+                            <p className="text-xs text-fg-muted">Usuario: <span className="font-medium text-fg">{u.usuario}</span></p>
+                            <div className="flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
+                              <Button variant="outline" onClick={() => setEditUserId(null)} disabled={guardandoEditUser}>
+                                Cancelar
+                              </Button>
+                              <Button type="submit" disabled={guardandoEditUser}>
+                                Guardar
+                              </Button>
+                            </div>
+                          </form>
+                        </li>
+                      ) : (
                         <li key={u.id} className="flex items-center gap-3 px-3 py-2.5 sm:px-4 sm:py-3 bg-surface">
                           <Avatar name={u.nombre} />
                           <div className="flex-1 min-w-0">
@@ -2144,6 +2211,11 @@ export default function CompanySettings({
                               <Badge tone={u.activo ? 'success' : 'neutral'}>{u.activo ? 'Activo' : 'Inactivo'}</Badge>
                             </span>
                           </div>
+                          <IconButton
+                            label={`Editar a ${u.nombre}`}
+                            icon={<Edit className="w-4 h-4" aria-hidden="true" />}
+                            onClick={() => iniciarEdicionUsuario(u)}
+                          />
                           <IconButton
                             label={`${u.activo ? 'Desactivar' : 'Activar'} a ${u.nombre}`}
                             icon={<Power className="w-4 h-4" aria-hidden="true" />}

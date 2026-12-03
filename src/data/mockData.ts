@@ -166,6 +166,8 @@ export interface Cita {
   pacienteLat?: number | null;
   pacienteLng?: number | null;
   tiempoTrasladoMinutos?: number | null;
+  domicilioDetalles?: string | null; // Señas adicionales de la ubicación (≤500)
+  origen?: 'PERSONAL' | 'EN_LINEA'; // Solo lectura: lo asigna el servidor
 }
 
 // Buzón de correo entrante donde los proveedores envían sus facturas electrónicas (CxP). La

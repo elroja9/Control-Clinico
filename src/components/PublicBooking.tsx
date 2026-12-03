@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Building, Building2, Home, User as UserIcon, Calendar, MapPin, Check, ArrowLeft, ArrowRight, Loader2, AlertCircle, ListChecks, Clock, Navigation, MessageCircle, ChevronUp, ReceiptText, PartyPopper } from 'lucide-react';
-import { loadGoogleMapsScript } from '../utils/loadGoogleMaps';
+import { Building, Building2, Home, User as UserIcon, Calendar, MapPin, Check, ArrowLeft, ArrowRight, Loader2, AlertCircle, ListChecks, Clock, MessageCircle, ChevronUp, ReceiptText, PartyPopper } from 'lucide-react';
 import { servicioCompatible } from '../utils/modalidad';
 import { enlaceWhatsapp } from '../utils/whatsapp';
 import { aceptaReservaEnLinea, normalizarReservasEnLinea, tiposVisitaEnLinea } from '../utils/reservasEnLinea';
@@ -12,6 +11,8 @@ import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { Field } from './ui/Field';
 import { Input } from './ui/Input';
+import { Textarea } from './ui/Textarea';
+import { BuscadorLugar } from './ui/BuscadorLugar';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { cx } from './ui/cx';
 
@@ -112,7 +113,7 @@ export default function PublicBooking() {
   const [direccionDomicilio, setDireccionDomicilio] = useState('');
   const [pacienteLat, setPacienteLat] = useState<number | null>(null);
   const [pacienteLng, setPacienteLng] = useState<number | null>(null);
-  const [mapsListo, setMapsListo] = useState(false);
+  const [domicilioDetalles, setDomicilioDetalles] = useState('');
 
   const [cedula, setCedula] = useState('');
   const [tipoIdentificacion, setTipoIdentificacion] = useState<'01' | '02' | '03' | '04' | 'EXT'>('01');
@@ -176,45 +177,6 @@ export default function PublicBooking() {
       .catch(() => setServicios([]));
   }, [clinicaId]);
 
-  useEffect(() => {
-    if (paso !== 5 || tipoVisita !== 'DOMICILIO') return;
-    fetch('/api/public/config')
-      .then(res => res.json())
-      .then(data => loadGoogleMapsScript(data.googleMapsApiKey))
-      .then(() => setMapsListo(true))
-      .catch(() => setError('No se pudo cargar Google Maps.'));
-  }, [paso, tipoVisita]);
-
-  useEffect(() => {
-    if (!mapsListo || tipoVisita !== 'DOMICILIO') return;
-    const input = document.getElementById('direccion-domicilio-input') as HTMLInputElement | null;
-    if (!input) return;
-    const autocomplete = new (window as any).google.maps.places.Autocomplete(input, { fields: ['formatted_address', 'geometry'] });
-    autocomplete.addListener('place_changed', () => {
-      const place = autocomplete.getPlace();
-      if (place.geometry?.location) {
-        setDireccionDomicilio(place.formatted_address || input.value);
-        setPacienteLat(place.geometry.location.lat());
-        setPacienteLng(place.geometry.location.lng());
-      }
-    });
-  }, [mapsListo, tipoVisita]);
-
-  const usarUbicacionActual = () => {
-    if (!navigator.geolocation) {
-      setError('Tu navegador no soporta geolocalización.');
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      pos => {
-        setPacienteLat(pos.coords.latitude);
-        setPacienteLng(pos.coords.longitude);
-        setDireccionDomicilio(prev => prev || 'Ubicación actual del dispositivo');
-      },
-      () => setError('No se pudo obtener tu ubicación. Escribe tu dirección manualmente.')
-    );
-  };
-
   const cargarHorarios = () => {
     if (!profesionalId) return;
     // No se consulta disponibilidad de un tipo de visita que la clínica no acepta en línea.
@@ -273,7 +235,11 @@ export default function PublicBooking() {
       return;
     }
     if (tipoVisita === 'DOMICILIO' && (pacienteLat == null || pacienteLng == null)) {
-      setError('Por favor indique su dirección o use su ubicación actual.');
+      setError('Por favor busque y seleccione su dirección o use su ubicación actual.');
+      return;
+    }
+    if (tipoVisita === 'DOMICILIO' && !domicilioDetalles.trim()) {
+      setError('Por favor indique los detalles adicionales de la ubicación.');
       return;
     }
     setSubmitting(true);
@@ -289,6 +255,7 @@ export default function PublicBooking() {
         direccionDomicilio: tipoVisita === 'DOMICILIO' ? direccionDomicilio : undefined,
         pacienteLat: tipoVisita === 'DOMICILIO' ? pacienteLat : undefined,
         pacienteLng: tipoVisita === 'DOMICILIO' ? pacienteLng : undefined,
+        domicilioDetalles: tipoVisita === 'DOMICILIO' ? domicilioDetalles.trim() : undefined,
         paciente: pacienteEncontrado
           ? { identificacion: cedula.trim() }
           : { identificacion: cedula.trim(), tipoIdentificacion, nombreCompleto, telefono, correoElectronico, fechaNacimiento }
@@ -459,6 +426,7 @@ export default function PublicBooking() {
         <div>
           <dt className="text-xs text-fg-subtle">Dirección</dt>
           <dd className="font-semibold text-fg">{direccionDomicilio}</dd>
+          {domicilioDetalles.trim() && <dd className="text-xs text-fg-muted break-words">{domicilioDetalles.trim()}</dd>}
         </div>
       )}
       {totalConIva && (
@@ -600,7 +568,6 @@ export default function PublicBooking() {
                         <Avatar name={p.nombre} size="lg" />
                         <span className="min-w-0">
                           <span className="font-semibold text-sm text-fg block">{p.nombre}</span>
-                          <span className="text-xs text-fg-muted">{p.rol}</span>
                         </span>
                         {sinDomicilio && <span className="text-xs text-fg-muted">No atiende a domicilio</span>}
                         {!sinDomicilio && p.aceptaDomicilio && aceptaReservaEnLinea(reservasEnLinea, 'DOMICILIO') && <Badge tone="success"><Home className="w-3 h-3" aria-hidden="true" /> Acepta domicilio</Badge>}
@@ -770,33 +737,35 @@ export default function PublicBooking() {
               <section className="space-y-5" aria-labelledby="paso-titulo">
                 <button type="button" onClick={() => irAPaso(4)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> Cambiar horario</button>
                 {tituloPaso(<MapPin className="w-5 h-5" />, 'Su dirección', 'Donde lo visitaremos.')}
-                <div>
-                  {/* El id fijo lo usa el autocompletado de Google Maps, por eso no se envuelve en Field */}
-                  <label htmlFor="direccion-domicilio-input" className="block text-xs font-semibold text-fg mb-1.5">Dirección exacta</label>
-                  <Input
-                    id="direccion-domicilio-input"
-                    type="text"
-                    autoComplete="street-address"
-                    value={direccionDomicilio}
-                    onChange={(e: any) => setDireccionDomicilio(e.target.value)}
-                    placeholder="Escriba y elija una sugerencia de la lista"
-                    aria-describedby="direccion-ayuda"
-                    leadingIcon={<MapPin />}
+                <BuscadorLugar
+                  id="direccion-domicilio-input"
+                  label="Dirección exacta"
+                  required
+                  value={direccionDomicilio}
+                  lat={pacienteLat}
+                  lng={pacienteLng}
+                  onTextoCambia={texto => { setDireccionDomicilio(texto); setPacienteLat(null); setPacienteLng(null); }}
+                  onSeleccionar={lugar => { setDireccionDomicilio(lugar.direccion); setPacienteLat(lugar.lat); setPacienteLng(lugar.lng); }}
+                  permitirUbicacionActual
+                />
+                <Field
+                  label="Detalles adicionales de la ubicación"
+                  required
+                  hint={`Se necesita la ubicación exacta para calcular el tiempo de traslado. ${domicilioDetalles.length}/500`}
+                >
+                  <Textarea
+                    value={domicilioDetalles}
+                    onChange={(e: any) => setDomicilioDetalles(e.target.value)}
+                    placeholder="Ej.: casa esquinera color verde, portón negro, 2.º piso, timbre a la derecha"
+                    maxLength={500}
+                    rows={3}
+                    className="resize-none"
                   />
-                  <p id="direccion-ayuda" className="text-xs text-fg-muted mt-1.5">
-                    Elija una sugerencia al escribir o use su ubicación actual: se necesita la ubicación exacta para calcular el tiempo de traslado.
-                  </p>
-                </div>
-                <Button variant="outline" onClick={usarUbicacionActual} icon={<Navigation className="w-4 h-4" aria-hidden="true" />} className="w-full sm:w-auto">
-                  Usar mi ubicación actual
-                </Button>
-                {pacienteLat != null && pacienteLng != null && (
-                  <p className="text-sm text-success font-medium flex items-center gap-1.5" role="status"><Check className="w-4 h-4" aria-hidden="true" /> Ubicación registrada</p>
-                )}
+                </Field>
                 <Button
                   size="lg"
                   fullWidth
-                  disabled={pacienteLat == null || pacienteLng == null}
+                  disabled={pacienteLat == null || pacienteLng == null || !domicilioDetalles.trim()}
                   onClick={() => irAPaso(6)}
                 >
                   Continuar <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -885,7 +854,7 @@ export default function PublicBooking() {
                 </div>
                 {citaCreada.estadoCita === 'PROGRAMADA' && (
                   <p className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3 max-w-sm mx-auto">
-                    Su cita queda pendiente hasta que el negocio la confirme. Le avisaremos por correo.
+                    Su cita queda pendiente hasta que se confirme. Le avisaremos por correo.
                   </p>
                 )}
                 <Button variant="outline" onClick={nuevaReserva} className="w-full sm:w-auto">

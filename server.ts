@@ -76,9 +76,9 @@ import { renderFacturaPdf, renderConsultaPacientePdf } from "./server/pdfTemplat
 import { renderCitaEmail, renderCitaEmailProfesional, renderConsultaEmail, renderFacturaEmail, renderAccountStatusEmail, renderAvisoSuspensionMoraEmail, renderNuevaEmpresaEmail, renderPasswordResetEmail, renderSolicitudDesbloqueoEmail, renderRecordatorioDocumentosEmail, renderSmtpTestEmail } from "./server/emailTemplates";
 import { crearServicioErp, registrarRutasErp } from "./server/erpServicio";
 import { cambiaronDatosSuscriptor } from "./server/erpIntegracion";
-import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError } from "./server/googleMaps";
+import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError, TrasladoServicioNoDisponibleError, MENSAJE_TRASLADO_NO_DISPONIBLE } from "./server/googleMaps";
 import { tocaRecordatorio } from "./server/recordatoriosCasos";
-import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA } from "./server/citasReglas";
+import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA, validarDatosDomicilio, type DatosDomicilio } from "./server/citasReglas";
 import { validarParametrosRenta } from "./server/impuestoRenta";
 import { construirReporteD104, construirReporteD101 } from "./server/reportesFiscales";
 import { calcularBienesCapital, validarClasificacionBienCapital } from "./server/depreciacion";
@@ -479,6 +479,37 @@ class CitaError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
+/**
+ * Punto de origen del traslado hacia una cita a domicilio: la cita DOMICILIO anterior del mismo día
+ * del profesional (con coordenadas); si no hay, la ubicación base del profesional. Devuelve null si
+ * el profesional no tiene ubicación base y no hay cita anterior con coordenadas.
+ */
+async function origenTrasladoCita(params: {
+  profesional: any;
+  idProfesional: number;
+  fechaHora: string; // "YYYY-MM-DDTHH:MM"
+  excluirIdCita?: number | null;
+}): Promise<{ origenLat: number; origenLng: number } | null> {
+  const { profesional, idProfesional, fechaHora, excluirIdCita } = params;
+  const fecha = fechaHora.slice(0, 10);
+  let citasDelDia: any[];
+  if (dbConnected && pool) {
+    const [rows] = await pool.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [idProfesional, `${fecha}%`]);
+    citasDelDia = rows as any[];
+  } else {
+    citasDelDia = localCitas.filter(c => c.idUsuarioNutricionista === idProfesional && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
+  }
+  const citaAnterior = citasDelDia
+    .filter(c => (excluirIdCita == null || c.id !== excluirIdCita) && c.fechaHora < fechaHora)
+    .sort((a, b) => (a.fechaHora < b.fechaHora ? 1 : -1))[0];
+  // mysql2 devuelve las columnas DECIMAL como strings: se fuerza parseFloat.
+  if (citaAnterior && citaAnterior.tipoVisita === "DOMICILIO" && citaAnterior.pacienteLat != null && citaAnterior.pacienteLng != null) {
+    return { origenLat: parseFloat(citaAnterior.pacienteLat), origenLng: parseFloat(citaAnterior.pacienteLng) };
+  }
+  if (profesional.ubicacionLat == null || profesional.ubicacionLng == null) return null;
+  return { origenLat: parseFloat(profesional.ubicacionLat), origenLng: parseFloat(profesional.ubicacionLng) };
+}
+
 // Campos de contacto de un paciente existente que están vacíos y que la solicitud pública puede
 // completar. Nunca devuelve campos que ya tienen valor (columnas fijas: seguras para SQL).
 function camposVaciosDelPaciente(existente: any, enviado: any): Record<string, any> {
@@ -824,7 +855,11 @@ async function guardarEvaluacionesConsulta(connection: any, idConsulta: number, 
   const fisio = con.fisioterapia;
   if (fisio) {
     const cols = FISIOTERAPIA_MAP.map(([, col]) => col);
-    const valores = FISIOTERAPIA_MAP.map(([jsonKey]) => fisio[jsonKey] ?? null);
+    const CAMPOS_VACIO_NULL = ['evaDolor', 'zonaDolor', 'tipoDolor', 'sesionesSugeridas'];
+    const valores = FISIOTERAPIA_MAP.map(([jsonKey]) => {
+      const v = fisio[jsonKey];
+      return v === '' && CAMPOS_VACIO_NULL.includes(jsonKey) ? null : (v ?? null);
+    });
     await connection.query(
       `INSERT INTO fisioterapia_evaluaciones (id_consulta, ${cols.join(', ')})
        VALUES (?, ${cols.map(() => '?').join(', ')})
@@ -2819,6 +2854,11 @@ async function startServer() {
         }
       }
 
+      // Nombre obligatorio y recortado (la columna usuarios.nombre es VARCHAR(150)).
+      u.nombre = typeof u.nombre === "string" ? u.nombre.trim() : "";
+      if (!u.nombre) return res.status(400).json({ error: "El nombre del usuario es obligatorio." });
+      if (u.nombre.length > 150) return res.status(400).json({ error: "El nombre no puede superar 150 caracteres." });
+
       // El rol solo se toma del body al crear o cuando edita un administrador; en la auto-edición
       // de un no administrador se ignora (más abajo), pero cuando se usa debe ser un rol válido.
       if ((!u.id || esAdminDeEmpresa) && !ROLES_USUARIO.includes(u.rol)) {
@@ -3172,6 +3212,12 @@ async function startServer() {
     try {
       const con = req.body;
       con.idCompania = sessionOf(req).idCompania;
+      // null/''/no numérico -> NULL en SQL (evita NaN)
+      const numeroONull = (v: any, entero: boolean) => {
+        if (v === null || v === undefined || v === '') return null;
+        const n = entero ? parseInt(v) : parseFloat(v);
+        return Number.isNaN(n) ? null : n;
+      };
       if (con.dieta?.macros) {
         const m = con.dieta.macros;
         const pctValores = [m.carbohidratosPct, m.proteinasPct, m.grasasPct];
@@ -3193,7 +3239,7 @@ async function startServer() {
               await connection.query(
                 "UPDATE consultas SET idPaciente = ?, idCompania = ?, fecha = ?, tipo = ?, motivo = ?, horasSueno = ?, compromiso = ?, anotacionesGenerales = ?, estadoConsulta = ? WHERE id_consulta = ?",
                 [
-                  parseInt(con.idPaciente), parseInt(con.idCompania), con.fecha, con.tipo, con.motivo, parseFloat(con.horasSueno), parseInt(con.compromiso), con.anotacionesGenerales,
+                  parseInt(con.idPaciente), parseInt(con.idCompania), con.fecha, con.tipo, con.motivo, numeroONull(con.horasSueno, false), numeroONull(con.compromiso, true), con.anotacionesGenerales,
                   con.estado || 'ABIERTA',
                   con.id
                 ]
@@ -3206,7 +3252,7 @@ async function startServer() {
           const [result] = await connection.query(
             "INSERT INTO consultas (idPaciente, idCompania, fecha, tipo, motivo, horasSueno, compromiso, anotacionesGenerales, estadoConsulta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-              parseInt(con.idPaciente), parseInt(con.idCompania), con.fecha, con.tipo, con.motivo, parseFloat(con.horasSueno), parseInt(con.compromiso), con.anotacionesGenerales,
+              parseInt(con.idPaciente), parseInt(con.idCompania), con.fecha, con.tipo, con.motivo, numeroONull(con.horasSueno, false), numeroONull(con.compromiso, true), con.anotacionesGenerales,
               con.estado || 'ABIERTA'
             ]
           );
@@ -3366,6 +3412,7 @@ async function startServer() {
       let profesional: any;
       let pacienteOk = false;
       let servicioOk = true;
+      let servicioModalidad: unknown;
       let existingPre: any;
       if (db) {
         const [uRows] = await db.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [idProf, idCompania]);
@@ -3373,8 +3420,9 @@ async function startServer() {
         const [pRows] = await db.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [idPaciente, idCompania]);
         pacienteOk = (pRows as any[]).length > 0;
         if (idServicio) {
-          const [sRows] = await db.query("SELECT id_servicio FROM servicios WHERE id_servicio = ? AND idCompania = ?", [idServicio, idCompania]);
+          const [sRows] = await db.query("SELECT id_servicio, modalidad FROM servicios WHERE id_servicio = ? AND idCompania = ?", [idServicio, idCompania]);
           servicioOk = (sRows as any[]).length > 0;
+          servicioModalidad = (sRows as any[])[0]?.modalidad;
         }
         if (idCitaBody) {
           const [eRows] = await db.query("SELECT * FROM citas WHERE id = ? AND idCompania = ?", [idCitaBody, idCompania]);
@@ -3383,12 +3431,73 @@ async function startServer() {
       } else {
         profesional = localUsers.find(u => u.id === idProf && u.idCompania === idCompania);
         pacienteOk = localPatients.some(p => p.id === idPaciente && p.idCompania === idCompania);
-        if (idServicio) servicioOk = localServicios.some(s => s.id === idServicio && s.idCompania === idCompania);
+        if (idServicio) {
+          const servicioLocal = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania);
+          servicioOk = !!servicioLocal;
+          servicioModalidad = servicioLocal?.modalidad;
+        }
         if (idCitaBody) existingPre = localCitas.find(c => c.id === idCitaBody && c.idCompania === idCompania);
       }
       if (!profesional) return res.status(400).json({ error: "El profesional no pertenece a esta empresa." });
       if (!pacienteOk) return res.status(400).json({ error: "El paciente no pertenece a esta empresa." });
       if (!servicioOk) return res.status(400).json({ error: "El servicio no pertenece a esta empresa." });
+      if (idServicio && !servicioCompatible(servicioModalidad, tipoVisita)) {
+        return res.status(400).json({ error: "El servicio seleccionado no se ofrece en esta modalidad de visita." });
+      }
+
+      // Datos de la visita a domicilio. Los detalles adicionales se exigen en alta, al pasar de
+      // consultorio a domicilio o al cambiar el punto de referencia (no al editar solo el estado de
+      // una cita antigua). Para consultorio se limpian todos los datos de domicilio.
+      const esDomicilio = tipoVisita === "DOMICILIO";
+      const COORD_EPS = 1e-6; // las columnas son DECIMAL(10,7)
+      const antesDomicilio = !!existingPre && existingPre.tipoVisita === "DOMICILIO";
+      const cambioTipoVisita = !!existingPre && !antesDomicilio && esDomicilio;
+      // Para citas antiguas puede faltar dirección o coordenadas, por eso las coordenadas son anulables.
+      let datosDomicilio: { direccionDomicilio: string | null; pacienteLat: number | null; pacienteLng: number | null; domicilioDetalles: string | null } | null = null;
+      let cambioCoordenadas = false;
+      if (esDomicilio) {
+        const textoONull = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
+        const numeroONull = (v: unknown): number | null => {
+          if (v === null || v === undefined || v === "") return null;
+          const n = Number(v);
+          return Number.isFinite(n) ? n : null;
+        };
+        const mismaCoordenada = (a: number | null, b: number | null) =>
+          a === null || b === null ? a === b : Math.abs(a - b) <= COORD_EPS;
+        // Cita que ya era a domicilio y cuya ubicación no cambia (incluido el caso de ambas vacías):
+        // si lo guardado estaba incompleto, se conserva tal cual para no bloquear el cambio de estado.
+        let conservarGuardados = false;
+        if (existingPre && antesDomicilio) {
+          const guardadaDireccion = textoONull(existingPre.direccionDomicilio);
+          const guardadaLat = numeroONull(existingPre.pacienteLat);
+          const guardadaLng = numeroONull(existingPre.pacienteLng);
+          const sinCambios = textoONull(ct.direccionDomicilio) === guardadaDireccion
+            && mismaCoordenada(numeroONull(ct.pacienteLat), guardadaLat)
+            && mismaCoordenada(numeroONull(ct.pacienteLng), guardadaLng);
+          const guardadoIncompleto = !guardadaDireccion || guardadaLat === null || guardadaLng === null;
+          if (sinCambios && guardadoIncompleto) {
+            conservarGuardados = true;
+            datosDomicilio = {
+              direccionDomicilio: guardadaDireccion,
+              pacienteLat: guardadaLat,
+              pacienteLng: guardadaLng,
+              domicilioDetalles: textoONull(existingPre.domicilioDetalles),
+            };
+          }
+        }
+        if (!conservarGuardados) {
+          const previa = validarDatosDomicilio(ct, { exigirDetalles: false });
+          if ("error" in previa) return res.status(400).json({ error: previa.error });
+          cambioCoordenadas = !existingPre || !antesDomicilio
+            || existingPre.pacienteLat == null || existingPre.pacienteLng == null
+            || Math.abs(Number(existingPre.pacienteLat) - previa.datos.pacienteLat) > COORD_EPS
+            || Math.abs(Number(existingPre.pacienteLng) - previa.datos.pacienteLng) > COORD_EPS;
+          const exigirDetalles = !existingPre || cambioTipoVisita || cambioCoordenadas;
+          const validacion = validarDatosDomicilio(ct, { exigirDetalles });
+          if ("error" in validacion) return res.status(400).json({ error: validacion.error });
+          datosDomicilio = validacion.datos;
+        }
+      }
 
       // Caso legal opcional: si el cliente no lo envía al editar, se conserva el de la cita.
       const idCaso: number | null = ct.idCaso === undefined
@@ -3403,48 +3512,52 @@ async function startServer() {
       // Reagendar una cita a domicilio: recalcular el traslado (misma lógica que la ruta pública).
       // Si no se puede calcular se conserva el valor anterior. Excederlo se permite (personal
       // interno) pero se devuelve una advertencia.
-      let advertencia: string | undefined;
-      const latPac = ct.pacienteLat != null ? parseFloat(ct.pacienteLat) : NaN;
-      const lngPac = ct.pacienteLng != null ? parseFloat(ct.pacienteLng) : NaN;
+      // Nunca se confía en el tiempo de traslado enviado por el cliente: se recalcula o se conserva el guardado.
+      const advertencias: string[] = [];
       const reagendada = !!existingPre && (String(existingPre.fechaHora).slice(0, 16) !== ct.fechaHora || Number(existingPre.idUsuarioNutricionista) !== idProf);
-      if (tipoVisita === "DOMICILIO" && esEstadoActivo(estado) && reagendada && !isNaN(latPac) && !isNaN(lngPac)
-          && profesional.ubicacionLat != null && profesional.ubicacionLng != null) {
-        try {
-          let citasPrevias: any[];
-          if (db) {
-            const [r] = await db.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [idProf, `${fecha}%`]);
-            citasPrevias = r as any[];
+      const tiempoAnterior: number | null = existingPre?.tiempoTrasladoMinutos != null ? Number(existingPre.tiempoTrasladoMinutos) : null;
+      let tiempoTraslado: number | null = null;
+      if (esDomicilio) {
+        const ubicacionCambio = !existingPre || cambioTipoVisita || cambioCoordenadas;
+        const sinCoordenadas = datosDomicilio?.pacienteLat == null || datosDomicilio?.pacienteLng == null;
+        const recalcular = !sinCoordenadas && esEstadoActivo(estado) && (!existingPre || reagendada || cambioCoordenadas || cambioTipoVisita);
+        if (!recalcular) {
+          tiempoTraslado = ubicacionCambio ? null : tiempoAnterior;
+        } else {
+          const origen = await origenTrasladoCita({ profesional, idProfesional: idProf, fechaHora: ct.fechaHora, excluirIdCita: existingPre?.id ?? null });
+          if (!origen) {
+            advertencias.push("El profesional no tiene configurada su ubicación base (Mi perfil); no se calculó el tiempo de traslado.");
           } else {
-            citasPrevias = localCitas.filter(c => c.idUsuarioNutricionista === idProf && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
+            try {
+              tiempoTraslado = await calcularTiempoTrasladoMinutos({
+                ...origen, destinoLat: datosDomicilio!.pacienteLat as number, destinoLng: datosDomicilio!.pacienteLng as number
+              });
+              const maxTraslado = profesional.maxTiempoTrasladoMinutos != null ? Number(profesional.maxTiempoTrasladoMinutos) : null;
+              if (maxTraslado != null && tiempoTraslado > maxTraslado) {
+                advertencias.push(`El tiempo de traslado estimado (${tiempoTraslado} min) supera el máximo que este profesional acepta (${maxTraslado} min).`);
+              }
+            } catch (err: any) {
+              // TrasladoNoCalculableError, TrasladoServicioNoDisponibleError o falla de red: no bloquea.
+              console.warn("No se pudo calcular el traslado de la cita:", err?.message || err);
+              tiempoTraslado = ubicacionCambio ? null : tiempoAnterior;
+              advertencias.push("No se pudo calcular el tiempo de traslado con Google; la cita se guardó sin ese dato.");
+            }
           }
-          const citaAnterior = citasPrevias
-            .filter(c => c.id !== existingPre.id && c.fechaHora < ct.fechaHora)
-            .sort((a, b) => (a.fechaHora < b.fechaHora ? 1 : -1))[0];
-          let origenLat = parseFloat(profesional.ubicacionLat);
-          let origenLng = parseFloat(profesional.ubicacionLng);
-          if (citaAnterior && citaAnterior.tipoVisita === "DOMICILIO" && citaAnterior.pacienteLat != null && citaAnterior.pacienteLng != null) {
-            origenLat = parseFloat(citaAnterior.pacienteLat);
-            origenLng = parseFloat(citaAnterior.pacienteLng);
-          }
-          const tiempo = await calcularTiempoTrasladoMinutos({ origenLat, origenLng, destinoLat: latPac, destinoLng: lngPac });
-          ct.tiempoTrasladoMinutos = tiempo;
-          const maxTraslado = profesional.maxTiempoTrasladoMinutos != null ? Number(profesional.maxTiempoTrasladoMinutos) : null;
-          if (maxTraslado != null && tiempo > maxTraslado) {
-            advertencia = `El tiempo de traslado estimado (${tiempo} min) supera el máximo que este profesional acepta (${maxTraslado} min).`;
-          }
-        } catch (err: any) {
-          // TrasladoNoCalculableError, sin API key o falla de red: se conserva el traslado anterior.
-          console.warn("No se pudo recalcular el traslado de la cita reagendada:", err?.message || err);
         }
       }
+      const advertencia: string | undefined = advertencias.length > 0 ? advertencias.join(" ") : undefined;
+
+      ct.tipoVisita = tipoVisita;
+      ct.direccionDomicilio = datosDomicilio?.direccionDomicilio ?? null;
+      ct.pacienteLat = datosDomicilio?.pacienteLat ?? null;
+      ct.pacienteLng = datosDomicilio?.pacienteLng ?? null;
+      ct.domicilioDetalles = datosDomicilio?.domicilioDetalles ?? null;
+      ct.tiempoTrasladoMinutos = tiempoTraslado;
 
       const valores = [
         idCompania, idPaciente, idProf, ct.idConsulta || null, idServicio, ct.fechaHora, duracion, estado, ct.notas || "",
-        tipoVisita, ct.direccionDomicilio || null,
-        ct.pacienteLat != null ? parseFloat(ct.pacienteLat) : null,
-        ct.pacienteLng != null ? parseFloat(ct.pacienteLng) : null,
-        ct.tiempoTrasladoMinutos != null ? parseInt(ct.tiempoTrasladoMinutos) : null,
-        idCaso
+        tipoVisita, ct.direccionDomicilio, ct.pacienteLat, ct.pacienteLng, ct.tiempoTrasladoMinutos,
+        idCaso, ct.domicilioDetalles
       ];
 
       if (db) {
@@ -3472,16 +3585,18 @@ async function startServer() {
           // ya no se tocan (quedan como estén en la base).
           if (existing) {
             await connection.query(
-              "UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ? WHERE id = ?",
+              "UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ?, domicilioDetalles = ? WHERE id = ?",
               [...valores, existing.id]
             );
             ct.id = existing.id;
+            ct.origen = existing.origen ?? "PERSONAL";
           } else {
             const [result] = await connection.query(
-              "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso, domicilioDetalles, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PERSONAL')",
               valores
             );
             ct.id = (result as any).insertId;
+            ct.origen = "PERSONAL";
           }
           await connection.commit();
         } catch (err) {
@@ -3498,9 +3613,11 @@ async function startServer() {
         validarAgendaCita(existing, citasDelDia, facturada);
         if (existing) {
           ct.id = existing.id;
+          ct.origen = (existing as any).origen ?? "PERSONAL";
           localCitas = localCitas.map(item => item.id === existing.id ? ct : item);
         } else {
           ct.id = Math.max(0, ...localCitas.map(item => item.id)) + 1;
+          ct.origen = "PERSONAL";
           localCitas.push(ct);
         }
       }
@@ -11110,33 +11227,26 @@ async function startServer() {
       }
 
       let tiempoTrasladoMinutos: number | null = null;
+      let datosDomicilio: DatosDomicilio | null = null;
       if (tipoVisita === "DOMICILIO") {
         if (user.ubicacionLat == null || user.ubicacionLng == null) {
           return res.status(400).json({ error: "Este profesional no tiene ubicación configurada para visitas a domicilio." });
         }
-        const pacienteLat = parseFloat(body.pacienteLat);
-        const pacienteLng = parseFloat(body.pacienteLng);
+        const validacionDomicilio = validarDatosDomicilio(body, { exigirDetalles: true });
+        if ("error" in validacionDomicilio) return res.status(400).json({ error: validacionDomicilio.error });
+        datosDomicilio = validacionDomicilio.datos;
+        const pacienteLat = datosDomicilio.pacienteLat;
+        const pacienteLng = datosDomicilio.pacienteLng;
 
         // El traslado se calcula desde la cita inmediatamente anterior de ese
         // mismo día: si esa cita fue a domicilio, el especialista viaja desde
         // la ubicación de ese cliente anterior (no desde su base); solo si no
         // hay cita previa a domicilio se usa la ubicación del especialista.
-        let origenLat = parseFloat(user.ubicacionLat);
-        let origenLng = parseFloat(user.ubicacionLng);
-        let citasDelDiaPrevias: any[];
-        if (dbConnected && pool) {
-          const [citaRows] = await pool.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [idUsuarioNutricionista, `${fecha}%`]);
-          citasDelDiaPrevias = citaRows as any[];
-        } else {
-          citasDelDiaPrevias = localCitas.filter(c => c.idUsuarioNutricionista === idUsuarioNutricionista && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
+        const origenTraslado = await origenTrasladoCita({ profesional: user, idProfesional: idUsuarioNutricionista, fechaHora });
+        if (!origenTraslado) {
+          return res.status(400).json({ error: "Este profesional no tiene ubicación configurada para visitas a domicilio." });
         }
-        const citaAnterior = citasDelDiaPrevias
-          .filter(c => c.fechaHora < fechaHora)
-          .sort((a, b) => (a.fechaHora < b.fechaHora ? 1 : -1))[0];
-        if (citaAnterior && citaAnterior.tipoVisita === "DOMICILIO" && citaAnterior.pacienteLat != null && citaAnterior.pacienteLng != null) {
-          origenLat = parseFloat(citaAnterior.pacienteLat);
-          origenLng = parseFloat(citaAnterior.pacienteLng);
-        }
+        const { origenLat, origenLng } = origenTraslado;
 
         try {
           // mysql2 devuelve columnas DECIMAL como strings, no numbers — forzar
@@ -11151,6 +11261,10 @@ async function startServer() {
         } catch (err: any) {
           if (err instanceof TrasladoNoCalculableError) {
             return res.status(400).json({ error: err.message });
+          }
+          if (err instanceof TrasladoServicioNoDisponibleError) {
+            console.error("[reserva pública] Servicio de traslado no disponible:", err.message);
+            return res.status(503).json({ error: MENSAJE_TRASLADO_NO_DISPONIBLE });
           }
           throw err;
         }
@@ -11278,15 +11392,17 @@ async function startServer() {
             estadoCita: company?.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
             notas: "",
             tipoVisita,
-            direccionDomicilio: tipoVisita === "DOMICILIO" ? body.direccionDomicilio : null,
-            pacienteLat: tipoVisita === "DOMICILIO" ? parseFloat(body.pacienteLat) : null,
-            pacienteLng: tipoVisita === "DOMICILIO" ? parseFloat(body.pacienteLng) : null,
-            tiempoTrasladoMinutos
+            direccionDomicilio: datosDomicilio?.direccionDomicilio ?? null,
+            pacienteLat: datosDomicilio?.pacienteLat ?? null,
+            pacienteLng: datosDomicilio?.pacienteLng ?? null,
+            tiempoTrasladoMinutos,
+            domicilioDetalles: datosDomicilio?.domicilioDetalles ?? null,
+            origen: "EN_LINEA"
           };
 
           const [result] = await connection.query(
-            "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [nuevaCita.idCompania, nuevaCita.idPaciente, nuevaCita.idUsuarioNutricionista, nuevaCita.idConsulta, nuevaCita.idServicio, nuevaCita.fechaHora, nuevaCita.duracionMinutos, nuevaCita.estadoCita, nuevaCita.notas, nuevaCita.tipoVisita, nuevaCita.direccionDomicilio, nuevaCita.pacienteLat, nuevaCita.pacienteLng, nuevaCita.tiempoTrasladoMinutos]
+            "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, domicilioDetalles, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [nuevaCita.idCompania, nuevaCita.idPaciente, nuevaCita.idUsuarioNutricionista, nuevaCita.idConsulta, nuevaCita.idServicio, nuevaCita.fechaHora, nuevaCita.duracionMinutos, nuevaCita.estadoCita, nuevaCita.notas, nuevaCita.tipoVisita, nuevaCita.direccionDomicilio, nuevaCita.pacienteLat, nuevaCita.pacienteLng, nuevaCita.tiempoTrasladoMinutos, nuevaCita.domicilioDetalles, nuevaCita.origen]
           );
           nuevaCita.id = (result as any).insertId;
 
@@ -11377,10 +11493,12 @@ async function startServer() {
           estadoCita: company?.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
           notas: "",
           tipoVisita,
-          direccionDomicilio: tipoVisita === "DOMICILIO" ? body.direccionDomicilio : null,
-          pacienteLat: tipoVisita === "DOMICILIO" ? parseFloat(body.pacienteLat) : null,
-          pacienteLng: tipoVisita === "DOMICILIO" ? parseFloat(body.pacienteLng) : null,
-          tiempoTrasladoMinutos
+          direccionDomicilio: datosDomicilio?.direccionDomicilio ?? null,
+          pacienteLat: datosDomicilio?.pacienteLat ?? null,
+          pacienteLng: datosDomicilio?.pacienteLng ?? null,
+          tiempoTrasladoMinutos,
+          domicilioDetalles: datosDomicilio?.domicilioDetalles ?? null,
+          origen: "EN_LINEA"
         };
         nuevaCita.id = Math.max(0, ...localCitas.map(c => c.id)) + 1;
         localCitas.push(nuevaCita);

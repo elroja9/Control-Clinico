@@ -3,23 +3,39 @@ import { MapPin } from 'lucide-react';
 interface PainMapProps {
   selectedZone: string;
   onSelectZone: (zoneId: string) => void;
-  painScore: number;
+  painScore: number | null;
+}
+
+// Los ids se conservan tal cual están guardados en las consultas existentes.
+const ZONAS_DOLOR = [
+  { id: 'cervical', label: 'Cervical / Cuello', x: '50%', y: '16%' },
+  { id: 'hombro_izq', label: 'Hombro Izquierdo', x: '35%', y: '22%' },
+  { id: 'hombro_der', label: 'Hombro Derecho', x: '65%', y: '22%' },
+  { id: 'lumbar', label: 'Región Lumbar (Baja)', x: '50%', y: '45%' },
+  { id: 'cadera_izq', label: 'Cadera Izquierda', x: '40%', y: '53%' },
+  { id: 'cadera_der', label: 'Cadera Derecha', x: '60%', y: '53%' },
+  { id: 'rodilla_izq', label: 'Rodilla Izquierda', x: '42%', y: '73%' },
+  { id: 'rodilla_der', label: 'Rodilla Derecha', x: '58%', y: '73%' },
+  { id: 'tobillo_izq', label: 'Tobillo Izquierdo', x: '42%', y: '88%' },
+  { id: 'tobillo_der', label: 'Tobillo Derecho', x: '58%', y: '88%' }
+];
+
+/** Nombre legible de una zona de dolor guardada (ej. "hombro_der" -> "Hombro Derecho"). */
+export function etiquetaZonaDolor(id: string | null | undefined): string {
+  if (!id || !id.trim()) return 'No registrado';
+  const zona = ZONAS_DOLOR.find(z => z.id === id);
+  if (zona) return zona.label;
+  const texto = id.replace(/_/g, ' ').trim();
+  return texto.charAt(0).toUpperCase() + texto.slice(1);
 }
 
 export default function PainMapSelector({ selectedZone, onSelectZone, painScore }: PainMapProps) {
-  const zones = [
-    { id: 'cervical', label: 'Cervical / Cuello', x: '50%', y: '16%' },
-    { id: 'hombro_izq', label: 'Hombro Izquierdo', x: '35%', y: '22%' },
-    { id: 'hombro_der', label: 'Hombro Derecho', x: '65%', y: '22%' },
-    { id: 'lumbar', label: 'Región Lumbar (Baja)', x: '50%', y: '45%' },
-    { id: 'cadera_der', label: 'Cadera Derecha', x: '60%', y: '53%' },
-    { id: 'rodilla_der', label: 'Rodilla Derecha', x: '58%', y: '73%' },
-    { id: 'tobillo_izq', label: 'Tobillo Izquierdo', x: '42%', y: '88%' }
-  ];
+  const zones = ZONAS_DOLOR;
 
   // Colors depending on Pain Score (EVA)
-  const getPainColor = (score: number, active: boolean) => {
+  const getPainColor = (score: number | null, active: boolean) => {
     if (!active) return 'bg-surface-muted hover:bg-brand-soft border-border-strong text-fg-muted';
+    if (score == null) return 'bg-brand-solid ring-brand/30 border-surface text-brand-fg scale-110';
     if (score >= 8) return 'bg-danger ring-danger/30 border-surface text-white scale-110';
     if (score >= 5) return 'bg-warning ring-warning/30 border-surface text-white scale-110';
     return 'bg-success ring-success/30 border-surface text-white scale-110';
@@ -33,7 +49,7 @@ export default function PainMapSelector({ selectedZone, onSelectZone, painScore 
           <p className="text-xs text-fg-muted">Selecciona el foco del dolor muscular o articular</p>
         </div>
         <span className="shrink-0 text-xs font-semibold tabular-nums bg-brand-soft text-brand-ink ring-1 ring-inset ring-brand/20 px-2.5 py-1 rounded-full">
-          EVA: {painScore}/10
+          {painScore == null ? 'EVA: —' : `EVA: ${painScore}/10`}
         </span>
       </div>
 
@@ -96,7 +112,7 @@ export default function PainMapSelector({ selectedZone, onSelectZone, painScore 
                   : 'bg-surface border-border-strong text-fg hover:bg-brand-soft'
               }`}
             >
-              {z.label.split(' ')[0]}
+              {z.label}
             </button>
           ))}
         </div>

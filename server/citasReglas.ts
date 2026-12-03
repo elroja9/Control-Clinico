@@ -98,6 +98,61 @@ export function slotLibre(params: {
   return !haySolapeConCitas({ candidatoInicioMin, duracionMin, fecha, citasDelDia });
 }
 
+export const MAX_DIRECCION_DOMICILIO = 255;
+export const MAX_DOMICILIO_DETALLES = 500;
+
+export interface DatosDomicilio {
+  direccionDomicilio: string;
+  pacienteLat: number;
+  pacienteLng: number;
+  domicilioDetalles: string | null;
+}
+
+export type ResultadoDatosDomicilio = { ok: true; datos: DatosDomicilio } | { ok: false; error: string };
+
+function coordenadaNumerica(valor: unknown): number | null {
+  if (typeof valor === "number") return Number.isFinite(valor) ? valor : null;
+  if (typeof valor === "string" && valor.trim() !== "") {
+    const n = Number(valor.trim());
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Valida y normaliza los datos de una visita a domicilio: punto de referencia (texto de Google +
+ * coordenadas) y detalles adicionales de la ubicación. Devuelve el error en español (trato de usted).
+ */
+export function validarDatosDomicilio(
+  entrada: { direccionDomicilio?: unknown; pacienteLat?: unknown; pacienteLng?: unknown; domicilioDetalles?: unknown },
+  opciones: { exigirDetalles: boolean }
+): ResultadoDatosDomicilio {
+  const direccion = typeof entrada.direccionDomicilio === "string" ? entrada.direccionDomicilio.trim() : "";
+  if (!direccion) return { ok: false, error: "Indique el punto de referencia de la visita a domicilio." };
+  if (direccion.length > MAX_DIRECCION_DOMICILIO) {
+    return { ok: false, error: `El punto de referencia no puede superar ${MAX_DIRECCION_DOMICILIO} caracteres.` };
+  }
+
+  const lat = coordenadaNumerica(entrada.pacienteLat);
+  const lng = coordenadaNumerica(entrada.pacienteLng);
+  if (lat === null || lng === null || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return { ok: false, error: "Busque y seleccione el punto de referencia en el buscador de Google para ubicar la visita." };
+  }
+
+  const detalles = typeof entrada.domicilioDetalles === "string" ? entrada.domicilioDetalles.trim() : "";
+  if (detalles.length > MAX_DOMICILIO_DETALLES) {
+    return { ok: false, error: `Los detalles adicionales de la ubicación no pueden superar ${MAX_DOMICILIO_DETALLES} caracteres.` };
+  }
+  if (!detalles && opciones.exigirDetalles) {
+    return { ok: false, error: "Indique los detalles adicionales de la ubicación (señas, color de la casa, piso…)." };
+  }
+
+  return {
+    ok: true,
+    datos: { direccionDomicilio: direccion, pacienteLat: lat, pacienteLng: lng, domicilioDetalles: detalles || null },
+  };
+}
+
 /**
  * Valida el cambio de estado de una cita. Devuelve el mensaje de error (en español) o null si es
  * válido. `anterior` es null al crear la cita.

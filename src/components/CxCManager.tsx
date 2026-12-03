@@ -11,6 +11,7 @@ import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { EmptyState } from './ui/EmptyState';
+import { notify } from './ui/Feedback';
 import { colones, fechaCorta, plazoVencimiento, useCatalogosHacienda } from '../utils/facturacion';
 
 interface CxCManagerProps {
@@ -39,6 +40,19 @@ const ESTADO_TONO: Record<string, BadgeTone> = {
   PAGADA: 'success',
   ANULADA: 'neutral'
 };
+
+const ESTADO_ETIQUETA: Record<string, string> = {
+  PENDIENTE: 'Pendiente',
+  VENCIDA: 'Vencida',
+  PAGADA: 'Pagada',
+  ANULADA: 'Anulada'
+};
+
+/** Etiqueta legible del estado; una cuenta con abonos y saldo por cobrar se muestra como «Abono parcial». */
+function etiquetaEstado(estado: string, c: CuentaCobrar): string {
+  if (estado === 'PENDIENTE' && c.saldoPendiente > 0 && c.saldoPendiente < c.montoTotal) return 'Abono parcial';
+  return ESTADO_ETIQUETA[estado] ?? estado;
+}
 
 const SALDO_TONO: Record<string, BadgeTone> = {
   DISPONIBLE: 'success',
@@ -137,6 +151,10 @@ export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor
     try {
       await onRegistrarPago(c.id, monto, medioPagoAbono, referenciaAbono.trim(), fechaAbono);
       setAbonandoId(null);
+      const saldoRestante = Math.max(0, Math.round((c.saldoPendiente - monto) * 100) / 100);
+      notify.success(saldoRestante > 0
+        ? `Abono de ${colones(monto)} registrado. Saldo pendiente: ${colones(saldoRestante)}.`
+        : 'Factura pagada en su totalidad.');
     } catch (err: any) {
       setError(err.message || 'No se pudo registrar el abono.');
     } finally {
@@ -334,7 +352,7 @@ export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor
                     <span className="block text-body font-semibold text-fg">{colones(c.saldoPendiente)}</span>
                     <span className="block text-caption text-fg-subtle">de {colones(c.montoTotal)}</span>
                   </div>
-                  <Badge tone={ESTADO_TONO[estado]}>{estado}</Badge>
+                  <Badge tone={ESTADO_TONO[estado]}>{etiquetaEstado(estado, c)}</Badge>
                   {!soloLectura && c.estado === 'PENDIENTE' && (
                     <button
                       type="button"
