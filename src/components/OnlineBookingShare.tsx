@@ -3,6 +3,7 @@ import { Company } from '../data/mockData';
 import { Share2, Copy, ExternalLink, Check, Calendar } from 'lucide-react';
 import { Button, Card, CardBody, CardHeader, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
+import { normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 
 interface OnlineBookingShareProps {
   company: Company;
@@ -11,6 +12,8 @@ interface OnlineBookingShareProps {
 export default function OnlineBookingShare({ company }: OnlineBookingShareProps) {
   const [copiado, setCopiado] = useState(false);
   const bookingUrl = `${window.location.origin}/agendar?clinica=${company.id}`;
+  const reservas = normalizarReservasEnLinea(company.reservasEnLinea);
+  const desactivadas = reservas === 'NINGUNA';
 
   const handleCopiar = () => {
     navigator.clipboard.writeText(bookingUrl);
@@ -43,6 +46,17 @@ export default function OnlineBookingShare({ company }: OnlineBookingShareProps)
           description="Comparte este enlace con tus pacientes para que agenden su cita por su cuenta, sin necesidad de llamar."
         />
         <CardBody className="space-y-5">
+          {desactivadas && (
+            <p role="status" className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3">
+              Las reservas en línea están desactivadas. Quien abra este enlace no podrá agendar. Puede activarlas en Personalizar.
+            </p>
+          )}
+          {reservas === 'SOLO_CONSULTORIO' && (
+            <p className="text-sm text-fg-muted">Este enlace solo acepta citas en consultorio.</p>
+          )}
+          {reservas === 'SOLO_DOMICILIO' && (
+            <p className="text-sm text-fg-muted">Este enlace solo acepta citas a domicilio.</p>
+          )}
           <div className="bg-surface-muted rounded-control p-4">
             <span className="block text-fg-muted text-caption font-semibold uppercase tracking-wide mb-1.5 break-words">Enlace de {company.nombreComercial}</span>
             <a
@@ -61,11 +75,12 @@ export default function OnlineBookingShare({ company }: OnlineBookingShareProps)
               variant="primary"
               className="col-span-2"
               onClick={handleCopiar}
+              disabled={desactivadas}
               icon={copiado ? <Check className="w-4 h-4" aria-hidden="true" /> : <Copy className="w-4 h-4" aria-hidden="true" />}
             >
               {copiado ? 'Copiado' : 'Copiar enlace'}
             </Button>
-            <Button variant="outline" onClick={handleCompartir} icon={<Share2 className="w-4 h-4" aria-hidden="true" />}>
+            <Button variant="outline" onClick={handleCompartir} disabled={desactivadas} icon={<Share2 className="w-4 h-4" aria-hidden="true" />}>
               Compartir
             </Button>
             <a

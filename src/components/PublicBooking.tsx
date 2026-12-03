@@ -3,6 +3,8 @@ import { Building, Building2, Home, User as UserIcon, Calendar, MapPin, Check, A
 import { loadGoogleMapsScript } from '../utils/loadGoogleMaps';
 import { servicioCompatible } from '../utils/modalidad';
 import { enlaceWhatsapp } from '../utils/whatsapp';
+import { aceptaReservaEnLinea, normalizarReservasEnLinea, tiposVisitaEnLinea } from '../utils/reservasEnLinea';
+import type { ReservasEnLinea, TipoVisita } from '../utils/reservasEnLinea';
 import { formatearColones } from '../utils/precios';
 import { Avatar } from './ui/Avatar';
 import { Badge } from './ui/Badge';
@@ -21,6 +23,7 @@ interface ClinicaPublica {
   colorSidebar: string;
   reservaAutoConsultorio?: boolean;
   reservaAutoDomicilio?: boolean;
+  reservasEnLinea?: ReservasEnLinea;
   whatsappReservas?: string | null;
   mensajeWhatsappReservas?: string | null;
 }
@@ -44,14 +47,27 @@ interface ServicioPublico {
 // Pasos 1=clínica, 2=profesional, 3=servicio (se salta si la empresa no tiene
 // catálogo de servicios activos), 4=tipo de visita + horario, 5=dirección de
 // domicilio (solo si aplica), 6=datos del paciente, 7=confirmación.
-type Paso = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+// 0 = la clínica elegida no recibe reservas en línea (pantalla informativa, sin pasos).
+type Paso = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+// Tipo de visita inicial: siempre uno que la clínica acepte reservar en línea.
+const tipoInicial = (c?: ClinicaPublica): TipoVisita => tiposVisitaEnLinea(normalizarReservasEnLinea(c?.reservasEnLinea))[0] ?? 'CONSULTORIO';
+
+// Tipo de visita válido para la clínica y el profesional: conserva el actual si es válido; si no, usa uno permitido.
+const tipoValidoPara = (c: ClinicaPublica | undefined, p: ProfesionalPublico | undefined, actual: TipoVisita): TipoVisita => {
+  const permitidos = tiposVisitaEnLinea(normalizarReservasEnLinea(c?.reservasEnLinea));
+  // Si la reserva a domicilio es por WhatsApp no se exige que el profesional tenga ubicación configurada.
+  const sinDomicilio = !!p && c?.reservaAutoDomicilio !== false && !p.aceptaDomicilio;
+  const validos = permitidos.filter(t => !(t === 'DOMICILIO' && sinDomicilio));
+  return validos.includes(actual) ? actual : (validos[0] ?? permitidos[0] ?? 'CONSULTORIO');
+};
 
 // Fecha local YYYY-MM-DD: toISOString() usa UTC y de noche en Costa Rica ya marcaba el día siguiente
 const aFechaLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const fechaLocalHoy = () => aFechaLocal(new Date());
 
 export default function PublicBooking() {
-  const [paso, setPaso] = useState<Paso>(1);
+  const [pasoInterno, setPaso] = useState<Paso>(1);
   const [error, setError] = useState('');
   const [cargandoClinicas, setCargandoClinicas] = useState(true);
   // Hoja inferior con el resumen de la reserva (solo móvil)
@@ -76,7 +92,7 @@ export default function PublicBooking() {
   const [servicios, setServicios] = useState<ServicioPublico[]>([]);
   const [servicioId, setServicioId] = useState<number | null>(null);
 
-  const [tipoVisita, setTipoVisita] = useState<'CONSULTORIO' | 'DOMICILIO'>('CONSULTORIO');
+  const [tipoVisitaElegido, setTipoVisitaElegido] = useState<TipoVisita>('CONSULTORIO');
   const [fecha, setFecha] = useState(fechaLocalHoy);
   const [horariosDisponibles, setHorariosDisponibles] = useState<string[]>([]);
   const [horaSeleccionada, setHoraSeleccionada] = useState('');
@@ -101,6 +117,17 @@ export default function PublicBooking() {
   const clinica = clinicas.find(c => c.id === clinicaId);
   const profesional = profesionales.find(p => p.id === profesionalId);
 
+  const reservasEnLinea = normalizarReservasEnLinea(clinica?.reservasEnLinea);
+  const tiposPermitidos = tiposVisitaEnLinea(reservasEnLinea);
+  // Clínica sin reservas en línea (p. ej. por enlace directo): pantalla informativa, sin pasos.
+  const clinicaCerrada = !!clinica && reservasEnLinea === 'NINGUNA';
+  const paso: Paso = clinicaCerrada ? 0 : pasoInterno;
+  // Valor efectivo: siempre un tipo permitido por la clínica y atendible por el profesional elegido.
+  const tipoVisita = tipoValidoPara(clinica, profesional, tipoVisitaElegido);
+  // Con solo domicilio y reserva automática, el profesional debe tener su ubicación configurada.
+  const soloDomicilioAutomatico = reservasEnLinea === 'SOLO_DOMICILIO' && clinica?.reservaAutoDomicilio !== false;
+  const clinicasVisibles = clinicas.filter(c => normalizarReservasEnLinea(c.reservasEnLinea) !== 'NINGUNA');
+
   useEffect(() => {
     fetch('/api/public/clinicas')
       .then(res => res.json())
@@ -111,6 +138,7 @@ export default function PublicBooking() {
           const preseleccionada = data.find(c => c.id === parseInt(clinicaParam));
           if (preseleccionada) {
             setClinicaId(preseleccionada.id);
+            setTipoVisitaElegido(tipoInicial(preseleccionada));
             setPaso(2);
           }
         }
@@ -173,6 +201,12 @@ export default function PublicBooking() {
 
   const cargarHorarios = () => {
     if (!profesionalId) return;
+    // No se consulta disponibilidad de un tipo de visita que la clínica no acepta en línea.
+    if (!aceptaReservaEnLinea(reservasEnLinea, tipoVisita)) {
+      setHorariosDisponibles([]);
+      setHoraSeleccionada('');
+      return;
+    }
     // Con reserva automática apagada no hay horarios que consultar (el servidor respondería 403).
     const clinicaActual = clinicas.find(c => c.id === clinicaId);
     const auto = tipoVisita === 'DOMICILIO' ? clinicaActual?.reservaAutoDomicilio !== false : clinicaActual?.reservaAutoConsultorio !== false;
@@ -257,12 +291,23 @@ export default function PublicBooking() {
   const colorPrimario = clinica?.colorPrimario || '#0d9488';
   const servicio = servicios.find(s => s.id === servicioId);
 
+  // Servicios que la clínica ofrece en línea: compatibles con algún tipo de visita permitido.
+  const serviciosOfrecidos = servicios.filter(s => tiposPermitidos.some(t => servicioCompatible(s.modalidad, t)));
   // Solo se ofrecen los servicios compatibles con el tipo de visita elegido.
-  const serviciosVisibles = servicios.filter(s => servicioCompatible(s.modalidad, tipoVisita));
+  const serviciosVisibles = serviciosOfrecidos.filter(s => servicioCompatible(s.modalidad, tipoVisita));
+
+  // Si el servicio ya elegido dejó de ser compatible (cambió el tipo efectivo), se descarta.
+  useEffect(() => {
+    if (servicioId && !serviciosVisibles.some(s => s.id === servicioId)) setServicioId(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [servicioId, servicios, tipoVisita, reservasEnLinea]);
+
+  // 'AMBOS' se muestra como el único tipo permitido cuando la clínica solo acepta uno.
+  const modalidadMostrada = (s: ServicioPublico) => (s.modalidad === 'AMBOS' && tiposPermitidos.length === 1 ? tiposPermitidos[0] : s.modalidad);
 
   // Cambiar el tipo de visita limpia el servicio elegido si ya no es compatible.
-  const cambiarTipoVisita = (nuevo: 'CONSULTORIO' | 'DOMICILIO') => {
-    setTipoVisita(nuevo);
+  const cambiarTipoVisita = (nuevo: TipoVisita) => {
+    setTipoVisitaElegido(nuevo);
     const elegido = servicios.find(s => s.id === servicioId);
     if (elegido && !servicioCompatible(elegido.modalidad, nuevo)) setServicioId(null);
   };
@@ -272,10 +317,20 @@ export default function PublicBooking() {
   const mensajeSolicitud = clinica?.mensajeWhatsappReservas
     || `Hola, quisiera solicitar un espacio para una cita ${tipoVisita === 'DOMICILIO' ? 'a domicilio' : 'en consultorio'}${servicio ? ` de ${servicio.nombre}` : ''}.${nombreCompleto.trim() ? ` Mi nombre es ${nombreCompleto.trim()}.` : ''}`;
   const enlaceSolicitud = enlaceWhatsapp(clinica?.whatsappReservas, mensajeSolicitud);
+  const enlaceClinicaCerrada = enlaceWhatsapp(clinica?.whatsappReservas, clinica?.mensajeWhatsappReservas || 'Hola, quisiera agendar una cita.');
 
   // Si la reserva a domicilio es por WhatsApp, no se exige que el profesional tenga ubicación configurada.
   const domicilioDeshabilitado = clinica?.reservaAutoDomicilio !== false && !profesional?.aceptaDomicilio;
-  const selectorTipoVisita = (
+  // Con un solo tipo permitido no hay nada que elegir: se informa cuál es.
+  const selectorTipoVisita = tiposPermitidos.length === 1 ? (
+    <p className="flex items-center gap-2 text-sm text-fg-muted">
+      <span>Tipo de visita:</span>
+      <Badge tone="brand">
+        {tiposPermitidos[0] === 'DOMICILIO' ? <Home className="w-3 h-3" aria-hidden="true" /> : <Building2 className="w-3 h-3" aria-hidden="true" />}
+        {tiposPermitidos[0] === 'DOMICILIO' ? 'A domicilio' : 'En consultorio'}
+      </Badge>
+    </p>
+  ) : (
     <div className="space-y-1.5">
       <SegmentedControl
         ariaLabel="Tipo de visita"
@@ -292,10 +347,10 @@ export default function PublicBooking() {
   );
 
   // Pasos que realmente ve el paciente (el 3 y el 5 son condicionales), para mostrar "Paso X de Y"
-  const pasosVisibles: Paso[] = [1, 2, ...(servicios.length > 0 ? [3 as Paso] : []), 4, ...(tipoVisita === 'DOMICILIO' ? [5 as Paso] : []), 6];
+  const pasosVisibles: Paso[] = [1, 2, ...(serviciosOfrecidos.length > 0 ? [3 as Paso] : []), 4, ...(tipoVisita === 'DOMICILIO' ? [5 as Paso] : []), 6];
   const indicePaso = pasosVisibles.indexOf(paso);
   const NOMBRE_PASO: Record<Paso, string> = {
-    1: 'Clínica', 2: 'Profesional', 3: 'Servicio', 4: 'Fecha y hora', 5: 'Dirección', 6: 'Sus datos', 7: 'Listo'
+    0: 'Reservas no disponibles', 1: 'Clínica', 2: 'Profesional', 3: 'Servicio', 4: 'Fecha y hora', 5: 'Dirección', 6: 'Sus datos', 7: 'Listo'
   };
 
   const fechaLegible = (f: string) => {
@@ -325,7 +380,7 @@ export default function PublicBooking() {
     setHoraSeleccionada('');
     setServicioId(null);
     setProfesionalId(null);
-    setTipoVisita('CONSULTORIO');
+    setTipoVisitaElegido(tipoInicial(clinica));
     setFecha(fechaLocalHoy());
     irAPaso(clinicaId ? 2 : 1);
   };
@@ -457,6 +512,29 @@ export default function PublicBooking() {
 
         <div className={cx(mostrarResumen && 'lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-8 lg:items-start')}>
           <main className={cx('min-w-0 bg-surface rounded-panel border border-border shadow-md p-4 min-[400px]:p-5 sm:p-8', !mostrarResumen && 'max-w-xl mx-auto', mostrarResumen && 'pb-6')}>
+            {paso === 0 && clinica && (
+              <section className="space-y-4" aria-labelledby="paso-titulo">
+                {tituloPaso(<AlertCircle className="w-5 h-5" />, 'Esta clínica no está recibiendo reservas en línea.')}
+                {enlaceClinicaCerrada ? (
+                  <a
+                    href={enlaceClinicaCerrada}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-12 bg-success hover:brightness-110 text-white font-semibold text-sm rounded-control inline-flex items-center justify-center gap-2 transition-[filter] shadow-xs"
+                  >
+                    <MessageCircle className="w-4 h-4" aria-hidden="true" /> Escribir por WhatsApp
+                  </a>
+                ) : (
+                  <p className="text-sm text-fg-muted">Comuníquese con la clínica para agendar</p>
+                )}
+                {clinicasVisibles.length > 0 && (
+                  <Button variant="outline" fullWidth onClick={() => { setClinicaId(null); irAPaso(1); }}>
+                    Ver otras clínicas
+                  </Button>
+                )}
+              </section>
+            )}
+
             {paso === 1 && (
               <section className="space-y-4" aria-labelledby="paso-titulo">
                 {tituloPaso(<Building className="w-5 h-5" />, 'Escoja su clínica', 'Seleccione dónde desea ser atendido.')}
@@ -464,14 +542,14 @@ export default function PublicBooking() {
                   <div className="space-y-3" role="status" aria-label="Cargando clínicas">
                     {[0, 1, 2].map(i => <div key={i} className="h-[4.5rem] rounded-card bg-surface-muted animate-pulse" />)}
                   </div>
-                ) : clinicas.length === 0 ? (
+                ) : clinicasVisibles.length === 0 ? (
                   <p className="text-fg-muted text-sm text-center py-6">No hay clínicas disponibles para reservar en este momento.</p>
                 ) : (
-                  clinicas.map(c => (
+                  clinicasVisibles.map(c => (
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => { setClinicaId(c.id); irAPaso(2); }}
+                      onClick={() => { setClinicaId(c.id); setTipoVisitaElegido(tipoInicial(c)); irAPaso(2); }}
                       className={cx(optionBtn, optionIdle)}
                     >
                       <img src={c.logoUrl} alt="" width={44} height={44} className="w-11 h-11 rounded-control object-cover border border-border shrink-0" referrerPolicy="no-referrer" />
@@ -491,24 +569,34 @@ export default function PublicBooking() {
                 <button type="button" onClick={() => irAPaso(1)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> Cambiar clínica</button>
                 {tituloPaso(<UserIcon className="w-5 h-5" />, 'Escoja su profesional', 'Quién lo atenderá en su cita.')}
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {profesionales.map(p => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => { setProfesionalId(p.id); irAPaso(servicios.length > 0 ? 3 : 4); }}
-                      aria-pressed={profesionalId === p.id}
-                      className={cx(optionBtn, 'flex-col items-start sm:min-h-32', profesionalId === p.id ? optionActive : optionIdle)}
-                    >
-                      <Avatar name={p.nombre} size="lg" />
-                      <span className="min-w-0">
-                        <span className="font-semibold text-sm text-fg block">{p.nombre}</span>
-                        <span className="text-xs text-fg-muted">{p.rol}</span>
-                      </span>
-                      {p.aceptaDomicilio && <Badge tone="success"><Home className="w-3 h-3" aria-hidden="true" /> Acepta domicilio</Badge>}
-                    </button>
-                  ))}
+                  {profesionales.map(p => {
+                    const sinDomicilio = soloDomicilioAutomatico && !p.aceptaDomicilio;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={sinDomicilio}
+                        onClick={() => { setProfesionalId(p.id); setTipoVisitaElegido(tipoValidoPara(clinica, p, tipoVisitaElegido)); irAPaso(serviciosOfrecidos.length > 0 ? 3 : 4); }}
+                        aria-pressed={profesionalId === p.id}
+                        className={cx(optionBtn, 'flex-col items-start sm:min-h-32', profesionalId === p.id ? optionActive : optionIdle, sinDomicilio && 'opacity-60 cursor-not-allowed hover:border-border hover:bg-surface')}
+                      >
+                        <Avatar name={p.nombre} size="lg" />
+                        <span className="min-w-0">
+                          <span className="font-semibold text-sm text-fg block">{p.nombre}</span>
+                          <span className="text-xs text-fg-muted">{p.rol}</span>
+                        </span>
+                        {sinDomicilio && <span className="text-xs text-fg-muted">No atiende a domicilio</span>}
+                        {!sinDomicilio && p.aceptaDomicilio && aceptaReservaEnLinea(reservasEnLinea, 'DOMICILIO') && <Badge tone="success"><Home className="w-3 h-3" aria-hidden="true" /> Acepta domicilio</Badge>}
+                      </button>
+                    );
+                  })}
                 </div>
                 {profesionales.length === 0 && <p className="text-fg-muted text-sm text-center py-4">Este centro no tiene profesionales disponibles.</p>}
+                {soloDomicilioAutomatico && profesionales.length > 0 && !profesionales.some(p => p.aceptaDomicilio) && (
+                  <p role="status" className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3">
+                    Por ahora ningún profesional de esta clínica atiende a domicilio. Comuníquese con la clínica para agendar.
+                  </p>
+                )}
               </section>
             )}
 
@@ -535,8 +623,8 @@ export default function PublicBooking() {
                       <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
                         <span className="inline-flex items-center gap-1"><Clock className="w-3.5 h-3.5" aria-hidden="true" />{s.duracionMinutos} min</span>
                         <span className="inline-flex items-center gap-1">
-                          {s.modalidad === 'DOMICILIO' ? <Home className="w-3.5 h-3.5" aria-hidden="true" /> : <Building2 className="w-3.5 h-3.5" aria-hidden="true" />}
-                          {s.modalidad === 'DOMICILIO' ? 'A domicilio' : s.modalidad === 'AMBOS' ? 'Consultorio o domicilio' : 'En consultorio'}
+                          {modalidadMostrada(s) === 'DOMICILIO' ? <Home className="w-3.5 h-3.5" aria-hidden="true" /> : <Building2 className="w-3.5 h-3.5" aria-hidden="true" />}
+                          {modalidadMostrada(s) === 'DOMICILIO' ? 'A domicilio' : modalidadMostrada(s) === 'AMBOS' ? 'Consultorio o domicilio' : 'En consultorio'}
                         </span>
                       </span>
                     </span>
@@ -551,12 +639,12 @@ export default function PublicBooking() {
 
             {paso === 4 && (
               <section className="space-y-6" aria-labelledby="paso-titulo">
-                <button type="button" onClick={() => irAPaso(servicios.length > 0 ? 3 : 2)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> {servicios.length > 0 ? 'Cambiar servicio' : 'Cambiar profesional'}</button>
+                <button type="button" onClick={() => irAPaso(serviciosOfrecidos.length > 0 ? 3 : 2)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> {serviciosOfrecidos.length > 0 ? 'Cambiar servicio' : 'Cambiar profesional'}</button>
                 {tituloPaso(<Calendar className="w-5 h-5" />, 'Tipo de visita y horario', 'Elija cómo y cuándo quiere su cita.')}
 
                 {selectorTipoVisita}
 
-                {servicios.length > 0 && !servicioId && (
+                {serviciosOfrecidos.length > 0 && !servicioId && (
                   <p className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3">
                     No hay un servicio elegido.{' '}
                     <button type="button" onClick={() => irAPaso(3)} className="font-semibold underline min-h-10">Elegir servicio</button>

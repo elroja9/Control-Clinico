@@ -62,6 +62,7 @@ import { errorDatosFiscalesAlta } from "./src/utils/datosFiscales";
 import { ivaEfectivo, precioConIva } from "./src/utils/precios";
 import { normalizarWhatsapp, normalizarMensajeWhatsapp, WhatsappInvalidoError } from "./src/utils/whatsapp";
 import { normalizarModalidad, servicioCompatible } from "./src/utils/modalidad";
+import { esReservasEnLinea, normalizarReservasEnLinea, aceptaReservaEnLinea } from "./src/utils/reservasEnLinea";
 import { serviciosDefectoParaPerfil } from "./server/serviciosDefecto";
 import { parsearFacturaProveedorXML } from "./server/xmlProveedorParser";
 import type { CompaniaSmtpConfig } from "./src/data/mockData";
@@ -2350,6 +2351,11 @@ async function startServer() {
         throw err;
       }
       const mensajeWhatsapp = normalizarMensajeWhatsapp(c.mensajeWhatsappReservas);
+      // Qué tipos de visita acepta la página pública: undefined/null = no viene (se conserva lo guardado).
+      const reservasEnLinea: string | null = c.reservasEnLinea == null ? null : c.reservasEnLinea;
+      if (reservasEnLinea !== null && !esReservasEnLinea(reservasEnLinea)) {
+        return res.status(400).json({ error: "El valor de reservas en línea no es válido. Use: TODAS, SOLO_CONSULTORIO, SOLO_DOMICILIO o NINGUNA." });
+      }
       if (whatsappProvisto) c.whatsappReservas = whatsappNormalizado;
       if (mensajeProvisto) c.mensajeWhatsappReservas = mensajeWhatsapp;
 
@@ -2365,9 +2371,9 @@ async function startServer() {
               c.proximoVencimiento = actual.proximoVencimiento;
             }
             await pool.query(
-              "UPDATE companias SET reservaAutoConsultorio = COALESCE(?, reservaAutoConsultorio), reservaAutoDomicilio = COALESCE(?, reservaAutoDomicilio), whatsappReservas = IF(?, ?, whatsappReservas), mensajeWhatsappReservas = IF(?, ?, mensajeWhatsappReservas), nombreComercial = ?, razonSocial = ?, tipoIdentificacion = ?, identificacion = ?, correoEmisor = ?, ivaPorDefecto = ?, colorPrimario = ?, colorSidebar = ?, logoUrl = ?, actividadEconomica = ?, perfilCompania = ?, estadoSaas = ?, maxUsuarios = ?, montoMensual = ?, proximoVencimiento = ?, requiereConfirmacionCitas = ?, provincia = ?, canton = ?, distrito = ?, otrasSenas = ?, regimenSimplificado = ?, plazoCreditoClientesDias = COALESCE(?, plazoCreditoClientesDias), plazoCreditoProveedoresDias = COALESCE(?, plazoCreditoProveedoresDias) WHERE id_compania = ?",
+              "UPDATE companias SET reservasEnLinea = COALESCE(?, reservasEnLinea), reservaAutoConsultorio = COALESCE(?, reservaAutoConsultorio), reservaAutoDomicilio = COALESCE(?, reservaAutoDomicilio), whatsappReservas = IF(?, ?, whatsappReservas), mensajeWhatsappReservas = IF(?, ?, mensajeWhatsappReservas), nombreComercial = ?, razonSocial = ?, tipoIdentificacion = ?, identificacion = ?, correoEmisor = ?, ivaPorDefecto = ?, colorPrimario = ?, colorSidebar = ?, logoUrl = ?, actividadEconomica = ?, perfilCompania = ?, estadoSaas = ?, maxUsuarios = ?, montoMensual = ?, proximoVencimiento = ?, requiereConfirmacionCitas = ?, provincia = ?, canton = ?, distrito = ?, otrasSenas = ?, regimenSimplificado = ?, plazoCreditoClientesDias = COALESCE(?, plazoCreditoClientesDias), plazoCreditoProveedoresDias = COALESCE(?, plazoCreditoProveedoresDias) WHERE id_compania = ?",
               [
-                reservaConsultorio, reservaDomicilio, whatsappProvisto ? 1 : 0, whatsappNormalizado, mensajeProvisto ? 1 : 0, mensajeWhatsapp,
+                reservasEnLinea, reservaConsultorio, reservaDomicilio, whatsappProvisto ? 1 : 0, whatsappNormalizado, mensajeProvisto ? 1 : 0, mensajeWhatsapp,
                 c.nombreComercial, c.razonSocial, c.tipoIdentificacion, c.identificacion, c.correoEmisor, parseFloat(c.ivaPorDefecto), c.colorPrimario, c.colorSidebar, c.logoUrl, c.actividadEconomica, c.perfilCompania,
                 c.estadoSaas, c.maxUsuarios, c.montoMensual != null ? c.montoMensual : null, c.proximoVencimiento || null, c.requiereConfirmacionCitas ? 1 : 0,
                 c.provincia || null, c.canton || null, c.distrito || null, c.otrasSenas || null, c.regimenSimplificado ? 1 : 0,
@@ -2375,6 +2381,7 @@ async function startServer() {
                 c.id
               ]
             );
+            c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea ?? (exists as any[])[0].reservasEnLinea);
             await guardarHorarioAtencionCompania(pool, c.id, c.horarioAtencion);
             if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
             // Integración con el ERP: si cambió un dato que el ERP conoce del suscriptor, se le envía
@@ -2391,16 +2398,17 @@ async function startServer() {
         if (!puedeEditarCamposSaas) Object.assign(c, await camposSaasDeAlta());
         else if (!c.maxUsuarios) c.maxUsuarios = (await camposSaasDeAlta()).maxUsuarios;
         const [result] = await pool.query(
-          "INSERT INTO companias (nombreComercial, razonSocial, tipoIdentificacion, identificacion, correoEmisor, ivaPorDefecto, colorPrimario, colorSidebar, logoUrl, actividadEconomica, perfilCompania, estadoSaas, maxUsuarios, montoMensual, proximoVencimiento, requiereConfirmacionCitas, provincia, canton, distrito, otrasSenas, regimenSimplificado, plazoCreditoClientesDias, plazoCreditoProveedoresDias, reservaAutoConsultorio, reservaAutoDomicilio, whatsappReservas, mensajeWhatsappReservas) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, DEFAULT(plazoCreditoClientesDias)), COALESCE(?, DEFAULT(plazoCreditoProveedoresDias)), COALESCE(?, 1), COALESCE(?, 1), ?, ?)",
+          "INSERT INTO companias (nombreComercial, razonSocial, tipoIdentificacion, identificacion, correoEmisor, ivaPorDefecto, colorPrimario, colorSidebar, logoUrl, actividadEconomica, perfilCompania, estadoSaas, maxUsuarios, montoMensual, proximoVencimiento, requiereConfirmacionCitas, provincia, canton, distrito, otrasSenas, regimenSimplificado, plazoCreditoClientesDias, plazoCreditoProveedoresDias, reservaAutoConsultorio, reservaAutoDomicilio, whatsappReservas, mensajeWhatsappReservas, reservasEnLinea) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, DEFAULT(plazoCreditoClientesDias)), COALESCE(?, DEFAULT(plazoCreditoProveedoresDias)), COALESCE(?, 1), COALESCE(?, 1), ?, ?, COALESCE(?, DEFAULT(reservasEnLinea)))",
           [
             c.nombreComercial, c.razonSocial, c.tipoIdentificacion, c.identificacion, c.correoEmisor, parseFloat(c.ivaPorDefecto), c.colorPrimario, c.colorSidebar, c.logoUrl, c.actividadEconomica, c.perfilCompania,
             c.estadoSaas || 'PENDIENTE', c.maxUsuarios, c.montoMensual != null ? c.montoMensual : null, c.proximoVencimiento || null, c.requiereConfirmacionCitas ? 1 : 0,
             c.provincia || null, c.canton || null, c.distrito || null, c.otrasSenas || null, c.regimenSimplificado ? 1 : 0,
             plazoClientes, plazoProveedores,
-            reservaConsultorio, reservaDomicilio, whatsappNormalizado, mensajeWhatsapp
+            reservaConsultorio, reservaDomicilio, whatsappNormalizado, mensajeWhatsapp, reservasEnLinea
           ]
         );
         c.id = (result as any).insertId;
+        c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea);
         await guardarHorarioAtencionCompania(pool, c.id, c.horarioAtencion);
         if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
 
@@ -2456,6 +2464,7 @@ async function startServer() {
             Object.assign(c, await camposSaasDeAlta());
           }
         }
+        c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea ?? actualLocal?.reservasEnLinea);
         if (c.id) {
           localCompanies = localCompanies.map(item => item.id === c.id ? c : item);
         } else {
@@ -10220,6 +10229,12 @@ async function startServer() {
     const valor = tipoVisita === "DOMICILIO" ? company.reservaAutoDomicilio : company.reservaAutoConsultorio;
     return valor == null ? true : !!valor;
   };
+  // Reservas en línea habilitadas por la empresa para el tipo de visita. Devuelve el mensaje de error (403) o null.
+  const errorReservaEnLinea = (company: Company | undefined, tipoVisita: "CONSULTORIO" | "DOMICILIO"): string | null => {
+    if (aceptaReservaEnLinea(company?.reservasEnLinea, tipoVisita)) return null;
+    if (normalizarReservasEnLinea(company?.reservasEnLinea) === "NINGUNA") return "Esta clínica no está recibiendo reservas en línea.";
+    return `Esta clínica no recibe reservas en línea para citas ${tipoVisita === "DOMICILIO" ? "a domicilio" : "en consultorio"}.`;
+  };
   const ERROR_SOLO_WHATSAPP = "Esta clínica recibe solicitudes de este tipo de cita por WhatsApp.";
   const ERROR_SERVICIO_INCOMPATIBLE = "El servicio elegido no está disponible para este tipo de cita.";
   // La empresa de plataforma responde igual que una clínica que no existe.
@@ -10247,6 +10262,7 @@ async function startServer() {
         colorPrimario: c.colorPrimario,
         colorSidebar: c.colorSidebar,
         // Solo lo necesario para la reserva en línea; el resto de la configuración de la empresa no se expone.
+        reservasEnLinea: normalizarReservasEnLinea(c.reservasEnLinea),
         reservaAutoConsultorio: c.reservaAutoConsultorio == null ? true : !!c.reservaAutoConsultorio,
         reservaAutoDomicilio: c.reservaAutoDomicilio == null ? true : !!c.reservaAutoDomicilio,
         whatsappReservas: c.whatsappReservas || null,
@@ -10367,6 +10383,8 @@ async function startServer() {
         bloqueosDelDia = localCalendarBlocks.filter(b => b.idUsuarioNutricionista === idUsuario);
       }
 
+      const errorReservas = errorReservaEnLinea(company, tipoVisita);
+      if (errorReservas) return res.status(403).json({ error: errorReservas });
       if (!reservaAutoActiva(company, tipoVisita)) return res.status(403).json({ error: ERROR_SOLO_WHATSAPP });
 
       const tramos = tramosDelDia(company, fecha, tipoVisita);
@@ -10439,6 +10457,8 @@ async function startServer() {
         return res.status(400).json({ error: "El profesional seleccionado no está disponible en esta empresa." });
       }
 
+      const errorReservas = errorReservaEnLinea(company, tipoVisita);
+      if (errorReservas) return res.status(403).json({ error: errorReservas });
       if (!reservaAutoActiva(company, tipoVisita)) return res.status(403).json({ error: ERROR_SOLO_WHATSAPP });
 
       // La duración viene del servicio elegido (si el negocio tiene catálogo

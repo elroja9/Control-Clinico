@@ -438,7 +438,8 @@ const secciones = (perfil: string): Seccion[] => {
           pasos: [
             'Use "Copiar enlace" o "Compartir" para enviarlo por WhatsApp, redes sociales o correo, y "Ver página" para revisarla.',
             `El ${pac} elige profesional, servicio, tipo de visita (en consultorio o a domicilio) y horario disponible, y escribe sus datos.`,
-            'En Personalizar se define si las citas en línea se auto-confirman o requieren confirmación manual; las pendientes se cuentan en el menú de Agenda.'
+            'En Personalizar se define si las citas en línea se auto-confirman o requieren confirmación manual; las pendientes se cuentan en el menú de Agenda.',
+            'En Personalizar, "Reservas en línea" permite aceptar consultorio y domicilio, solo consultorio, solo domicilio, o desactivarlas por completo. Solo afecta la página pública: desde la agenda se puede seguir agendando cualquier cita.'
           ]
         }
       ]
@@ -454,7 +455,7 @@ const secciones = (perfil: string): Seccion[] => {
             'Una factura aparece como rechazada o sin respuesta: use "Verificar estado con Hacienda". Si fue rechazada, corrija el dato (por ejemplo, CABYS o cédula del cliente) y emita una nueva.',
             'No llegan los correos: revise la configuración SMTP; con Gmail u Outlook debe usar una contraseña de aplicación, no la contraseña normal.',
             'No se puede facturar un servicio: verifique que tenga código CABYS de 13 dígitos y que la firma digital esté configurada y vigente.',
-            'No aparece un horario en la agenda o en reservas: revise el horario de atención y los bloqueos.',
+            'No aparece un horario en la agenda o en reservas: revise el horario de atención, los bloqueos y, en reservas en línea, que ese tipo de reserva (consultorio o domicilio) no esté desactivado en Personalizar.',
             'Olvidó la contraseña: use "¿Olvidó su contraseña?" en la pantalla de ingreso, o pida al Administrador que la cambie en Usuarios y Colaboradores.'
           ]
         }

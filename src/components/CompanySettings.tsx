@@ -7,11 +7,20 @@ import { Plus, Check, Settings, Sparkles, Building, Mail, ShieldCheck, Upload, A
 import { notify, confirmar } from './ui/Feedback';
 import { baseDesdePrecioConIva, formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
 import { useCatalogosHacienda } from '../utils/facturacion';
+import { aceptaReservaEnLinea, normalizarReservasEnLinea } from '../utils/reservasEnLinea';
+import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
 
 // MySQL devuelve tinyint (0/1) y en memoria boolean; sin dato = reserva automática activa.
 const reservaActiva = (v: boolean | number | null | undefined): boolean => (v == null ? true : !!v);
+
+const ETIQUETA_RESERVAS_EN_LINEA: Record<ReservasEnLinea, string> = {
+  TODAS: 'Consultorio y domicilio',
+  SOLO_CONSULTORIO: 'Solo en consultorio',
+  SOLO_DOMICILIO: 'Solo a domicilio',
+  NINGUNA: 'Desactivadas'
+};
 
 // Contadores de consecutivo que el Administrador puede corregir (ver POST /api/hacienda-config).
 const CAMPOS_CONSECUTIVO = [
@@ -333,6 +342,10 @@ export default function CompanySettings({
   // MySQL devuelve tinyint (0/1): sin dato = reserva automática activa.
   const [editReservaAutoConsultorio, setEditReservaAutoConsultorio] = useState(reservaActiva(currentCompany.reservaAutoConsultorio));
   const [editReservaAutoDomicilio, setEditReservaAutoDomicilio] = useState(reservaActiva(currentCompany.reservaAutoDomicilio));
+  const [editReservasEnLinea, setEditReservasEnLinea] = useState<ReservasEnLinea>(normalizarReservasEnLinea(currentCompany.reservasEnLinea));
+  const reservasEnLineaActual = normalizarReservasEnLinea(currentCompany.reservasEnLinea);
+  const editAceptaConsultorio = aceptaReservaEnLinea(editReservasEnLinea, 'CONSULTORIO');
+  const editAceptaDomicilio = aceptaReservaEnLinea(editReservasEnLinea, 'DOMICILIO');
   const [editWhatsappReservas, setEditWhatsappReservas] = useState(currentCompany.whatsappReservas || '');
   const [editMensajeWhatsapp, setEditMensajeWhatsapp] = useState(currentCompany.mensajeWhatsappReservas || '');
   const [editPlazoClientes, setEditPlazoClientes] = useState(String(currentCompany.plazoCreditoClientesDias ?? ''));
@@ -674,6 +687,7 @@ export default function CompanySettings({
       setEditRegimenSimplificado(comp.regimenSimplificado || false);
       setEditReservaAutoConsultorio(reservaActiva(comp.reservaAutoConsultorio));
       setEditReservaAutoDomicilio(reservaActiva(comp.reservaAutoDomicilio));
+      setEditReservasEnLinea(normalizarReservasEnLinea(comp.reservasEnLinea));
       setEditWhatsappReservas(comp.whatsappReservas || '');
       setEditMensajeWhatsapp(comp.mensajeWhatsappReservas || '');
       setEditPlazoClientes(String(comp.plazoCreditoClientesDias ?? ''));
@@ -728,6 +742,7 @@ export default function CompanySettings({
       ...currentCompany,
       reservaAutoConsultorio: editReservaAutoConsultorio,
       reservaAutoDomicilio: editReservaAutoDomicilio,
+      reservasEnLinea: editReservasEnLinea,
       whatsappReservas: editWhatsappReservas.trim() === '' ? null : editWhatsappReservas.trim(),
       mensajeWhatsappReservas: editMensajeWhatsapp.trim() === '' ? null : editMensajeWhatsapp.trim(),
       nombreComercial: editName,
@@ -781,6 +796,7 @@ export default function CompanySettings({
       horarioAtencion: DEFAULT_HORARIO_ATENCION,
       requiereConfirmacionCitas: editRequiereConfirmacion,
       regimenSimplificado: editRegimenSimplificado,
+      reservasEnLinea: editReservasEnLinea,
       provincia: editProvincia,
       canton: editCanton,
       distrito: editDistrito,
@@ -799,6 +815,7 @@ export default function CompanySettings({
     setEditIva(4.0);
     setEditActividad('869001');
     setEditRequiereConfirmacion(false);
+    setEditReservasEnLinea('TODAS');
     setEditProvincia('');
     setEditCanton('');
     setEditDistrito('');
@@ -2341,6 +2358,7 @@ export default function CompanySettings({
                 icon={<CalendarCheck />}
                 title="Reservas en línea"
                 description="Cómo se confirman las citas que los pacientes reservan desde la página pública."
+                badge={reservasEnLineaActual === 'NINGUNA' ? <Badge tone="neutral">Desactivadas</Badge> : undefined}
                 actions={
                   <Button variant="outline" size="sm" onClick={() => setIsEditing(true)} icon={<Settings className="w-4 h-4" aria-hidden="true" />}>
                     Editar
@@ -2349,16 +2367,25 @@ export default function CompanySettings({
               >
                 <CardBody>
                   <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
-                    {renderDato('Citas en línea', currentCompany.requiereConfirmacionCitas ? 'Requieren confirmación manual' : 'Se auto-confirman')}
-                    {renderDato('Reserva automática en consultorio', (
-                      <Badge tone={reservaActiva(currentCompany.reservaAutoConsultorio) ? 'success' : 'neutral'}>
-                        {reservaActiva(currentCompany.reservaAutoConsultorio) ? 'Activa' : 'Apagada'}
+                    {renderDato('Citas que se pueden reservar', (
+                      <Badge tone={reservasEnLineaActual === 'TODAS' ? 'success' : reservasEnLineaActual === 'NINGUNA' ? 'danger' : 'warning'}>
+                        {ETIQUETA_RESERVAS_EN_LINEA[reservasEnLineaActual]}
                       </Badge>
                     ))}
+                    {renderDato('Citas en línea', currentCompany.requiereConfirmacionCitas ? 'Requieren confirmación manual' : 'Se auto-confirman')}
+                    {renderDato('Reserva automática en consultorio', (
+                      !aceptaReservaEnLinea(reservasEnLineaActual, 'CONSULTORIO') ? <Badge tone="neutral">Desactivada</Badge> : (
+                        <Badge tone={reservaActiva(currentCompany.reservaAutoConsultorio) ? 'success' : 'neutral'}>
+                          {reservaActiva(currentCompany.reservaAutoConsultorio) ? 'Activa' : 'Apagada'}
+                        </Badge>
+                      )
+                    ))}
                     {renderDato('Reserva automática a domicilio', (
-                      <Badge tone={reservaActiva(currentCompany.reservaAutoDomicilio) ? 'success' : 'neutral'}>
-                        {reservaActiva(currentCompany.reservaAutoDomicilio) ? 'Activa' : 'Apagada'}
-                      </Badge>
+                      !aceptaReservaEnLinea(reservasEnLineaActual, 'DOMICILIO') ? <Badge tone="neutral">Desactivada</Badge> : (
+                        <Badge tone={reservaActiva(currentCompany.reservaAutoDomicilio) ? 'success' : 'neutral'}>
+                          {reservaActiva(currentCompany.reservaAutoDomicilio) ? 'Activa' : 'Apagada'}
+                        </Badge>
+                      )
                     ))}
                     {renderDato('WhatsApp para solicitudes', currentCompany.whatsappReservas || 'No configurado')}
                   </dl>
@@ -2591,12 +2618,24 @@ export default function CompanySettings({
             <Seccion id="reservas">
               <Card>
                 <CardHeader
-                  title={tituloConIcono(<CalendarCheck />, 'Reservas en línea por tipo de visita')}
-                  description="Define si las citas reservadas por los pacientes se confirman solas o por WhatsApp."
+                  title={tituloConIcono(<CalendarCheck />, 'Reservas en línea')}
+                  description="Elija qué citas se pueden reservar desde la página pública y si se confirman solas o por WhatsApp."
                 />
                 <CardBody className="space-y-5">
+                  <Field label="Citas que se pueden reservar en línea" hint="Solo afecta la página pública; desde la agenda puede seguir agendando cualquier cita.">
+                    <Select value={editReservasEnLinea} onChange={(e) => setEditReservasEnLinea(e.target.value as ReservasEnLinea)}>
+                      <option value="TODAS">Consultorio y domicilio</option>
+                      <option value="SOLO_CONSULTORIO">Solo en consultorio</option>
+                      <option value="SOLO_DOMICILIO">Solo a domicilio (consultorio desactivado)</option>
+                      <option value="NINGUNA">Desactivadas por completo</option>
+                    </Select>
+                  </Field>
+                  {editReservasEnLinea === 'SOLO_DOMICILIO' && (
+                    <p className="text-xs text-fg-muted">Cada profesional debe tener su ubicación configurada en Mi perfil para recibir reservas a domicilio.</p>
+                  )}
+
                   <label className={filaCheck}>
-                    <input type="checkbox" checked={editRequiereConfirmacion} onChange={(e) => setEditRequiereConfirmacion(e.target.checked)} className={cajaCheck} />
+                    <input type="checkbox" checked={editRequiereConfirmacion} disabled={editReservasEnLinea === 'NINGUNA'} onChange={(e) => setEditRequiereConfirmacion(e.target.checked)} className={cajaCheck} />
                     <span>Las citas en línea requieren confirmación manual (no se auto-confirman)</span>
                   </label>
 
@@ -2606,6 +2645,7 @@ export default function CompanySettings({
                         type="checkbox"
                         role="switch"
                         checked={editReservaAutoConsultorio}
+                        disabled={!editAceptaConsultorio}
                         onChange={(e) => setEditReservaAutoConsultorio(e.target.checked)}
                         className={cajaCheck}
                       />
@@ -2616,6 +2656,7 @@ export default function CompanySettings({
                         type="checkbox"
                         role="switch"
                         checked={editReservaAutoDomicilio}
+                        disabled={!editAceptaDomicilio}
                         onChange={(e) => setEditReservaAutoDomicilio(e.target.checked)}
                         className={cajaCheck}
                       />
@@ -2643,7 +2684,7 @@ export default function CompanySettings({
                     </Field>
                   </div>
 
-                  {(!editReservaAutoConsultorio || !editReservaAutoDomicilio) && editWhatsappReservas.trim() === '' && (
+                  {((editAceptaConsultorio && !editReservaAutoConsultorio) || (editAceptaDomicilio && !editReservaAutoDomicilio)) && editWhatsappReservas.trim() === '' && (
                     <p role="alert" className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <span className="min-w-0">Hay una reserva automática apagada y no hay número de WhatsApp: los pacientes verán solo "Comuníquese con la clínica para agendar".</span>
@@ -2656,7 +2697,7 @@ export default function CompanySettings({
             {/* Acciones del formulario (empresa, marca y reservas se guardan juntas). En móvil quedan fijas
                 abajo, sobre la barra de inicio de iOS, durante todo el formulario; desde sm, al final. */}
             <div className="sticky bottom-0 z-20 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:static sm:p-0 bg-bg/90 sm:bg-transparent backdrop-blur-md sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none print:hidden">
-              <Button variant="outline" onClick={() => { setIsEditing(false); setIsAdding(false); }}>
+              <Button variant="outline" onClick={() => { setEditReservasEnLinea(normalizarReservasEnLinea(currentCompany.reservasEnLinea)); setIsEditing(false); setIsAdding(false); }}>
                 Cancelar
               </Button>
               <Button onClick={isAdding ? createCompany : saveEdit} icon={<Check className="w-4 h-4" aria-hidden="true" />}>

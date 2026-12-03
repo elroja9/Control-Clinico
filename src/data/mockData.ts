@@ -1,5 +1,6 @@
 import { TableInfo } from './schema';
 import type { FormulaTMB, DireccionPrescripcion } from '../utils/calorieFormulas';
+import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 
 export interface HorarioDia {
   abre: string | null;   // 'HH:MM', null = cerrado ese día
@@ -60,6 +61,7 @@ export interface Company {
   requiereConfirmacionCitas: boolean; // si es true, las citas creadas por el cliente quedan PROGRAMADA (pendiente de confirmar) en vez de CONFIRMADA
   // Reservas en línea por tipo de visita. undefined/true = reserva automática (comportamiento de siempre);
   // false = la página pública no agenda y ofrece solicitar el espacio por WhatsApp.
+  reservasEnLinea?: ReservasEnLinea; // qué tipos de visita acepta la página pública; sin dato = 'TODAS'
   reservaAutoConsultorio?: boolean;
   reservaAutoDomicilio?: boolean;
   whatsappReservas?: string | null; // solo dígitos con código de país
