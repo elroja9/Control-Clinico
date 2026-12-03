@@ -105,6 +105,8 @@ export interface User {
   ubicacionLat: number | null;
   ubicacionLng: number | null;
   maxTiempoTrasladoMinutos: number;
+  /** Contraseña temporal: el servidor bloquea la API hasta que el usuario cree una propia. */
+  debeCambiarContrasena?: boolean;
 }
 
 export interface Patient {

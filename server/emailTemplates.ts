@@ -161,6 +161,8 @@ function emailShell(company: Company, title: string, bodyHtml: string, preheader
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <meta name="supported-color-schemes" content="light" />
+    <meta name="format-detection" content="telephone=no,date=no,address=no,email=no,url=no" />
+    <meta name="x-apple-disable-message-reformatting" />
     <title>${escapeHtml(title)}</title>
     <style>
       @media only screen and (max-width:620px) {
@@ -850,8 +852,13 @@ export function renderPasswordResetEmail(params: {
   company: Company;
   user: User;
   nuevaContrasena: string;
+  /** 'usuario' (defecto): lo pidió el propio usuario; 'plataforma': lo hizo el soporte de la plataforma. */
+  origen?: 'usuario' | 'plataforma';
 }): RenderedEmail {
-  const { company, user, nuevaContrasena } = params;
+  const { company, user, nuevaContrasena, origen = 'usuario' } = params;
+  const motivo = origen === 'plataforma'
+    ? "El equipo de soporte de la plataforma restableció la contraseña de su cuenta."
+    : "Recibimos una solicitud para restablecer la contraseña de su cuenta.";
   const title = "Restablecimiento de Contraseña";
   const subject = `${title} - ${company.nombreComercial}`;
 
@@ -860,24 +867,26 @@ export function renderPasswordResetEmail(params: {
       <tr>
         <td align="center" bgcolor="#f1f5f9" style="background-color:#f1f5f9;border:1px dashed #94a3b8;border-radius:8px;padding:20px 12px;">
           <div style="color:${COLOR_TENUE};font-family:${FUENTE};font-size:12px;font-weight:bold;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px;">Contraseña temporal</div>
-          <div style="color:${COLOR_TEXTO};font-family:Consolas,'Courier New',monospace;font-size:28px;line-height:1.3;font-weight:bold;letter-spacing:2px;word-break:break-all;">${escapeHtml(nuevaContrasena)}</div>
+          <div style="color:${COLOR_TEXTO};font-family:Consolas,'Courier New',monospace;font-size:28px;line-height:1.3;font-weight:bold;letter-spacing:0;word-break:break-all;"><span style="-webkit-user-select:all;user-select:all;">${escapeHtml(nuevaContrasena)}</span></div>
         </td>
       </tr>
     </table>`;
 
   const bodyHtml = `
     ${parrafo(`Estimado(a) ${escapeHtml(user.nombre)},`)}
-    ${parrafo("Recibimos una solicitud para restablecer la contraseña de su cuenta.")}
+    ${parrafo(motivo)}
     ${infoCard("Usuario", escapeHtml(user.usuario))}
     ${claveHtml}
-    ${parrafo("Use esta contraseña para iniciar sesión y le recomendamos cambiarla de inmediato por una propia.")}
+    ${parrafo("Use esta contraseña para iniciar sesión. Al ingresar, el sistema le pedirá crear una contraseña propia.")}
     ${parrafo("Si usted no solicitó este cambio, contacte a su administrador de inmediato.")}
     ${firma(company.nombreComercial)}
   `;
 
-  const text = `${title}\n\nEstimado(a) ${user.nombre},\nUsuario: ${user.usuario}\nContraseña Temporal: ${nuevaContrasena}\n\nUse esta contraseña para iniciar sesión y le recomendamos cambiarla de inmediato.\nSi usted no solicitó este cambio, contacte a su administrador de inmediato.\n\n${company.nombreComercial}\n\nEste es un correo automático.`;
+  // El texto plano del origen 'usuario' se mantiene idéntico; el de plataforma añade el motivo.
+  const motivoTexto = origen === 'plataforma' ? `${motivo}\n` : "";
+  const text = `${title}\n\nEstimado(a) ${user.nombre},\n${motivoTexto}Usuario: ${user.usuario}\nContraseña Temporal: ${nuevaContrasena}\n\nUse esta contraseña para iniciar sesión. Al ingresar, el sistema le pedirá crear una contraseña propia.\nSi usted no solicitó este cambio, contacte a su administrador de inmediato.\n\n${company.nombreComercial}\n\nEste es un correo automático.`;
 
-  return { subject, html: emailShell(company, title, bodyHtml, "Su contraseña temporal está lista; cámbiela al iniciar sesión"), text };
+  return { subject, html: emailShell(company, title, bodyHtml, "Su contraseña temporal está lista; al iniciar sesión deberá crear una propia"), text };
 }
 
 // ---------------------------------------------------------------------------

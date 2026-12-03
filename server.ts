@@ -9,18 +9,19 @@ import {
   createSessionToken,
   verifySessionToken,
   passwordMatches,
+  passwordMatchesTolerante,
   hashPassword,
   isBcryptHash,
   isSaasAdmin,
   readCookie,
   serializeSessionCookie,
-  generateNumericPassword,
   SESSION_MAX_AGE_SECONDS,
   type SessionPayload
 } from "./server/auth";
 import { idCompaniaPlataforma, establecerIdCompaniaPlataforma, idPlataformaDesdeParametros, esCompaniaPlataforma, CLAVE_ID_COMPANIA_PLATAFORMA, MENSAJE_PLATAFORMA_SIN_COMPROBANTES } from "./server/companiaPlataforma";
 import { crearCacheUsuarios, decidirAccesoContador, sesionDesdeUsuario, type UsuarioVigente } from "./server/accesoContador";
-import { politicaDesdeParametros, validarNuevaContrasena, crearLimiteIntentos } from "./server/contrasena";
+import { rutaPermitidaConCambioPendiente } from "./server/cambioObligatorio";
+import { politicaDesdeParametros, validarNuevaContrasena, crearLimiteIntentos, generarContrasenaTemporal } from "./server/contrasena";
 import { obtenerCertificadoHttps } from "./server/httpsCert";
 import { verificarLlaveP12, firmarXadesEpes, type PoliticaFirma } from "./server/haciendaSigner";
 import {
@@ -1287,12 +1288,14 @@ async function startServer() {
     if (enCache !== undefined) return enCache;
     let vigente: UsuarioVigente | null = null;
     if (dbConnected && pool) {
-      const [rows] = await pool.query("SELECT id_usuario, rol, idCompania, activo, sesionVersion FROM usuarios WHERE id_usuario = ?", [id]);
+      // SELECT * a propósito: si la columna debeCambiarContrasena aún no existe (SQL sin aplicar),
+      // la sesión no se cae con 503 y el valor se toma como false.
+      const [rows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ?", [id]);
       const r = (rows as any[])[0];
-      if (r) vigente = { id: r.id_usuario, rol: r.rol, idCompania: r.idCompania, activo: !!r.activo, sesionVersion: Number(r.sesionVersion) || 0 };
+      if (r) vigente = { id: r.id_usuario, rol: r.rol, idCompania: r.idCompania, activo: !!r.activo, sesionVersion: Number(r.sesionVersion) || 0, debeCambiarContrasena: !!Number(r.debeCambiarContrasena ?? 0) };
     } else {
       const u = localUsers.find(x => x.id === id);
-      if (u) vigente = { id: u.id, rol: u.rol as UsuarioVigente["rol"], idCompania: u.idCompania, activo: u.activo !== false, sesionVersion: Number((u as any).sesionVersion) || 0 };
+      if (u) vigente = { id: u.id, rol: u.rol as UsuarioVigente["rol"], idCompania: u.idCompania, activo: u.activo !== false, sesionVersion: Number((u as any).sesionVersion) || 0, debeCambiarContrasena: !!Number((u as any).debeCambiarContrasena ?? 0) };
     }
     cacheUsuariosVigentes.set(id, vigente);
     return vigente;
@@ -1319,6 +1322,13 @@ async function startServer() {
         return next();
       }
       (req as any).session = sesion as SessionPayload;
+      // Contraseña temporal pendiente de cambio: solo la lista blanca (cambiar la clave, salir, etc.).
+      if (vigente?.debeCambiarContrasena && !rutaPermitidaConCambioPendiente(req.method, req.baseUrl + req.path)) {
+        return res.status(403).json({
+          error: "Debe cambiar su contraseña temporal antes de continuar.",
+          codigo: "CAMBIO_CONTRASENA_REQUERIDO"
+        });
+      }
       next();
     } catch (err) {
       console.error("[Auth] No se pudo validar el usuario vigente:", err);
@@ -1401,6 +1411,8 @@ async function startServer() {
     if (!u) return u;
     // El calendarioToken es una credencial (suscripción ICS): solo lo ve su dueño en /api/mi-calendario.
     const { contrasena, calendarioToken, ...safeUser } = u;
+    // TINYINT en MySQL: el navegador recibe siempre un booleano (false si la columna no existe).
+    safeUser.debeCambiarContrasena = !!Number(safeUser.debeCambiarContrasena ?? 0);
     return safeUser;
   }
 
@@ -1432,7 +1444,9 @@ async function startServer() {
         user = localUsers.find(u => u.usuario.trim().toLowerCase() === usuario);
       }
 
-      if (!user || !passwordMatches(user.contrasena, password)) {
+      // Tolera espacios accidentales al pegar la clave (iPad): tal cual o recortada.
+      const passwordCoincidente = user ? passwordMatchesTolerante(user.contrasena, password, !!Number(user.debeCambiarContrasena ?? 0)) : null;
+      if (!user || passwordCoincidente === null) {
         return res.status(401).json({ error: "Usuario o contraseña incorrectos." });
       }
       if (user.activo === false) {
@@ -1450,7 +1464,7 @@ async function startServer() {
       // Migración oportunista: las contraseñas de datos de prueba antiguos quedan en texto
       // plano hasta el primer login exitoso, momento en el que se reemplazan por un hash bcrypt.
       if (!isBcryptHash(user.contrasena)) {
-        const upgraded = hashPassword(password);
+        const upgraded = hashPassword(passwordCoincidente); // la variante que coincidió, no la que trae espacios
         if (dbConnected && pool) {
           await pool.query("UPDATE usuarios SET contrasena = ? WHERE id_usuario = ?", [upgraded, user.id]);
         } else {
@@ -1520,6 +1534,17 @@ async function startServer() {
     return `${local.slice(0, 2)}***@${dominio}`;
   }
 
+  // Configuración SMTP de la empresa de plataforma (con la que salen los correos del sistema).
+  async function smtpPlataforma(): Promise<CompaniaSmtpConfig | undefined> {
+    const idPlataforma = idCompaniaPlataforma();
+    if (dbConnected && pool) {
+      const [smtpRows] = await pool.query("SELECT * FROM compania_smtp_config WHERE idCompania = ?", [idPlataforma]);
+      const smtpRow = (smtpRows as any[])[0];
+      return smtpRow ? { ...smtpRow, activo: !!smtpRow.activo } : undefined;
+    }
+    return localSmtpConfigs.find(s => s.idCompania === idPlataforma);
+  }
+
   // Identificador (usuario o correo) truncado para los registros.
   function truncarIdentificador(identificador: string): string {
     return identificador.includes("@")
@@ -1527,13 +1552,80 @@ async function startServer() {
       : `${identificador.slice(0, 3)}${identificador.length > 3 ? "***" : ""}`;
   }
 
+  // Guarda una contraseña TEMPORAL y la envía por correo de forma atómica. Con BD: transacción
+  // UPDATE (clave + sesionVersion + debeCambiarContrasena = 1) -> bitácora opcional -> envío ->
+  // commit SOLO si el SMTP lo aceptó, así nunca sale un correo con una clave que no se guardó ni
+  // se guarda una que no se envió. Sin BD: se envía y luego se actualiza localUsers.
+  // Resultado: ok, "conflicto" (el usuario ya no cumple la condición del UPDATE) o "envio" (falló el
+  // envío; nada se modificó). Cualquier otro error (BD) se propaga.
+  interface ResultadoContrasenaTemporal<T> {
+    motivo: "ok" | "conflicto" | "envio";
+    envio?: T;
+    error?: any;
+  }
+
+  async function guardarContrasenaTemporalYEnviar<T>(opts: {
+    idUsuario: number;
+    hash: string;
+    /** Si se indica, el UPDATE exige que el usuario siga activo y en esa empresa. */
+    activoEnCompania?: number;
+    /** Se ejecuta dentro de la transacción, antes del envío (solo con BD). */
+    bitacora?: (connection: mysql.PoolConnection) => Promise<void>;
+    enviar: () => Promise<T>;
+  }): Promise<ResultadoContrasenaTemporal<T>> {
+    const { idUsuario, hash, activoEnCompania, bitacora, enviar } = opts;
+    if (dbConnected && pool) {
+      const connection = await pool.getConnection();
+      try {
+        await connection.beginTransaction();
+        const filtro = activoEnCompania !== undefined ? " AND idCompania = ? AND activo = 1" : "";
+        const params = activoEnCompania !== undefined ? [hash, idUsuario, activoEnCompania] : [hash, idUsuario];
+        const [resultado] = await connection.query(
+          `UPDATE usuarios SET contrasena = ?, sesionVersion = sesionVersion + 1, debeCambiarContrasena = 1 WHERE id_usuario = ?${filtro}`,
+          params
+        );
+        if (Number((resultado as any).affectedRows) !== 1) {
+          await connection.rollback();
+          return { motivo: "conflicto" };
+        }
+        if (bitacora) await bitacora(connection);
+        let envio: T;
+        try {
+          envio = await enviar();
+        } catch (err: any) {
+          await connection.rollback();
+          return { motivo: "envio", error: err };
+        }
+        await connection.commit();
+        return { motivo: "ok", envio };
+      } catch (err) {
+        try { await connection.rollback(); } catch { /* la conexión ya pudo cerrarse */ }
+        throw err;
+      } finally {
+        connection.release();
+      }
+    }
+    let envio: T;
+    try {
+      envio = await enviar();
+    } catch (err: any) {
+      return { motivo: "envio", error: err };
+    }
+    localUsers = localUsers.map(u => u.id === idUsuario
+      ? { ...u, contrasena: hash, sesionVersion: (Number((u as any).sesionVersion) || 0) + 1, debeCambiarContrasena: true } as any
+      : u);
+    return { motivo: "ok", envio };
+  }
+
   // Restablecimiento de contraseña — pública (sin sesión) por definición: el usuario que la pide
-  // no puede iniciar sesión. Genera una contraseña temporal de 8 dígitos y la envía SOLO al
+  // no puede iniciar sesión. Genera una contraseña temporal alfanumérica y la envía SOLO al
   // correo ya registrado para esa cuenta (nunca a uno que mande el cliente en el body, para que
   // esto no sirva para secuestrar cuentas ajenas). La respuesta es siempre el mismo mensaje
   // genérico, exista o no ese usuario/correo, para no permitir enumerar cuentas válidas.
   app.post("/api/forgot-password", async (req, res) => {
     const respuestaGenerica = { message: "Si el usuario existe, se envió un correo con una contraseña temporal." };
+    let idCupo: number | string | undefined; // usuario con cupo reservado (se libera si algo falla)
+    let completado = false;
     try {
       const identificador = String(req.body?.usuario || "").trim().toLowerCase();
       if (!identificador) {
@@ -1567,6 +1659,7 @@ async function startServer() {
         console.warn(`[ForgotPassword] Límite por usuario superado (usuario id=${user.id}, ip=${req.ip}); no se envía nada.`);
         return res.json(respuestaGenerica);
       }
+      idCupo = user.id;
 
       // El correo se envía SIEMPRE a través del SMTP de la empresa de plataforma (id en
       // parametros_sistema) — no del SMTP de la empresa del usuario, que en la práctica casi nunca
@@ -1574,14 +1667,7 @@ async function startServer() {
       // usando para el nombre que aparece en el correo, solo cambia el transporte SMTP.
       const SMTP_COMPANIA_PLATAFORMA = idCompaniaPlataforma();
       const company = await fetchCompanyById(user.idCompania);
-      let smtpConfig: CompaniaSmtpConfig | undefined;
-      if (dbConnected && pool) {
-        const [smtpRows] = await pool.query("SELECT * FROM compania_smtp_config WHERE idCompania = ?", [SMTP_COMPANIA_PLATAFORMA]);
-        const smtpRow = (smtpRows as any[])[0];
-        smtpConfig = smtpRow ? { ...smtpRow, activo: !!smtpRow.activo } : undefined;
-      } else {
-        smtpConfig = localSmtpConfigs.find(s => s.idCompania === SMTP_COMPANIA_PLATAFORMA);
-      }
+      const smtpConfig = await smtpPlataforma();
 
       if (!company || !smtpConfig || !smtpConfig.activo) {
         // No hay forma de avisarle a esta cuenta por correo — no se revela esto al cliente
@@ -1590,30 +1676,43 @@ async function startServer() {
         return res.json(respuestaGenerica);
       }
 
-      // Primero se envía el correo y SOLO si el SMTP lo acepta se guarda el hash: si el envío
-      // falla, la contraseña actual del usuario queda intacta (no se bloquea la cuenta con una
-      // clave que nunca recibió).
-      const nuevaContrasena = generateNumericPassword(8);
+      // La clave se guarda en una transacción y SOLO se confirma si el SMTP acepta el correo: si el
+      // envío falla, la contraseña actual del usuario queda intacta (no se bloquea la cuenta con una
+      // clave que nunca recibió) y nunca sale un correo con una clave que no se guardó. Restablecer
+      // también sube la versión de sesión y marca que debe cambiarse la clave temporal.
+      const politica = politicaDesdeParametros(await leerParametrosSistema());
+      let longitud: number;
+      try {
+        longitud = await longitudContrasenaTemporal(politica);
+      } catch (err: any) {
+        if (err instanceof ParametroFaltanteError) {
+          // Respuesta genérica (sin revelar nada); el `finally` libera el cupo reservado.
+          console.error(`[ForgotPassword] No se pudo generar la contraseña temporal para usuario id=${user.id}: ${err.message}`);
+          return res.json(respuestaGenerica);
+        }
+        throw err;
+      }
+      const nuevaContrasena = generarContrasenaTemporal(longitud, politica);
       const hash = hashPassword(nuevaContrasena);
 
       const rendered = renderPasswordResetEmail({ company, user, nuevaContrasena });
-      let envio;
-      try {
-        envio = await sendMail(smtpConfig, { to: user.correo, subject: rendered.subject, html: rendered.html, text: rendered.text });
-      } catch (err: any) {
-        console.error("[ForgotPassword] Fallo SMTP al enviar a usuario id=" + user.id + ":", err.code, err.responseCode, err.message);
-        // El envío falló: se libera el cupo para que pueda reintentar sin esperar 5 minutos.
-        forgotUsuarioUltimoEnvio.delete(user.id);
+      const resultado = await guardarContrasenaTemporalYEnviar({
+        idUsuario: user.id,
+        hash,
+        enviar: () => sendMail(smtpConfig, { to: user.correo, subject: rendered.subject, html: rendered.html, text: rendered.text })
+      });
+      if (resultado.motivo !== "ok") {
+        if (resultado.motivo === "envio") {
+          const err = resultado.error;
+          console.error("[ForgotPassword] Fallo SMTP al enviar a usuario id=" + user.id + ":", err?.code, err?.responseCode, err?.message);
+        } else {
+          console.warn(`[ForgotPassword] El usuario id=${user.id} cambió mientras se procesaba la solicitud; no se envía nada.`);
+        }
+        // Nada se modificó: el `finally` libera el cupo para reintentar sin esperar 5 minutos.
         return res.json(respuestaGenerica);
       }
-
-      // Restablecer también sube la versión de sesión: cualquier sesión abierta con la clave
-      // anterior (p. ej. en un equipo perdido) deja de valer.
-      if (dbConnected && pool) {
-        await pool.query("UPDATE usuarios SET contrasena = ?, sesionVersion = sesionVersion + 1 WHERE id_usuario = ?", [hash, user.id]);
-      } else {
-        localUsers = localUsers.map(u => u.id === user.id ? { ...u, contrasena: hash, sesionVersion: (Number((u as any).sesionVersion) || 0) + 1 } as any : u);
-      }
+      completado = true;
+      const envio = resultado.envio!;
       cacheUsuariosVigentes.invalidate(user.id);
 
       console.log(`[ForgotPassword] Contraseña temporal enviada: usuario id=${user.id}, destinatario=${enmascararCorreo(user.correo)}, messageId=${envio.messageId}, accepted=${JSON.stringify(envio.accepted.map(enmascararCorreo))}, rejected=${JSON.stringify(envio.rejected.map(enmascararCorreo))}`);
@@ -1622,6 +1721,9 @@ async function startServer() {
     } catch (err: any) {
       console.error("[ForgotPassword] Error:", err);
       res.status(500).json({ error: "No se pudo procesar la solicitud. Intente de nuevo." });
+    } finally {
+      // Ante cualquier salida sin éxito tras reservar el cupo, se libera.
+      if (!completado && idCupo !== undefined) forgotUsuarioUltimoEnvio.delete(idCupo);
     }
   });
 
@@ -1711,6 +1813,12 @@ async function startServer() {
     return n;
   }
 
+  /** Longitud de las contraseñas temporales: parámetro de la BD (obligatorio) o, sin BD, el mínimo de la política. */
+  async function longitudContrasenaTemporal(politica: ReturnType<typeof politicaDesdeParametros>): Promise<number> {
+    if (dbConnected && pool) return parametroEntero("password_temporal_longitud");
+    return politica.minLongitud; // sin BD no hay parámetros
+  }
+
   /** Texto obligatorio de parametros_sistema; si falta, ParametroFaltanteError. */
   async function parametroRequerido(clave: string): Promise<string> {
     const v = ((await parametro(clave)) ?? "").trim();
@@ -1748,7 +1856,8 @@ async function startServer() {
 
       const user = await fetchUserById(session.userId);
       if (!user || user.activo === false) return res.status(401).json({ error: "No autenticado." });
-      if (!passwordMatches(user.contrasena, actual)) {
+      // Tolera espacios accidentales al pegar la clave temporal (iPad): tal cual o recortada.
+      if (passwordMatchesTolerante(user.contrasena, actual, !!Number((user as any).debeCambiarContrasena ?? 0)) === null) {
         limiteIntentosContrasena.registrarFallo(session.userId);
         console.warn(`[CambioContrasena] Contraseña actual incorrecta (usuario id=${session.userId}).`);
         return res.status(400).json({ error: "La contraseña actual no es correcta." });
@@ -1763,12 +1872,12 @@ async function startServer() {
       const hash = hashPassword(nueva);
       let nuevaVersion: number;
       if (dbConnected && pool) {
-        await pool.query("UPDATE usuarios SET contrasena = ?, sesionVersion = sesionVersion + 1 WHERE id_usuario = ?", [hash, session.userId]);
+        await pool.query("UPDATE usuarios SET contrasena = ?, sesionVersion = sesionVersion + 1, debeCambiarContrasena = 0 WHERE id_usuario = ?", [hash, session.userId]);
         const [rows] = await pool.query("SELECT sesionVersion FROM usuarios WHERE id_usuario = ?", [session.userId]);
         nuevaVersion = Number((rows as any[])[0]?.sesionVersion) || 0;
       } else {
         nuevaVersion = (Number((user as any).sesionVersion) || 0) + 1;
-        localUsers = localUsers.map(u => u.id === session.userId ? { ...u, contrasena: hash, sesionVersion: nuevaVersion } as any : u);
+        localUsers = localUsers.map(u => u.id === session.userId ? { ...u, contrasena: hash, sesionVersion: nuevaVersion, debeCambiarContrasena: false } as any : u);
       }
       cacheUsuariosVigentes.invalidate(session.userId);
       limiteIntentosContrasena.limpiar(session.userId);
@@ -1781,6 +1890,110 @@ async function startServer() {
     } catch (err: any) {
       console.error("[CambioContrasena] Error:", err);
       res.status(500).json({ error: "No se pudo cambiar la contraseña. Intente de nuevo." });
+    }
+  });
+
+  // Restablecimiento de la contraseña de un usuario de una empresa cliente por el administrador
+  // SaaS. La clave temporal NUNCA se devuelve ni se registra: solo viaja por correo al correo
+  // registrado en la BD. Con BD, el cambio, la bitácora y el envío van en una transacción que solo
+  // se confirma si el SMTP aceptó el correo (nadie se queda con una clave que no recibió).
+  app.post("/api/saas/usuarios/:id/restablecer-contrasena", requireAuth, requireSaasAdmin, async (req, res) => {
+    let idCupo: number | undefined; // usuario con cupo de frecuencia reservado (se libera si algo falla)
+    let completado = false;
+    try {
+      const idUsuario = Number(req.params.id);
+      const idCompania = Number(req.body?.idCompania);
+      if (!Number.isInteger(idUsuario) || idUsuario < 1 || !Number.isInteger(idCompania) || idCompania < 1) {
+        return res.status(400).json({ error: "Indique un usuario y una empresa válidos." });
+      }
+      if (esCompaniaPlataforma(idCompania)) {
+        return res.status(400).json({ error: "Los usuarios de la empresa de plataforma cambian su contraseña desde Mi perfil." });
+      }
+
+      const user = await fetchUserById(idUsuario);
+      if (!user || Number(user.idCompania) !== idCompania) {
+        return res.status(404).json({ error: "El usuario no pertenece a la empresa indicada o no existe." });
+      }
+      if (user.activo === false || user.activo === 0) {
+        return res.status(400).json({ error: "El usuario está inactivo; actívelo antes de restablecer su contraseña." });
+      }
+      if (!user.correo || !String(user.correo).trim()) {
+        return res.status(400).json({ error: "El usuario no tiene correo registrado; agréguelo antes de restablecer." });
+      }
+
+      const company = await fetchCompanyById(idCompania);
+      if (!company) return res.status(404).json({ error: "La empresa indicada no existe." });
+
+      const smtpConfig = await smtpPlataforma();
+      if (!smtpConfig || !smtpConfig.activo) {
+        console.error(`[RestablecerContrasena] SMTP de la empresa de plataforma no configurado/activo; no se restablece al usuario id=${user.id}.`);
+        return res.status(503).json({ error: "El correo de la plataforma no está configurado o activo; no se puede enviar la contraseña temporal." });
+      }
+
+      const politica = politicaDesdeParametros(await leerParametrosSistema());
+      let longitud: number;
+      try {
+        longitud = await longitudContrasenaTemporal(politica);
+      } catch (err: any) {
+        if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: err.message });
+        throw err;
+      }
+
+      // Cupo de frecuencia por usuario (el mismo de "olvidé mi contraseña").
+      limpiarForgotPassword(Date.now());
+      if (forgotPasswordUsuarioLimitado(user.id)) {
+        const minutos = Math.ceil(FORGOT_USUARIO_VENTANA_MS / 60_000);
+        return res.status(429).json({ error: `A este usuario ya se le envió una contraseña hace poco. Espere ${minutos} minutos e intente de nuevo.` });
+      }
+      idCupo = user.id;
+
+      const nuevaContrasena = generarContrasenaTemporal(longitud, politica);
+      const hash = hashPassword(nuevaContrasena);
+      const rendered = renderPasswordResetEmail({ company, user, nuevaContrasena, origen: "plataforma" });
+      const enviar = async () => {
+        const envio = await sendMail(smtpConfig, { to: user.correo, subject: rendered.subject, html: rendered.html, text: rendered.text });
+        const destino = String(user.correo).trim().toLowerCase();
+        const aceptado = (envio.accepted || []).some((a: any) => String(a).trim().toLowerCase() === destino);
+        if (!aceptado) throw new Error("El destinatario no fue aceptado por el servidor SMTP.");
+        return envio;
+      };
+      const falloEnvio = (err: any) => {
+        console.error(`[RestablecerContrasena] Fallo al enviar a usuario id=${user.id}:`, err?.code, err?.responseCode, err?.message);
+        return res.status(502).json({ error: "No se pudo enviar el correo; la contraseña no se modificó." });
+      };
+
+      const resultado = await guardarContrasenaTemporalYEnviar({
+        idUsuario: user.id,
+        hash,
+        activoEnCompania: idCompania,
+        bitacora: async (connection) => {
+          await connection.query(
+            "INSERT INTO bitacora_saas (accion, idUsuarioAdmin, idUsuarioAfectado, idCompaniaAfectada, ip) VALUES (?, ?, ?, ?, ?)",
+            ["RESTABLECER_CONTRASENA", sessionOf(req).userId, user.id, idCompania, req.ip || null]
+          );
+        },
+        enviar
+      });
+      if (resultado.motivo !== "ok") {
+        if (resultado.motivo === "conflicto") {
+          return res.status(409).json({ error: "El usuario cambió mientras se procesaba la solicitud; intente de nuevo." });
+        }
+        return falloEnvio(resultado.error);
+      }
+      const envio = resultado.envio!;
+
+      completado = true;
+      cacheUsuariosVigentes.invalidate(user.id);
+      limiteIntentosContrasena.limpiar(user.id);
+      const correoEnmascarado = enmascararCorreo(user.correo);
+      console.log(`[RestablecerContrasena] Contraseña temporal enviada: usuario id=${user.id}, idCompania=${idCompania}, admin id=${sessionOf(req).userId}, destinatario=${correoEnmascarado}, messageId=${envio.messageId}`);
+      res.json({ ok: true, correo: correoEnmascarado });
+    } catch (err: any) {
+      console.error("[RestablecerContrasena] Error:", err);
+      res.status(500).json({ error: "No se pudo restablecer la contraseña. Intente de nuevo." });
+    } finally {
+      // Ante cualquier salida sin éxito se libera el cupo para poder reintentar de inmediato.
+      if (!completado && idCupo !== undefined) forgotUsuarioUltimoEnvio.delete(idCupo);
     }
   });
 
@@ -2286,6 +2499,12 @@ async function startServer() {
       // de ese usuario (sube su versión de sesión).
       const cambiaContrasenaAjena = !esAutoEdicion && !!u.id && !!(u.contrasena && String(u.contrasena).trim());
 
+      // El cliente nunca fija la marca de contraseña temporal ni la versión de sesión: las manejan
+      // solo los flujos de contraseña del servidor (en el alta local no existen; en la edición se
+      // conservan las de `existing`).
+      delete u.debeCambiarContrasena;
+      delete u.sesionVersion;
+
       if (dbConnected && pool) {
         if (u.id) {
           // Scoped by idCompania too — an id that only collides by coincidence (never a real
@@ -2338,6 +2557,9 @@ async function startServer() {
             ...u,
             // Misma regla que en MySQL: un no administrador no cambia rol, empresa, estado ni usuario.
             ...(esAdminDeEmpresa ? {} : { rol: existing.rol, idCompania: existing.idCompania, activo: existing.activo, usuario: existing.usuario }),
+            // Estos dos los fija solo el servidor: se conservan los de `existing`, nunca los del body.
+            debeCambiarContrasena: (existing as any).debeCambiarContrasena,
+            sesionVersion: (existing as any).sesionVersion,
             contrasena: u.contrasena && String(u.contrasena).trim() ? hashPassword(String(u.contrasena).trim()) : existing?.contrasena
           };
           localUsers = localUsers.map(item => item.id === u.id ? merged : item);

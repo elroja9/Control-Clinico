@@ -1,6 +1,8 @@
 // Reglas puras del cambio de contraseña. La política sale de `parametros_sistema` (regla del
 // proyecto: nada de valores de negocio quemados); aquí solo se interpreta y valida.
 
+import { randomInt } from "crypto";
+
 export interface PoliticaContrasena {
   minLongitud: number;
   requiereLetrasYNumeros: boolean;
@@ -37,6 +39,41 @@ export function validarNuevaContrasena(nueva: string, politica: PoliticaContrase
     return "La contraseña debe incluir letras y números.";
   }
   return null;
+}
+
+// Alfabeto sin caracteres ambiguos (sin 0, O, 1, l, I) para que se pueda leer y digitar sin error.
+const LETRAS_TEMPORAL = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const DIGITOS_TEMPORAL = "23456789";
+const LONGITUD_MAX_CONTRASENA = 128;
+
+/** Máximo de dígitos seguidos: más que eso parece un teléfono o una fecha y iOS lo enlaza al copiar. */
+const MAX_DIGITOS_SEGUIDOS = 3;
+
+/**
+ * Genera una contraseña temporal criptográficamente aleatoria. La longitud efectiva es la mayor
+ * entre `longitud` y el mínimo de la política (tope 128). Empieza siempre por letra, nunca tiene
+ * más de 3 dígitos seguidos (para que no parezca un teléfono, una fecha ni un enlace) e incluye al
+ * menos una letra y un dígito, por lo que cumple `validarNuevaContrasena`.
+ */
+export function generarContrasenaTemporal(longitud: number, politica: PoliticaContrasena): string {
+  const pedida = Number.isFinite(longitud) ? Math.floor(longitud) : 0;
+  const largo = Math.min(LONGITUD_MAX_CONTRASENA, Math.max(pedida, politica.minLongitud, 2));
+  const alfabeto = LETRAS_TEMPORAL + DIGITOS_TEMPORAL;
+  const elegir = (fuente: string) => fuente[randomInt(fuente.length)];
+  const esDigito = (c: string) => DIGITOS_TEMPORAL.includes(c);
+
+  // Se construye carácter a carácter respetando las reglas y se repite si no salió ningún dígito
+  // (la probabilidad es baja y cada intento usa aleatoriedad criptográfica independiente).
+  for (;;) {
+    const caracteres: string[] = [elegir(LETRAS_TEMPORAL)];
+    let digitosSeguidos = 0;
+    while (caracteres.length < largo) {
+      const c = digitosSeguidos >= MAX_DIGITOS_SEGUIDOS ? elegir(LETRAS_TEMPORAL) : elegir(alfabeto);
+      digitosSeguidos = esDigito(c) ? digitosSeguidos + 1 : 0;
+      caracteres.push(c);
+    }
+    if (caracteres.some(esDigito)) return caracteres.join("");
+  }
 }
 
 /** Límite en memoria de intentos fallidos de "contraseña actual" por usuario. */

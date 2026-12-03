@@ -92,6 +92,7 @@ import LoginView, { type BanderasSesion } from './components/LoginView';
 import AgendaCalendar from './components/AgendaCalendar';
 import SaasAdminPanel from './components/SaasAdminPanel';
 import MyProfile from './components/MyProfile';
+import CambioContrasenaObligatorio from './components/CambioContrasenaObligatorio';
 import OnlineBookingShare from './components/OnlineBookingShare';
 import FacturacionManager from './components/FacturacionManager';
 import CxCManager from './components/CxCManager';
@@ -265,7 +266,8 @@ export default function App() {
   // --- Tenant data load: only once there's a logged-in session, since every one of these
   // endpoints now requires auth and is scoped server-side to the current user's company ---
   useEffect(() => {
-    if (!currentUser) return;
+    // Con contraseña temporal el servidor responde 403 a todo salvo el cambio de contraseña.
+    if (!currentUser || currentUser.debeCambiarContrasena) return;
 
     fetch('/api/companies')
       .then(res => {
@@ -362,14 +364,14 @@ export default function App() {
         .then(data => { if (Array.isArray(data)) setCasos(data); })
         .catch(err => console.log("No se pudieron cargar los casos legales"));
     }
-  }, [currentUser?.id]);
+  }, [currentUser?.id, currentUser?.debeCambiarContrasena]);
 
   // Citas created externally (public online booking, src/components/PublicBooking.tsx —
   // a separate unauthenticated endpoint) land straight in the DB with no way to notify an
   // already-open tab. Refetch on tab refocus (fast path for "I just came back to check")
   // plus a timer as a safety net for a tab that stays continuously visible.
   useEffect(() => {
-    if (!currentUser || esContador) return;
+    if (!currentUser || currentUser.debeCambiarContrasena || esContador) return;
 
     const cargarCitas = () => {
       fetch('/api/citas')
@@ -386,7 +388,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       clearInterval(intervalId);
     };
-  }, [currentUser?.id]);
+  }, [currentUser?.id, currentUser?.debeCambiarContrasena]);
 
   // Save state updates to LocalStorage as secondary local cache / fallback
   useEffect(() => {
@@ -1389,6 +1391,16 @@ export default function App() {
       <LoginView
         onLoginSuccess={handleLoginSuccess}
         onRegisterCompany={handleRegisterCompany}
+      />
+    );
+  }
+
+  // Contraseña temporal: nada de la app se muestra (ni se carga) hasta que cree una propia.
+  if (currentUser.debeCambiarContrasena) {
+    return (
+      <CambioContrasenaObligatorio
+        onListo={() => setCurrentUser({ ...currentUser, debeCambiarContrasena: false })}
+        onCerrarSesion={handleLogout}
       />
     );
   }

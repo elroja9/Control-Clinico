@@ -40,7 +40,7 @@ const secciones = (perfil: string): Seccion[] => {
           img: '/manual/login.jpg',
           pasos: [
             'Escriba su usuario o correo y su contraseña, y pulse "Iniciar sesión".',
-            'Si olvidó la contraseña, pulse "¿Olvidó su contraseña?", indique su usuario o correo y recibirá una contraseña temporal de 8 dígitos.',
+            'Si olvidó la contraseña, pulse "¿Olvidó su contraseña?", indique su usuario o correo y recibirá una contraseña temporal.',
             'Para registrar una empresa nueva, use "Registrar empresa", complete los datos de la empresa y del usuario administrador. La cuenta queda pendiente hasta que el equipo de TuanisBooking la active.'
           ]
         },

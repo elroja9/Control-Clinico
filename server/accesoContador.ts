@@ -56,6 +56,8 @@ export interface UsuarioVigente {
   activo: boolean;
   /** usuarios.sesionVersion: sube al cambiar o restablecer la contraseña. */
   sesionVersion?: number;
+  /** usuarios.debeCambiarContrasena: la contraseña actual es temporal y debe reemplazarse. */
+  debeCambiarContrasena?: boolean;
 }
 
 /** Caché en memoria con TTL. `now` es inyectable para pruebas. */

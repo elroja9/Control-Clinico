@@ -159,12 +159,41 @@ describe('emailShell (vía plantillas)', () => {
 });
 
 describe('renderPasswordResetEmail', () => {
-  it('destaca la clave en bloque monoespaciado, la escapa y recomienda cambiarla', () => {
+  it('destaca la clave en bloque monoespaciado, la escapa e indica que se pedirá una contraseña propia', () => {
     const r = renderPasswordResetEmail({ company: clinica, user: defaultUsers[0], nuevaContrasena: 'a<b>"c' });
     expect(r.html).toContain('Consolas');
     expect(r.html).toContain('a&lt;b&gt;&quot;c');
-    expect(r.html).toContain('cambiarla');
+    expect(r.html).toContain('crear una contraseña propia');
+    expect(r.html).toContain('deberá crear una propia');
+    expect(r.text).toContain('crear una contraseña propia');
+    expect(r.html).not.toContain('cambiarla');
     expect(r.text).toContain('Contraseña Temporal: a<b>"c');
+  });
+
+  it('evita que iOS enlace la clave y la deja seleccionable de un toque, sin espacios alrededor', () => {
+    const r = renderPasswordResetEmail({ company: clinica, user: defaultUsers[0], nuevaContrasena: 'Ab7kQ2mP' });
+    expect(r.html).toContain('<meta name="format-detection" content="telephone=no,date=no,address=no,email=no,url=no" />');
+    expect(r.html).toContain('<meta name="x-apple-disable-message-reformatting" />');
+    expect(r.html).toContain('<span style="-webkit-user-select:all;user-select:all;">Ab7kQ2mP</span>');
+    expect(r.html).toMatch(/letter-spacing:0;[^"]*"><span /);
+    expect(r.html).not.toContain('letter-spacing:2px');
+  });
+
+  it('por defecto (origen usuario) conserva el texto de solicitud', () => {
+    const r = renderPasswordResetEmail({ company: clinica, user: defaultUsers[0], nuevaContrasena: 'Abc23456' });
+    expect(r.html).toContain('Recibimos una solicitud para restablecer la contraseña de su cuenta.');
+    expect(r.html).not.toContain('equipo de soporte de la plataforma');
+    expect(r.text).not.toContain('equipo de soporte de la plataforma');
+  });
+
+  it('con origen plataforma indica que lo restableció el soporte', () => {
+    const r = renderPasswordResetEmail({ company: clinica, user: defaultUsers[0], nuevaContrasena: 'Abc23456', origen: 'plataforma' });
+    const frase = 'El equipo de soporte de la plataforma restableció la contraseña de su cuenta.';
+    expect(r.html).toContain(frase);
+    expect(r.text).toContain(frase);
+    expect(r.html).not.toContain('Recibimos una solicitud');
+    expect(r.html).toContain('crear una contraseña propia');
+    expect(r.text).toContain('Contraseña Temporal: Abc23456');
   });
 });
 

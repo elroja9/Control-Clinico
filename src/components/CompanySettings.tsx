@@ -1904,7 +1904,7 @@ export default function CompanySettings({
                             <Input type="text" autoComplete="off" autoCapitalize="none" value={newUserUsuario} onChange={(e) => setNewUserUsuario(e.target.value)} />
                           </Field>
                           <Field label="Contraseña" required>
-                            <Input type="password" autoComplete="new-password" value={newUserContrasena} onChange={(e) => setNewUserContrasena(e.target.value)} />
+                            <Input type="password" autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={newUserContrasena} onChange={(e) => setNewUserContrasena(e.target.value)} />
                           </Field>
                         </div>
                         <div>

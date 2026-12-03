@@ -72,16 +72,39 @@ export function passwordMatches(stored: string, input: string): boolean {
   return stored === input;
 }
 
-export function hashPassword(plain: string): string {
-  return bcrypt.hashSync(plain, 10);
+// Espacios y caracteres invisibles de formato que los iPad/iOS añaden al copiar o pegar: espacios
+// de ancho cero y marcas direccionales (U+200B-200F), controles bidi (U+202A-202E), word joiner e
+// invisibles matemáticos (U+2060-2064), aislantes bidi (U+2066-2069), BOM (U+FEFF) y guion
+// blando (U+00AD), además de \s (incluye el espacio duro NBSP).
+const INVISIBLES_EXTREMOS = /^[\s​-‏‪-‮⁠-⁤⁦-⁩﻿­]+|[\s​-‏‪-‮⁠-⁤⁦-⁩﻿­]+$/g;
+
+/**
+ * Como passwordMatches, pero tolera lo que el copiar/pegar del iPad añade a la contraseña.
+ * Prueba, en orden: (a) tal cual; (b) sin espacios ni caracteres invisibles en los extremos;
+ * (c) SOLO si `esTemporal`: dejando únicamente [A-Za-z0-9] (las contraseñas temporales generadas son
+ * solo alfanuméricas, así que "AB12 CD34" o "AB12-CD34" equivalen a "AB12CD34"). Una contraseña
+ * propia nunca pasa por (c). Devuelve la variante que coincidió (para guardar el hash de esa y no
+ * el de la que trae basura) o null; no se prueban variantes vacías ni repetidas.
+ */
+export function passwordMatchesTolerante(stored: string, input: string, esTemporal = false): string | null {
+  const probadas = new Set<string>();
+  const coincide = (variante: string): boolean => {
+    if (!variante || probadas.has(variante)) return false;
+    probadas.add(variante);
+    return passwordMatches(stored, variante);
+  };
+  if (coincide(input)) return input;
+  const recortada = input.replace(INVISIBLES_EXTREMOS, "");
+  if (coincide(recortada)) return recortada;
+  if (esTemporal) {
+    const alfanumerica = input.replace(/[^A-Za-z0-9]/g, "");
+    if (coincide(alfanumerica)) return alfanumerica;
+  }
+  return null;
 }
 
-/** Contraseña temporal numérica de `digits` dígitos (p.ej. "04839217") para el flujo de
- * restablecimiento por correo. crypto.randomInt (no Math.random) para que no sea adivinable. */
-export function generateNumericPassword(digits: number): string {
-  const min = Math.pow(10, digits - 1);
-  const max = Math.pow(10, digits) - 1;
-  return crypto.randomInt(min, max + 1).toString();
+export function hashPassword(plain: string): string {
+  return bcrypt.hashSync(plain, 10);
 }
 
 /** Administrador de la empresa de plataforma (id configurable en parametros_sistema, ver

@@ -341,6 +341,7 @@ export default function LoginView({
                             autoFocus
                             autoComplete="username"
                             autoCapitalize="none"
+                            autoCorrect="off"
                             spellCheck={false}
                             value={username}
                             onChange={(e) => setUsername(e.target.value)}
@@ -370,6 +371,9 @@ export default function LoginView({
                             type={showPassword ? 'text' : 'password'}
                             required
                             autoComplete="current-password"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
                             placeholder="••••••"
@@ -409,7 +413,7 @@ export default function LoginView({
                       <div>
                         <h2 className="text-heading font-semibold">Restablecer contraseña</h2>
                         <p className="text-sm text-fg-muted mt-1.5">
-                          Indique su usuario o correo. Si la cuenta existe, enviaremos una contraseña temporal de 8 dígitos al correo registrado.
+                          Indique su usuario o correo. Si la cuenta existe, enviaremos una contraseña temporal al correo registrado.
                         </p>
                         <p className="text-sm text-fg-muted mt-1.5">
                           Si no la ve en unos minutos, revise también las carpetas de Spam y Promociones.
@@ -428,6 +432,7 @@ export default function LoginView({
                               autoFocus
                               autoComplete="username"
                               autoCapitalize="none"
+                              autoCorrect="off"
                               spellCheck={false}
                               value={forgotUsuario}
                               onChange={(e) => setForgotUsuario(e.target.value)}
@@ -580,6 +585,7 @@ export default function LoginView({
                                 required
                                 autoComplete="username"
                                 autoCapitalize="none"
+                                autoCorrect="off"
                                 spellCheck={false}
                                 value={adminUser}
                                 onChange={(e) => setAdminUser(e.target.value)}
@@ -594,6 +600,9 @@ export default function LoginView({
                                 type={showPassword ? 'text' : 'password'}
                                 required
                                 autoComplete="new-password"
+                                autoCapitalize="none"
+                                autoCorrect="off"
+                                spellCheck={false}
                                 value={adminPass}
                                 onChange={(e) => setAdminPass(e.target.value)}
                                 placeholder="Contraseña segura"
