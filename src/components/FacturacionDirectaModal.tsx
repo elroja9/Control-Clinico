@@ -6,6 +6,7 @@ import { identificacionValidaParaFactura, tipoExigeActividad, useCatalogosHacien
 import ActividadReceptorField from './ActividadReceptorField';
 import { normalizarCodigoActividad } from '../utils/codigoActividad';
 import { errorIdentificacion } from '../utils/identificacion';
+import { buscarPersonas } from '../utils/buscarPersona';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
@@ -80,16 +81,7 @@ export default function FacturacionDirectaModal({
   const pideActividad = tipoExigeActividad(catalogos, nuevo.tipoIdentificacion);
 
   const activos = useMemo(() => clientes.filter(c => c.activo !== false), [clientes]);
-  const resultados = useMemo(() => {
-    const q = busqueda.trim().toLowerCase();
-    const qDigitos = q.replace(/\D/g, '');
-    const lista = !q ? activos : activos.filter(c =>
-      c.nombreCompleto.toLowerCase().includes(q)
-      || (c.identificacion ?? '').toLowerCase().includes(q)
-      || (qDigitos !== '' && (c.identificacion ?? '').replace(/\D/g, '').includes(qDigitos))
-    );
-    return [...lista].sort((a, b) => a.nombreCompleto.localeCompare(b.nombreCompleto, 'es'));
-  }, [activos, busqueda]);
+  const resultados = useMemo(() => buscarPersonas(activos, busqueda), [activos, busqueda]);
 
   if (elegido) {
     return (
@@ -249,7 +241,7 @@ export default function FacturacionDirectaModal({
               <label htmlFor="factdir-buscar" className="sr-only">Buscar {minuscula}</label>
               <Input id="factdir-buscar" type="search" autoComplete="off" value={busqueda}
                 onChange={(e: any) => setBusqueda(e.target.value)}
-                placeholder="Buscar por nombre o identificación" leadingIcon={<Search />} />
+                placeholder="Buscar por nombre o cédula" leadingIcon={<Search />} />
             </div>
 
             <Button variant="secondary" fullWidth icon={<UserPlus className="w-4 h-4" aria-hidden="true" />}

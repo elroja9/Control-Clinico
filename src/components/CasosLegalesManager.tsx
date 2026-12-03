@@ -9,6 +9,7 @@ import { Card } from './ui/Card';
 import { EmptyState } from './ui/EmptyState';
 import { IconButton } from './ui/IconButton';
 import { controlBase } from './ui/Input';
+import SelectorPersona from './SelectorPersona';
 
 interface CasosLegalesManagerProps {
   casos: CasoLegal[];
@@ -74,6 +75,10 @@ export default function CasosLegalesManager({
   const guardarCaso = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!borradorCaso) return;
+    if (!borradorCaso.idPaciente) {
+      notify.error('Seleccione un cliente.');
+      return;
+    }
     setOcupado(true);
     try {
       const guardado = await pedir<CasoLegal>('/api/casos', 'POST', borradorCaso);
@@ -158,11 +163,15 @@ export default function CasosLegalesManager({
         </div>
         <div className="p-4 sm:p-6 grid grid-cols-1 sm:grid-cols-2 gap-5">
           <div>
-            <label htmlFor="caso-cliente" className={labelBase}>Cliente *</label>
-            <select id="caso-cliente" required value={borradorCaso.idPaciente || ''} onChange={e => set('idPaciente', parseInt(e.target.value))} className={inputBase}>
-              <option value="" disabled>Seleccione un cliente</option>
-              {clientes.map(c => <option key={c.id} value={c.id}>{c.nombreCompleto} ({c.identificacion})</option>)}
-            </select>
+            <label id="caso-cliente-label" htmlFor="caso-cliente" className={labelBase}>Cliente *</label>
+            <SelectorPersona
+              id="caso-cliente"
+              personas={clientes}
+              value={borradorCaso.idPaciente || null}
+              onChange={p => set('idPaciente', p.id)}
+              singular="Cliente"
+              plural="Clientes"
+            />
           </div>
           <div>
             <label htmlFor="caso-titulo" className={labelBase}>Título del caso *</label>

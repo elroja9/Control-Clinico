@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Patient, User, Cita, CompaniaSmtpConfig, NotificationLog, CalendarBlock, Servicio, Factura } from '../data/mockData';
 import FacturarModal from './FacturarModal';
+import SelectorPersona from './SelectorPersona';
 import { notify, confirmar } from './ui/Feedback';
 import { Button, Badge, Card, CardBody, EmptyState, Field, Input, PageHeader, ResponsiveModal, SegmentedControl, Select, Textarea } from './ui';
 import { terminoPersona } from '../utils/terminoPersona';
@@ -27,7 +28,6 @@ import {
   Eye,
   ArrowRight,
   UserCheck,
-  Search,
   MapPin,
   Navigation,
   Ban,
@@ -121,9 +121,6 @@ export default function AgendaCalendar({
   
   // Form state
   const [formPatientId, setFormPatientId] = useState<string>('');
-  const [formPatientSearch, setFormPatientSearch] = useState<string>('');
-  const [isPatientDropdownOpen, setIsPatientDropdownOpen] = useState(false);
-  const [patientActiveIndex, setPatientActiveIndex] = useState(0);
   const [formDate, setFormDate] = useState<string>('');
   const [formTime, setFormTime] = useState<string>('');
   const [formDuration, setFormDuration] = useState<number>(30);
@@ -252,27 +249,11 @@ export default function AgendaCalendar({
     setCurrentDate(new Date());
   };
 
-  const patientLabel = (p: Patient) => `${p.nombreCompleto} (${p.identificacion})`;
-
-  const filteredPatients = formPatientSearch.trim()
-    ? patients.filter(p =>
-        p.nombreCompleto.toLowerCase().includes(formPatientSearch.toLowerCase()) ||
-        p.identificacion.includes(formPatientSearch)
-      )
-    : patients;
-
-  const handleSelectPatient = (p: Patient) => {
-    setFormPatientId(p.id.toString());
-    setFormPatientSearch(patientLabel(p));
-    setIsPatientDropdownOpen(false);
-  };
-
   // Open creation form
   const handleOpenNewCita = (date?: string, timeSlot?: string) => {
     setSelectedCita(null);
     const firstPatient = patients[0];
     setFormPatientId(firstPatient?.id.toString() || '');
-    setFormPatientSearch(firstPatient ? patientLabel(firstPatient) : '');
     setFormDate(date || formatDateString(currentDate));
     setFormTime(timeSlot || '09:00');
     setFormDuration(30);
@@ -289,8 +270,6 @@ export default function AgendaCalendar({
     e?.stopPropagation();
     setSelectedCita(cita);
     setFormPatientId(cita.idPaciente.toString());
-    const citaPatient = patients.find(p => p.id === cita.idPaciente);
-    setFormPatientSearch(citaPatient ? patientLabel(citaPatient) : '');
 
     const [d, t] = cita.fechaHora.split('T');
     setFormDate(d);
@@ -1203,74 +1182,16 @@ export default function AgendaCalendar({
               {/* Sección: paciente */}
               <section aria-labelledby="cita-sec-paciente" className="space-y-3">
               <h4 id="cita-sec-paciente" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">{persona.singular}</h4>
-              <div className="relative">
-                <label htmlFor="cita-paciente" className="block text-xs font-semibold text-fg mb-1.5">{persona.singular} <span className="text-danger" aria-hidden="true">*</span></label>
-                <div className="relative">
-                  <Search className="w-4 h-4 text-fg-subtle absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-                  <input
-                    id="cita-paciente"
-                    type="text"
-                    role="combobox"
-                    aria-expanded={isPatientDropdownOpen}
-                    aria-controls="cita-paciente-lista"
-                    aria-autocomplete="list"
-                    aria-activedescendant={isPatientDropdownOpen && filteredPatients[patientActiveIndex] ? `cita-paciente-op-${filteredPatients[patientActiveIndex].id}` : undefined}
-                    autoComplete="off"
-                    value={formPatientSearch}
-                    onChange={(e) => {
-                      setFormPatientSearch(e.target.value);
-                      setFormPatientId('');
-                      setIsPatientDropdownOpen(true);
-                      setPatientActiveIndex(0);
-                    }}
-                    onFocus={() => setIsPatientDropdownOpen(true)}
-                    onBlur={() => setTimeout(() => setIsPatientDropdownOpen(false), 150)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'ArrowDown') {
-                        e.preventDefault();
-                        setIsPatientDropdownOpen(true);
-                        setPatientActiveIndex(i => Math.min(i + 1, filteredPatients.length - 1));
-                      } else if (e.key === 'ArrowUp') {
-                        e.preventDefault();
-                        setPatientActiveIndex(i => Math.max(i - 1, 0));
-                      } else if (e.key === 'Enter' && isPatientDropdownOpen && filteredPatients[patientActiveIndex]) {
-                        e.preventDefault();
-                        handleSelectPatient(filteredPatients[patientActiveIndex]);
-                      } else if (e.key === 'Escape' && isPatientDropdownOpen) {
-                        // Cierra solo la lista, no el modal completo
-                        e.stopPropagation();
-                        setIsPatientDropdownOpen(false);
-                      }
-                    }}
-                    placeholder="Buscar por nombre o cédula…"
-                    className={`w-full min-h-11 bg-surface border rounded-control pl-10 pr-3.5 text-body text-fg placeholder:text-fg-subtle hover:border-fg-subtle focus:border-brand transition-colors ${formPatientId ? 'border-success' : 'border-border-strong'}`}
-                  />
-                </div>
-                {isPatientDropdownOpen && (
-                  <ul id="cita-paciente-lista" role="listbox" aria-label={persona.plural} className="absolute z-10 mt-1 w-full max-h-56 overflow-y-auto bg-surface border border-border rounded-control shadow-lg animate-slide-down">
-                    {filteredPatients.length > 0 ? (
-                      filteredPatients.map((p, i) => (
-                        <li
-                          key={p.id}
-                          id={`cita-paciente-op-${p.id}`}
-                          role="option"
-                          aria-selected={formPatientId === p.id.toString()}
-                          onMouseDown={() => handleSelectPatient(p)}
-                          onMouseEnter={() => setPatientActiveIndex(i)}
-                          className={`w-full text-left px-3 py-2.5 text-sm cursor-pointer border-b border-border last:border-b-0 flex items-center justify-between gap-2 ${i === patientActiveIndex ? 'bg-surface-muted' : ''}`}
-                        >
-                          <span className="min-w-0">
-                            <span className="font-semibold text-fg block truncate">{p.nombreCompleto}</span>
-                            <span className="text-xs text-fg-muted">{p.identificacion}</span>
-                          </span>
-                          {formPatientId === p.id.toString() && <Check className="w-4 h-4 text-success shrink-0" aria-hidden="true" />}
-                        </li>
-                      ))
-                    ) : (
-                      <li className="px-3 py-3 text-sm text-fg-muted">Ningún {persona.minuscula} coincide con “{formPatientSearch}”. Regístrelo primero en {persona.plural}.</li>
-                    )}
-                  </ul>
-                )}
+              <div>
+                <label id="cita-paciente-label" htmlFor="cita-paciente" className="block text-xs font-semibold text-fg mb-1.5">{persona.singular} <span className="text-danger" aria-hidden="true">*</span></label>
+                <SelectorPersona
+                  id="cita-paciente"
+                  personas={patients}
+                  value={formPatientId ? parseInt(formPatientId) : null}
+                  onChange={p => setFormPatientId(p.id.toString())}
+                  singular={persona.singular}
+                  plural={persona.plural}
+                />
               </div>
               </section>
 
