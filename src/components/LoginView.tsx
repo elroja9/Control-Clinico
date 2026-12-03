@@ -1,4 +1,4 @@
-import React, { useState, type CSSProperties, type ReactNode } from 'react';
+import React, { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { Company, User, DEFAULT_HORARIO_ATENCION, PerfilCompania } from '../data/mockData';
 import { Building, Key, User as UserIcon, Shield, Sparkles, AlertCircle, ArrowRight, ArrowLeft, Clipboard, CheckCircle2, Eye, EyeOff, CalendarCheck, FileText, ShieldCheck } from 'lucide-react';
 import { Button } from './ui/Button';
@@ -88,9 +88,42 @@ export default function LoginView({
   const [registerError, setRegisterError] = useState('');
   const [registerSubmitting, setRegisterSubmitting] = useState(false);
 
+  // Solicitud de desbloqueo (usuario bloqueado por un administrador)
+  const [loginBloqueado, setLoginBloqueado] = useState(false);
+  const [desbloqueoSubmitting, setDesbloqueoSubmitting] = useState(false);
+  const [desbloqueoMensaje, setDesbloqueoMensaje] = useState<{ ok: boolean; texto: string } | null>(null);
+  const desbloqueoEnCurso = useRef(false);
+
+  /** Envía la solicitud de desbloqueo; el servidor responde un mensaje genérico. */
+  const solicitarDesbloqueo = async (usuario: string, mostrar: (ok: boolean, texto: string) => void) => {
+    if (desbloqueoEnCurso.current) return;
+    if (!usuario.trim()) {
+      mostrar(false, 'Escriba su usuario o correo para solicitar el desbloqueo.');
+      return;
+    }
+    desbloqueoEnCurso.current = true;
+    setDesbloqueoSubmitting(true);
+    try {
+      const res = await fetch('/api/solicitar-desbloqueo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usuario: usuario.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      mostrar(res.ok, res.ok ? (data.message || 'Solicitud enviada.') : (data.error || 'No se pudo procesar la solicitud.'));
+    } catch {
+      mostrar(false, 'No se pudo conectar con el servidor. Intente de nuevo.');
+    } finally {
+      desbloqueoEnCurso.current = false;
+      setDesbloqueoSubmitting(false);
+    }
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
+    setLoginBloqueado(false);
+    setDesbloqueoMensaje(null);
     setLoginSubmitting(true);
     try {
       const res = await fetch('/api/login', {
@@ -101,6 +134,7 @@ export default function LoginView({
       const data = await res.json();
       if (!res.ok) {
         setLoginError(data.error || 'No se pudo iniciar sesión.');
+        setLoginBloqueado(data.codigo === 'USUARIO_BLOQUEADO');
         return;
       }
       onLoginSuccess(data.user, data.company, { esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma });
@@ -331,6 +365,22 @@ export default function LoginView({
                   {view === 'login' && (
                     <form onSubmit={handleLoginSubmit} className="space-y-4" noValidate={false}>
                       {loginError && <Alert tone="error">{loginError}</Alert>}
+                      {loginBloqueado && (
+                        <div className="space-y-3">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            fullWidth
+                            className="min-h-11"
+                            loading={desbloqueoSubmitting}
+                            disabled={desbloqueoSubmitting}
+                            onClick={() => solicitarDesbloqueo(username, (ok, texto) => setDesbloqueoMensaje({ ok, texto }))}
+                          >
+                            Solicitar desbloqueo
+                          </Button>
+                          {desbloqueoMensaje && <Alert tone={desbloqueoMensaje.ok ? 'success' : 'error'}>{desbloqueoMensaje.texto}</Alert>}
+                        </div>
+                      )}
 
                       <Field label="Usuario">
                         {(p) => (
@@ -418,6 +468,9 @@ export default function LoginView({
                         <p className="text-sm text-fg-muted mt-1.5">
                           Si no la ve en unos minutos, revise también las carpetas de Spam y Promociones.
                         </p>
+                        <p className="text-sm text-fg-muted mt-1.5">
+                          Si solicita varias, use siempre la del correo más reciente.
+                        </p>
                       </div>
 
                       {forgotMessage && <Alert tone={forgotOk ? 'success' : 'error'}>{forgotMessage}</Alert>}
@@ -445,6 +498,23 @@ export default function LoginView({
                           {forgotSubmitting ? 'Enviando…' : 'Enviar contraseña temporal'}
                         </Button>
                       </form>
+
+                      <div className="pt-4 border-t border-border space-y-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          fullWidth
+                          className="min-h-11"
+                          loading={desbloqueoSubmitting}
+                          disabled={desbloqueoSubmitting || forgotSubmitting}
+                          onClick={() => solicitarDesbloqueo(forgotUsuario, (ok, texto) => { setForgotOk(ok); setForgotMessage(texto); })}
+                        >
+                          ¿Su usuario está bloqueado? Solicitar desbloqueo
+                        </Button>
+                        <p className="text-xs text-fg-muted">
+                          Un usuario bloqueado no recibe contraseña temporal; un administrador debe desbloquearlo.
+                        </p>
+                      </div>
                     </div>
                   )}
 

@@ -9,6 +9,8 @@ describe('rutaPermitidaConCambioPendiente', () => {
     expect(ok('POST', '/api/logout')).toBe(true);
     expect(ok('POST', '/api/login')).toBe(true);
     expect(ok('POST', '/api/forgot-password')).toBe(true);
+    expect(ok('POST', '/api/solicitar-desbloqueo')).toBe(true);
+    expect(ok('GET', '/api/solicitar-desbloqueo')).toBe(false);
     expect(ok('GET', '/api/db-status')).toBe(true);
     expect(ok('GET', '/api/public/algo')).toBe(true);
     expect(ok('POST', '/api/public/a/b')).toBe(true);

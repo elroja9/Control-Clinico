@@ -40,7 +40,8 @@ const secciones = (perfil: string): Seccion[] => {
           img: '/manual/login.jpg',
           pasos: [
             'Escriba su usuario o correo y su contraseña, y pulse "Iniciar sesión".',
-            'Si olvidó la contraseña, pulse "¿Olvidó su contraseña?", indique su usuario o correo y recibirá una contraseña temporal.',
+            'Si olvidó la contraseña, pulse "¿Olvidó su contraseña?", indique su usuario o correo y recibirá una contraseña temporal; al ingresar con ella se le pedirá crear una contraseña propia. Si solicita varias, use siempre la del correo más reciente.',
+            'Si su usuario está bloqueado, el sistema se lo indicará: pulse "Solicitar desbloqueo" y un administrador lo desbloqueará. Un usuario bloqueado no recibe contraseña temporal. El administrador de TuanisBooking bloquea, desbloquea y restablece contraseñas desde "Gestionar usuarios" en Administración SaaS.',
             'Para registrar una empresa nueva, use "Registrar empresa", complete los datos de la empresa y del usuario administrador. La cuenta queda pendiente hasta que el equipo de TuanisBooking la active.'
           ]
         },

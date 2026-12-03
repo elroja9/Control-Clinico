@@ -21,6 +21,7 @@ import {
 import { idCompaniaPlataforma, establecerIdCompaniaPlataforma, idPlataformaDesdeParametros, esCompaniaPlataforma, CLAVE_ID_COMPANIA_PLATAFORMA, MENSAJE_PLATAFORMA_SIN_COMPROBANTES } from "./server/companiaPlataforma";
 import { crearCacheUsuarios, decidirAccesoContador, sesionDesdeUsuario, type UsuarioVigente } from "./server/accesoContador";
 import { rutaPermitidaConCambioPendiente } from "./server/cambioObligatorio";
+import { decidirCambioEstado, type DecisionCambioEstado } from "./server/estadoUsuario";
 import { politicaDesdeParametros, validarNuevaContrasena, crearLimiteIntentos, generarContrasenaTemporal } from "./server/contrasena";
 import { obtenerCertificadoHttps } from "./server/httpsCert";
 import { verificarLlaveP12, firmarXadesEpes, type PoliticaFirma } from "./server/haciendaSigner";
@@ -69,7 +70,7 @@ import type { AdjuntoEmail } from "./server/mailer";
 import { adjuntoIcsParaPaciente, eventoDesdeCita, generarCalendarioIcs } from "./server/ics";
 import { generarPdfDesdeHtml } from "./server/pdf";
 import { renderFacturaPdf, renderConsultaPacientePdf } from "./server/pdfTemplates";
-import { renderCitaEmail, renderCitaEmailProfesional, renderConsultaEmail, renderFacturaEmail, renderAccountStatusEmail, renderAvisoSuspensionMoraEmail, renderNuevaEmpresaEmail, renderPasswordResetEmail, renderRecordatorioDocumentosEmail, renderSmtpTestEmail } from "./server/emailTemplates";
+import { renderCitaEmail, renderCitaEmailProfesional, renderConsultaEmail, renderFacturaEmail, renderAccountStatusEmail, renderAvisoSuspensionMoraEmail, renderNuevaEmpresaEmail, renderPasswordResetEmail, renderSolicitudDesbloqueoEmail, renderRecordatorioDocumentosEmail, renderSmtpTestEmail } from "./server/emailTemplates";
 import { crearServicioErp, registrarRutasErp } from "./server/erpServicio";
 import { cambiaronDatosSuscriptor } from "./server/erpIntegracion";
 import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError } from "./server/googleMaps";
@@ -1405,6 +1406,11 @@ async function startServer() {
     return isSaasAdmin(session) || session.idCompania === idCompania;
   }
 
+  // `activo` llega como boolean (modo local) o como 0/1 (MySQL): `=== false` solo cubría el primero.
+  function usuarioInactivo(u: any): boolean {
+    return u.activo === false || Number(u.activo) === 0;
+  }
+
   // Los hashes de contraseña nunca deben llegar al navegador, ni siquiera los de otro
   // colaborador de la misma empresa (bcrypt es lento, no infranqueable).
   function sanitizeUser(u: any): any {
@@ -1449,8 +1455,8 @@ async function startServer() {
       if (!user || passwordCoincidente === null) {
         return res.status(401).json({ error: "Usuario o contraseña incorrectos." });
       }
-      if (user.activo === false) {
-        return res.status(403).json({ error: "Este usuario está inactivo. Contacte a su administrador." });
+      if (usuarioInactivo(user)) {
+        return res.status(403).json({ error: "Su usuario está bloqueado. Puede solicitar el desbloqueo a su administrador.", codigo: "USUARIO_BLOQUEADO" });
       }
 
       const company = await fetchCompanyById(user.idCompania);
@@ -1649,6 +1655,11 @@ async function startServer() {
         user = localUsers.find(u => u.usuario.trim().toLowerCase() === identificador || u.correo.trim().toLowerCase() === identificador);
       }
 
+      if (user && usuarioInactivo(user)) {
+        console.warn(`[ForgotPassword] Usuario id=${user.id} inactivo; no se envía nada.`);
+        return res.json(respuestaGenerica);
+      }
+
       if (!user || !user.correo) {
         console.warn(`[ForgotPassword] ${!user ? "Sin coincidencia de usuario" : `Usuario id=${user.id} sin correo registrado`} para el identificador "${truncarIdentificador(identificador)}".`);
         return res.json(respuestaGenerica);
@@ -1727,12 +1738,144 @@ async function startServer() {
     }
   });
 
+  // Solicitud de desbloqueo — pública (quien está bloqueado no puede iniciar sesión). NO cambia nada
+  // en la BD: solo avisa por correo a los administradores activos de su empresa y de la plataforma.
+  // La respuesta es siempre la misma (exista, esté activo o bloqueado) y se envía ANTES de mandar los
+  // correos, que salen en segundo plano, para que ni el contenido ni el tiempo permitan enumerar
+  // cuentas ni saber su estado.
+  const solicitudesDesbloqueoHasta = new Map<number, number>(); // id usuario -> hasta cuándo no se acepta otra solicitud
+
+  function limpiarSolicitudesDesbloqueo(ahora: number) {
+    for (const [id, hasta] of solicitudesDesbloqueoHasta) {
+      if (hasta <= ahora) solicitudesDesbloqueoHasta.delete(id);
+    }
+  }
+
+  // Correos de los administradores activos de la empresa del usuario y de la plataforma (otros
+  // usuarios), sin duplicados (minúsculas, trim) ni vacíos.
+  async function destinatariosSolicitudDesbloqueo(user: any): Promise<Array<{ correo: string; nombre: string }>> {
+    const idsEmpresas = Array.from(new Set([Number(user.idCompania), idCompaniaPlataforma()]));
+    let admins: any[];
+    if (dbConnected && pool) {
+      const [rows] = await pool.query(
+        "SELECT nombre, correo FROM usuarios WHERE idCompania IN (?) AND rol = 'Administrador' AND activo = 1 AND id_usuario <> ?",
+        [idsEmpresas, user.id]
+      );
+      admins = rows as any[];
+    } else {
+      admins = localUsers.filter(u => idsEmpresas.includes(u.idCompania) && u.rol === "Administrador" && !usuarioInactivo(u) && u.id !== user.id);
+    }
+    const vistos = new Set<string>();
+    const resultado: Array<{ correo: string; nombre: string }> = [];
+    for (const a of admins) {
+      const correo = String(a.correo ?? "").trim().toLowerCase();
+      if (!correo || vistos.has(correo)) continue;
+      vistos.add(correo);
+      resultado.push({ correo, nombre: String(a.nombre ?? "") });
+    }
+    return resultado;
+  }
+
+  // Tarea en segundo plano: un correo por destinatario (no se exponen direcciones entre sí); un
+  // fallo no impide los demás. Si no sale ninguno, se libera la reserva para poder reintentar.
+  async function avisarSolicitudDesbloqueo(user: any): Promise<void> {
+    let enviados = 0;
+    try {
+      const company = await fetchCompanyById(user.idCompania);
+      const smtpConfig = await smtpPlataforma();
+      if (!company || !smtpConfig || !smtpConfig.activo) {
+        console.error(`[SolicitarDesbloqueo] SMTP de la plataforma no configurado/activo; no se avisó por el usuario id=${user.id}.`);
+        return;
+      }
+      const destinatarios = await destinatariosSolicitudDesbloqueo(user);
+      if (destinatarios.length === 0) {
+        console.warn(`[SolicitarDesbloqueo] Sin administradores activos con correo para avisar por el usuario id=${user.id}.`);
+        return;
+      }
+      for (const d of destinatarios) {
+        try {
+          const rendered = renderSolicitudDesbloqueoEmail({ company, user, destinatarioNombre: d.nombre });
+          await sendMail(smtpConfig, { to: d.correo, subject: rendered.subject, html: rendered.html, text: rendered.text });
+          enviados++;
+        } catch (err: any) {
+          console.error(`[SolicitarDesbloqueo] Fallo al enviar a ${enmascararCorreo(d.correo)} (usuario id=${user.id}):`, err?.code, err?.responseCode, err?.message);
+        }
+      }
+      console.log(`[SolicitarDesbloqueo] Aviso enviado por el usuario id=${user.id} a ${enviados} de ${destinatarios.length} administradores.`);
+    } catch (err: any) {
+      console.error(`[SolicitarDesbloqueo] Error al avisar por el usuario id=${user.id}:`, err);
+    } finally {
+      if (enviados === 0) solicitudesDesbloqueoHasta.delete(user.id);
+    }
+  }
+
+  app.post("/api/solicitar-desbloqueo", async (req, res) => {
+    const respuestaGenerica = { message: "Si el usuario existe y está bloqueado, se avisó a su administrador." };
+    try {
+      const identificador = String(req.body?.usuario || "").trim().toLowerCase();
+      if (!identificador) {
+        return res.status(400).json({ error: "Indique su usuario o correo." });
+      }
+
+      if (forgotPasswordIpLimitada(req.ip || "desconocida")) {
+        console.warn(`[SolicitarDesbloqueo] Límite por IP superado (ip=${req.ip}); no se procesa la solicitud.`);
+        return res.json(respuestaGenerica);
+      }
+
+      let user: any;
+      if (dbConnected && pool) {
+        const [rows] = await pool.query(
+          "SELECT * FROM usuarios WHERE LOWER(usuario) = ? OR LOWER(correo) = ?",
+          [identificador, identificador]
+        );
+        user = (rows as any[]).map(row => normalizeRow(row, 'id_usuario'))[0];
+      } else {
+        user = localUsers.find(u => u.usuario.trim().toLowerCase() === identificador || u.correo.trim().toLowerCase() === identificador);
+      }
+
+      if (!user || !usuarioInactivo(user)) {
+        console.warn(`[SolicitarDesbloqueo] ${!user ? "Sin coincidencia de usuario" : `Usuario id=${user.id} activo`} para el identificador "${truncarIdentificador(identificador)}"; no se envía nada.`);
+        return res.json(respuestaGenerica);
+      }
+
+      let esperaMin: number;
+      try {
+        esperaMin = await parametroEntero("desbloqueo_solicitud_espera_min");
+      } catch (err: any) {
+        if (err instanceof ParametroFaltanteError) {
+          console.error(`[SolicitarDesbloqueo] ${err.message} No se avisa por el usuario id=${user.id}.`);
+          return res.json(respuestaGenerica);
+        }
+        throw err;
+      }
+
+      // Espera por usuario: se reserva antes de enviar (dos solicitudes simultáneas no duplican avisos).
+      const ahora = Date.now();
+      limpiarSolicitudesDesbloqueo(ahora);
+      if ((solicitudesDesbloqueoHasta.get(user.id) ?? 0) > ahora) {
+        console.warn(`[SolicitarDesbloqueo] Solicitud repetida del usuario id=${user.id} dentro de la espera; no se envía nada.`);
+        return res.json(respuestaGenerica);
+      }
+      solicitudesDesbloqueoHasta.set(user.id, ahora + esperaMin * 60_000);
+
+      // Se responde de inmediato y el aviso sale en segundo plano.
+      res.json(respuestaGenerica);
+      void avisarSolicitudDesbloqueo(user).catch(err => {
+        console.error("[SolicitarDesbloqueo] Error inesperado en segundo plano:", err);
+        solicitudesDesbloqueoHasta.delete(user.id);
+      });
+    } catch (err: any) {
+      console.error("[SolicitarDesbloqueo] Error:", err);
+      res.status(500).json({ error: "No se pudo procesar la solicitud. Intente de nuevo." });
+    }
+  });
+
   app.get("/api/me", async (req, res) => {
     const session = getSession(req);
     if (!session) return res.status(401).json({ error: "No autenticado." });
 
     const user = await fetchUserById(session.userId);
-    if (!user || user.activo === false) return res.status(401).json({ error: "No autenticado." });
+    if (!user || usuarioInactivo(user)) return res.status(401).json({ error: "No autenticado." });
     const company = await fetchCompanyById(session.idCompania);
 
     res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(session) });
@@ -1855,7 +1998,7 @@ async function startServer() {
       if (!actual) return res.status(400).json({ error: "Indique su contraseña actual." });
 
       const user = await fetchUserById(session.userId);
-      if (!user || user.activo === false) return res.status(401).json({ error: "No autenticado." });
+      if (!user || usuarioInactivo(user)) return res.status(401).json({ error: "No autenticado." });
       // Tolera espacios accidentales al pegar la clave temporal (iPad): tal cual o recortada.
       if (passwordMatchesTolerante(user.contrasena, actual, !!Number((user as any).debeCambiarContrasena ?? 0)) === null) {
         limiteIntentosContrasena.registrarFallo(session.userId);
@@ -1897,25 +2040,32 @@ async function startServer() {
   // SaaS. La clave temporal NUNCA se devuelve ni se registra: solo viaja por correo al correo
   // registrado en la BD. Con BD, el cambio, la bitácora y el envío van en una transacción que solo
   // se confirma si el SMTP aceptó el correo (nadie se queda con una clave que no recibió).
+  // No usa el cupo de "olvidé mi contraseña": el soporte siempre puede ayudar. Solo evita dos
+  // restablecimientos simultáneos del mismo usuario; al tener éxito desbloquea sus límites.
+  // Un usuario bloqueado (inactivo) debe desbloquearse antes (POST /api/saas/usuarios/:id/estado).
+  // Permite usuarios de la empresa de plataforma, salvo el propio administrador.
+  const restableciendoUsuarios = new Set<number>();
   app.post("/api/saas/usuarios/:id/restablecer-contrasena", requireAuth, requireSaasAdmin, async (req, res) => {
-    let idCupo: number | undefined; // usuario con cupo de frecuencia reservado (se libera si algo falla)
-    let completado = false;
+    let idEnCurso: number | undefined; // usuario que ESTA petición añadió al conjunto
     try {
       const idUsuario = Number(req.params.id);
       const idCompania = Number(req.body?.idCompania);
       if (!Number.isInteger(idUsuario) || idUsuario < 1 || !Number.isInteger(idCompania) || idCompania < 1) {
         return res.status(400).json({ error: "Indique un usuario y una empresa válidos." });
       }
-      if (esCompaniaPlataforma(idCompania)) {
-        return res.status(400).json({ error: "Los usuarios de la empresa de plataforma cambian su contraseña desde Mi perfil." });
+      if (idUsuario === sessionOf(req).userId) {
+        return res.status(400).json({ error: "Cambie su propia contraseña desde Mi perfil." });
       }
 
       const user = await fetchUserById(idUsuario);
       if (!user || Number(user.idCompania) !== idCompania) {
         return res.status(404).json({ error: "El usuario no pertenece a la empresa indicada o no existe." });
       }
-      if (user.activo === false || user.activo === 0) {
-        return res.status(400).json({ error: "El usuario está inactivo; actívelo antes de restablecer su contraseña." });
+      if (usuarioInactivo(user)) {
+        return res.status(409).json({
+          error: "El usuario está bloqueado. Desbloquéelo antes de restablecer su contraseña.",
+          codigo: "USUARIO_INACTIVO"
+        });
       }
       if (!user.correo || !String(user.correo).trim()) {
         return res.status(400).json({ error: "El usuario no tiene correo registrado; agréguelo antes de restablecer." });
@@ -1939,13 +2089,12 @@ async function startServer() {
         throw err;
       }
 
-      // Cupo de frecuencia por usuario (el mismo de "olvidé mi contraseña").
-      limpiarForgotPassword(Date.now());
-      if (forgotPasswordUsuarioLimitado(user.id)) {
-        const minutos = Math.ceil(FORGOT_USUARIO_VENTANA_MS / 60_000);
-        return res.status(429).json({ error: `A este usuario ya se le envió una contraseña hace poco. Espere ${minutos} minutos e intente de nuevo.` });
+      // Solo se evita el doble envío simultáneo (sin await entre comprobar y añadir).
+      if (restableciendoUsuarios.has(user.id)) {
+        return res.status(409).json({ error: "Ya se está restableciendo la contraseña de este usuario. Espere un momento." });
       }
-      idCupo = user.id;
+      restableciendoUsuarios.add(user.id);
+      idEnCurso = user.id;
 
       const nuevaContrasena = generarContrasenaTemporal(longitud, politica);
       const hash = hashPassword(nuevaContrasena);
@@ -1982,9 +2131,10 @@ async function startServer() {
       }
       const envio = resultado.envio!;
 
-      completado = true;
       cacheUsuariosVigentes.invalidate(user.id);
+      // Éxito: el usuario queda desbloqueado por completo (intentos fallidos y cupo de "olvidé mi contraseña").
       limiteIntentosContrasena.limpiar(user.id);
+      forgotUsuarioUltimoEnvio.delete(user.id);
       const correoEnmascarado = enmascararCorreo(user.correo);
       console.log(`[RestablecerContrasena] Contraseña temporal enviada: usuario id=${user.id}, idCompania=${idCompania}, admin id=${sessionOf(req).userId}, destinatario=${correoEnmascarado}, messageId=${envio.messageId}`);
       res.json({ ok: true, correo: correoEnmascarado });
@@ -1992,8 +2142,113 @@ async function startServer() {
       console.error("[RestablecerContrasena] Error:", err);
       res.status(500).json({ error: "No se pudo restablecer la contraseña. Intente de nuevo." });
     } finally {
-      // Ante cualquier salida sin éxito se libera el cupo para poder reintentar de inmediato.
-      if (!completado && idCupo !== undefined) forgotUsuarioUltimoEnvio.delete(idCupo);
+      // Solo lo quita quien lo añadió (un 409 por doble envío no debe liberar al otro).
+      if (idEnCurso !== undefined) restableciendoUsuarios.delete(idEnCurso);
+    }
+  });
+
+  // Bloquear / desbloquear a cualquier usuario (también de la empresa de plataforma) desde el panel
+  // SaaS. Con BD todo va en una transacción que serializa por empresa (fila de companias FOR UPDATE)
+  // para respetar maxUsuarios y la regla del último administrador de la plataforma. Bloquear sube
+  // sesionVersion (cierra sus sesiones). No envía correos.
+  app.post("/api/saas/usuarios/:id/estado", requireAuth, requireSaasAdmin, async (req, res) => {
+    try {
+      const idUsuario = Number(req.params.id);
+      const idCompania = Number(req.body?.idCompania);
+      const activoNuevo = req.body?.activo;
+      if (!Number.isInteger(idUsuario) || idUsuario < 1 || !Number.isInteger(idCompania) || idCompania < 1 || typeof activoNuevo !== "boolean") {
+        return res.status(400).json({ error: "Indique un usuario, una empresa y un estado válidos." });
+      }
+      const idAdmin = sessionOf(req).userId;
+      if (idUsuario === idAdmin) {
+        return res.status(400).json({ error: "No puede bloquear su propio usuario." });
+      }
+      const esPlataforma = esCompaniaPlataforma(idCompania);
+      const accion = activoNuevo ? "DESBLOQUEAR_USUARIO" : "BLOQUEAR_USUARIO";
+      let decision: DecisionCambioEstado;
+
+      if (dbConnected && pool) {
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          // Orden fijo (empresa y luego usuario) para evitar bloqueos cruzados.
+          const [companyRows] = await connection.query("SELECT maxUsuarios FROM companias WHERE id_compania = ? FOR UPDATE", [idCompania]);
+          const maxUsuarios = Number((companyRows as any[])[0]?.maxUsuarios ?? 5);
+          const [userRows] = await connection.query("SELECT id_usuario, rol, activo FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [idUsuario, idCompania]);
+          const fila = (userRows as any[])[0];
+          if (!fila) {
+            await connection.rollback();
+            return res.status(404).json({ error: "El usuario no pertenece a la empresa indicada o no existe." });
+          }
+          const [activosRows] = await connection.query("SELECT COUNT(*) as count FROM usuarios WHERE idCompania = ? AND activo = 1", [idCompania]);
+          const [adminsRows] = await connection.query("SELECT COUNT(*) as count FROM usuarios WHERE idCompania = ? AND rol = 'Administrador' AND activo = 1 AND id_usuario <> ?", [idCompania, idUsuario]);
+          decision = decidirCambioEstado({
+            activoActual: !usuarioInactivo(fila),
+            activoNuevo,
+            esPropio: false,
+            esCompaniaPlataforma: esPlataforma,
+            rol: String(fila.rol),
+            activosEnEmpresa: Number((activosRows as any[])[0].count),
+            maxUsuarios,
+            otrosAdminsActivos: Number((adminsRows as any[])[0].count)
+          });
+          if (decision.resultado === "aplicar") {
+            await connection.query(
+              "UPDATE usuarios SET activo = ?, sesionVersion = sesionVersion + ? WHERE id_usuario = ? AND idCompania = ?",
+              [activoNuevo ? 1 : 0, activoNuevo ? 0 : 1, idUsuario, idCompania]
+            );
+            await connection.query(
+              "INSERT INTO bitacora_saas (accion, idUsuarioAdmin, idUsuarioAfectado, idCompaniaAfectada, ip) VALUES (?, ?, ?, ?, ?)",
+              [accion, idAdmin, idUsuario, idCompania, req.ip || null]
+            );
+            await connection.commit();
+          } else {
+            await connection.rollback();
+          }
+        } catch (err) {
+          try { await connection.rollback(); } catch { /* la conexión ya pudo cerrarse */ }
+          throw err;
+        } finally {
+          connection.release();
+        }
+      } else {
+        const existente = localUsers.find(u => u.id === idUsuario && u.idCompania === idCompania);
+        if (!existente) {
+          return res.status(404).json({ error: "El usuario no pertenece a la empresa indicada o no existe." });
+        }
+        decision = decidirCambioEstado({
+          activoActual: !usuarioInactivo(existente),
+          activoNuevo,
+          esPropio: false,
+          esCompaniaPlataforma: esPlataforma,
+          rol: String(existente.rol),
+          activosEnEmpresa: localUsers.filter(u => u.idCompania === idCompania && !usuarioInactivo(u)).length,
+          maxUsuarios: Number(localCompanies.find(c => c.id === idCompania)?.maxUsuarios ?? 5),
+          otrosAdminsActivos: localUsers.filter(u => u.idCompania === idCompania && u.rol === "Administrador" && !usuarioInactivo(u) && u.id !== idUsuario).length
+        });
+        if (decision.resultado === "aplicar") {
+          localUsers = localUsers.map(u => u.id === idUsuario
+            ? { ...u, activo: activoNuevo, sesionVersion: (Number((u as any).sesionVersion) || 0) + (activoNuevo ? 0 : 1) } as any
+            : u);
+        }
+      }
+
+      if (decision.resultado === "limite" || decision.resultado === "ultimo-admin") {
+        return res.status(400).json({ error: decision.error });
+      }
+      if (decision.resultado === "aplicar") {
+        cacheUsuariosVigentes.invalidate(idUsuario);
+        console.log(`[EstadoUsuario] ${accion}: usuario id=${idUsuario}, idCompania=${idCompania}, admin id=${idAdmin}`);
+      }
+      // Desbloquear (también si ya estaba activo) limpia los límites en memoria del usuario.
+      if (activoNuevo) {
+        limiteIntentosContrasena.limpiar(idUsuario);
+        forgotUsuarioUltimoEnvio.delete(idUsuario);
+      }
+      res.json({ ok: true, activo: activoNuevo });
+    } catch (err: any) {
+      console.error("[EstadoUsuario] Error:", err);
+      res.status(500).json({ error: "No se pudo cambiar el estado del usuario. Intente de nuevo." });
     }
   });
 

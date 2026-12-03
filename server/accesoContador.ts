@@ -19,6 +19,7 @@ export const RUTAS_CONTADOR: Array<{ metodo: string; patron: RegExp }> = [
   { metodo: "POST", patron: /^\/api\/me\/contrasena$/ },
   { metodo: "POST", patron: /^\/api\/facturas\/\d+\/reenviar-correo$/ },
   { metodo: "ANY", patron: /^\/api\/(login|forgot-password|public\/.*)$/ },
+  { metodo: "POST", patron: /^\/api\/solicitar-desbloqueo$/ },
 ];
 
 /**

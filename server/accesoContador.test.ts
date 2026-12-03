@@ -43,6 +43,11 @@ describe('decidirAccesoContador', () => {
     expect(decidirAccesoContador('GET', '/api/hacienda/contribuyente/1/extra')).toBe('prohibido');
     expect(decidirAccesoContador('POST', '/api/hacienda-config/3')).toBe('prohibido');
   });
+  it('permite solicitar el desbloqueo solo con POST', () => {
+    expect(decidirAccesoContador('POST', '/api/solicitar-desbloqueo')).toBe('permitido');
+    expect(decidirAccesoContador('POST', '/API/Solicitar-Desbloqueo/')).toBe('permitido');
+    expect(decidirAccesoContador('GET', '/api/solicitar-desbloqueo')).toBe('prohibido');
+  });
   it('rutas fuera de /api no se filtran', () => {
     expect(decidirAccesoContador('GET', '/assets/x.js')).toBe('no-api');
   });

@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Company, User, CompanyPayment } from '../data/mockData';
-import { ShieldCheck, ShieldAlert, ShieldOff, Users, History, X, Plus, Building2, RefreshCw, FileText, CalendarClock, Settings2, KeyRound } from 'lucide-react';
+import { ShieldCheck, ShieldAlert, ShieldOff, Users, History, X, Plus, Building2, RefreshCw, FileText, CalendarClock, Settings2, UserCog } from 'lucide-react';
 import { notify, confirmar } from './ui/Feedback';
 import { useDialog } from '../hooks/useDialog';
 import { Badge, type BadgeTone, Button, Card, CardHeader, EmptyState, Field, IconButton, Input, ResponsiveModal, SegmentedControl } from './ui';
 import IntegracionErpCard, { apiJson, type ConfigIntegracionErp } from './IntegracionErpCard';
-import RestablecerContrasenaModal from './RestablecerContrasenaModal';
+import GestionUsuariosModal from './GestionUsuariosModal';
 
 interface SaasAdminPanelProps {
   companies: Company[];
+  /** Todas las empresas, incluida la de plataforma (solo para gestionar usuarios). */
+  todasLasEmpresas: Company[];
   users: User[];
+  /** Usuario con la sesión abierta. */
+  currentUserId: number;
   payments: CompanyPayment[];
   onUpdateEstadoSaas: (companyId: number, estadoSaas: Company['estadoSaas']) => void;
   onUpdateMaxUsuarios: (companyId: number, maxUsuarios: number) => void;
@@ -17,6 +21,8 @@ interface SaasAdminPanelProps {
   onAddPayment: (payment: Omit<CompanyPayment, 'id'> & { montoMensual?: number | null; proximoVencimiento?: string | null }) => void;
   /** Fila de la empresa actualizada por el servidor (suscripción y estado del ERP). */
   onCompanyUpdated: (company: Company) => void;
+  /** Un usuario se bloqueó o desbloqueó. */
+  onUsuarioActualizado: (userId: number, cambios: { activo: boolean }) => void;
 }
 
 const ESTADO_TONE: Record<Company['estadoSaas'], BadgeTone> = {
@@ -78,13 +84,16 @@ function toneHacienda(estado: string | null): BadgeTone {
 
 export default function SaasAdminPanel({
   companies,
+  todasLasEmpresas,
   users,
+  currentUserId,
   payments,
   onUpdateEstadoSaas,
   onUpdateMaxUsuarios,
   onLoadPayments,
   onAddPayment,
-  onCompanyUpdated
+  onCompanyUpdated,
+  onUsuarioActualizado
 }: SaasAdminPanelProps) {
   const [editingLimitId, setEditingLimitId] = useState<number | null>(null);
   const [limitDraft, setLimitDraft] = useState(5);
@@ -118,7 +127,7 @@ export default function SaasAdminPanel({
   const [meses, setMeses] = useState('1');
   const [facturando, setFacturando] = useState(false);
 
-  // Restablecer contraseña de un usuario de una empresa cliente
+  // Gestión de usuarios (bloquear/desbloquear y restablecer contraseña) de una empresa
   const [restablecerAbierto, setRestablecerAbierto] = useState(false);
   const [restablecerEmpresaId, setRestablecerEmpresaId] = useState<number | null>(null);
   const abrirRestablecer = (empresaId: number | null) => {
@@ -340,7 +349,7 @@ export default function SaasAdminPanel({
         )}
         {iconoErp('Ver estado de cuenta', <FileText className="w-4 h-4" aria-hidden="true" />, () => openEstadoCuenta(company), !erpConfigurado || !company.erpSincronizadoEn)}
         {iconoErp('Facturar meses por adelantado', <CalendarClock className="w-4 h-4" aria-hidden="true" />, () => openAdelantado(company), !erpConfigurado || !(Number(company.montoMensual) > 0))}
-        {iconoErp('Restablecer contraseña de un usuario', <KeyRound className="w-4 h-4" aria-hidden="true" />, () => abrirRestablecer(company.id))}
+        {iconoErp('Usuarios: bloquear, desbloquear y contraseñas', <UserCog className="w-4 h-4" aria-hidden="true" />, () => abrirRestablecer(company.id))}
         {iconoErp('Historial de pagos manuales', <History className="w-4 h-4" aria-hidden="true" />, () => openPayments(company))}
       </div>
     );
@@ -389,11 +398,9 @@ export default function SaasAdminPanel({
           }
           description="Aprobación, suspensión, límite de usuarios y suscripción por empresa. Las facturas de la suscripción las emite el ERP."
           actions={
-            companies.length > 0 ? (
-              <Button variant="outline" onClick={() => abrirRestablecer(null)} icon={<KeyRound className="w-4 h-4" aria-hidden="true" />}>
-                Restablecer contraseña
-              </Button>
-            ) : undefined
+            <Button variant="outline" onClick={() => abrirRestablecer(null)} icon={<Users className="w-4 h-4" aria-hidden="true" />}>
+              Gestionar usuarios
+            </Button>
           }
         />
 
@@ -467,12 +474,14 @@ export default function SaasAdminPanel({
           </>
         )}
 
-        <RestablecerContrasenaModal
+        <GestionUsuariosModal
           open={restablecerAbierto}
           onClose={() => setRestablecerAbierto(false)}
-          companies={companies}
+          companies={todasLasEmpresas}
           users={users}
+          currentUserId={currentUserId}
           empresaInicialId={restablecerEmpresaId}
+          onUsuarioActualizado={onUsuarioActualizado}
         />
 
         {/* Suscripción: moneda, cuota y día de facturación (solo SaaS admin) */}

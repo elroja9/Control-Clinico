@@ -10,6 +10,7 @@ const RUTAS_PERMITIDAS: Array<{ metodo: string; patron: RegExp }> = [
   { metodo: "POST", patron: /^\/api\/logout$/ },
   { metodo: "POST", patron: /^\/api\/login$/ },
   { metodo: "POST", patron: /^\/api\/forgot-password$/ },
+  { metodo: "POST", patron: /^\/api\/solicitar-desbloqueo$/ },
   { metodo: "GET", patron: /^\/api\/db-status$/ },
   // Cualquier método; sin segmentos "." ni ".." para que /api/public/../users no se cuele.
   { metodo: "ANY", patron: /^\/api\/public\/(?!(?:.*\/)?\.\.?(?:\/|$)).*$/ },

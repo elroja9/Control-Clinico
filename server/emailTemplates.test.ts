@@ -4,6 +4,7 @@ import {
   renderCitaEmail,
   renderCitaEmailProfesional,
   renderPasswordResetEmail,
+  renderSolicitudDesbloqueoEmail,
   renderEmailPreviews,
   renderAvisoSuspensionMoraEmail
 } from './emailTemplates';
@@ -194,6 +195,40 @@ describe('renderPasswordResetEmail', () => {
     expect(r.html).not.toContain('Recibimos una solicitud');
     expect(r.html).toContain('crear una contraseña propia');
     expect(r.text).toContain('Contraseña Temporal: Abc23456');
+  });
+});
+
+describe('renderSolicitudDesbloqueoEmail', () => {
+  const usuario = { ...defaultUsers[0], nombre: 'Ana <b>Pérez</b>', usuario: 'ana"x', correo: 'ana@x.com' };
+
+  it('indica quién solicita, que no se desbloqueó y cómo hacerlo, escapando el HTML', () => {
+    const r = renderSolicitudDesbloqueoEmail({ company: clinica, user: usuario, destinatarioNombre: 'Luis <i>' });
+    expect(r.subject).toContain('Solicitud de desbloqueo');
+    expect(r.html).toContain('Ana &lt;b&gt;Pérez&lt;/b&gt;');
+    expect(r.html).not.toContain('<b>Pérez</b>');
+    expect(r.html).toContain('ana&quot;x');
+    expect(r.html).toContain('Luis &lt;i&gt;');
+    expect(r.html).toContain('ana@x.com');
+    expect(r.html).toContain('NO lo ha desbloqueado');
+    expect(r.html).toContain('Usuarios y colaboradores');
+    expect(r.html).toContain('Gestionar usuarios');
+    expect(r.html).toContain('ignore este correo');
+  });
+
+  it('no incluye contraseñas ni enlaces', () => {
+    const r = renderSolicitudDesbloqueoEmail({ company: clinica, user: usuario });
+    expect(r.html).not.toMatch(/contraseña temporal/i);
+    expect(r.html).not.toMatch(/restablec|enlace/i);
+    expect(r.text).not.toMatch(/https?:\/\//i);
+  });
+
+  it('el texto plano trae los datos sin escapar y el aviso de correo automático', () => {
+    const r = renderSolicitudDesbloqueoEmail({ company: clinica, user: usuario });
+    expect(r.text).toContain('Nombre: Ana <b>Pérez</b>');
+    expect(r.text).toContain('Usuario: ana"x');
+    expect(r.text).toContain('NO lo ha desbloqueado');
+    expect(r.text).toContain('Este es un correo automático');
+    expect(r.html).toContain('Estimado(a) administrador(a),');
   });
 });
 

@@ -889,6 +889,39 @@ export function renderPasswordResetEmail(params: {
   return { subject, html: emailShell(company, title, bodyHtml, "Su contraseña temporal está lista; al iniciar sesión deberá crear una propia"), text };
 }
 
+/**
+ * Aviso a un administrador de que un usuario bloqueado pidió que lo desbloqueen. El sistema NO lo
+ * desbloquea; el correo no lleva enlaces ni contraseñas.
+ */
+export function renderSolicitudDesbloqueoEmail(params: {
+  company: Company;
+  user: User;
+  destinatarioNombre?: string;
+}): RenderedEmail {
+  const { company, user, destinatarioNombre } = params;
+  const title = "Solicitud de desbloqueo de usuario";
+  const subject = `${title} - ${company.nombreComercial}`;
+  const saludo = destinatarioNombre ? `Estimado(a) ${destinatarioNombre},` : "Estimado(a) administrador(a),";
+  const intro = "Un usuario bloqueado solicitó que se revise su acceso. El sistema NO lo ha desbloqueado: usted decide si corresponde.";
+  const como = "Para desbloquearlo: en Personalizar Clínica → Usuarios y colaboradores, o en Administración SaaS → Gestionar usuarios.";
+  const verificar = "Verifique primero la identidad de quien lo solicita. Si no corresponde, ignore este correo.";
+
+  const bodyHtml = `
+    ${parrafo(escapeHtml(saludo))}
+    ${parrafo(escapeHtml(intro))}
+    ${infoCard("Nombre", escapeHtml(user.nombre))}
+    ${infoCard("Usuario", escapeHtml(user.usuario))}
+    ${infoCard("Correo", escapeHtml(user.correo))}
+    ${infoCard("Empresa", escapeHtml(company.nombreComercial))}
+    ${parrafo(escapeHtml(como))}
+    ${parrafo(escapeHtml(verificar))}
+    ${firma(company.nombreComercial)}
+  `;
+  const text = `${title}\n\n${saludo}\n${intro}\n\nNombre: ${user.nombre}\nUsuario: ${user.usuario}\nCorreo: ${user.correo}\nEmpresa: ${company.nombreComercial}\n\n${como}\n${verificar}\n\n${company.nombreComercial}\n\nEste es un correo automático.`;
+
+  return { subject, html: emailShell(company, title, bodyHtml, "Un usuario bloqueado solicita que lo desbloqueen"), text };
+}
+
 // ---------------------------------------------------------------------------
 // Vistas previas con datos ficticios (revisión visual; no se usa en el envío)
 // ---------------------------------------------------------------------------

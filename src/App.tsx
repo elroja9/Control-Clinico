@@ -2400,13 +2400,16 @@ export default function App() {
               <SaasAdminPanel
                 // El SaaS admin pertenece a la empresa de plataforma: se excluye su propia empresa.
                 companies={companies.filter(c => c.id !== currentUser.idCompania)}
+                todasLasEmpresas={companies}
                 users={users}
+                currentUserId={currentUser.id}
                 payments={companyPayments}
                 onUpdateEstadoSaas={handleUpdateEstadoSaas}
                 onUpdateMaxUsuarios={handleUpdateMaxUsuarios}
                 onLoadPayments={handleLoadPayments}
                 onAddPayment={handleAddPayment}
                 onCompanyUpdated={(updated) => setCompanies(prev => prev.map(c => c.id === updated.id ? { ...c, ...updated } : c))}
+                onUsuarioActualizado={(userId, cambios) => setUsers(prev => prev.map(u => u.id === userId ? { ...u, ...cambios } : u))}
               />
             )}
             {activeTab === 'saas-admin' && esSaasAdmin && <ParametrosRentaManager />}
