@@ -21,6 +21,8 @@ export interface PayloadCrearFactura {
   idCita: number | null;
   idConsulta: number | null;
   idPaciente: number;
+  /** Caso legal al que se liga el comprobante (opcional). */
+  idCaso?: number | null;
   condicionVenta: string;
   medioPago: string;
   mediosPago?: Array<{ tipo: string; monto: number }>;
@@ -40,6 +42,9 @@ interface FacturarModalProps {
   idPaciente: number;
   idCita: number | null;
   idConsulta?: number | null;
+  idCaso?: number | null;
+  /** Línea extra bajo el nombre del cliente (ej: caso al que se liga la factura). */
+  encabezadoExtra?: React.ReactNode;
   nombrePaciente: string;
   // Identificación y correo del paciente: solo para avisar si saldrá Tiquete (el servidor decide).
   paciente?: { tipoIdentificacion?: string | null; identificacion?: string | null; correoElectronico?: string | null; codigoActividad?: string | null } | null;
@@ -83,6 +88,8 @@ export default function FacturarModal({
   idPaciente,
   idCita,
   idConsulta,
+  idCaso,
+  encabezadoExtra,
   nombrePaciente,
   paciente,
   servicios,
@@ -287,6 +294,7 @@ export default function FacturarModal({
         idCita,
         idConsulta: idConsulta ?? null,
         idPaciente,
+        ...(idCaso ? { idCaso } : {}),
         condicionVenta: condicion,
         medioPago: pagosEfectivos[0]?.tipo || '01',
         ...(condicion !== '02' && pagos.length > 1 ? { mediosPago: pagosEfectivos } : {}),
@@ -304,7 +312,7 @@ export default function FacturarModal({
       if (factura.estado === 'ENVIADA' || factura.estado === 'PENDIENTE') {
         setTimeout(() => {
           onVerificarEstadoFactura(factura.id)
-            .then(actualizada => setResultado(prev => (prev && prev.id === actualizada.id ? actualizada : prev)))
+            .then(actualizada => setResultado(prev => (prev && prev.id === actualizada.id ? { ...actualizada, ...((prev as any).advertencias ? { advertencias: (prev as any).advertencias } : {}) } : prev)))
             .catch(() => {});
         }, 8000);
       }
@@ -316,6 +324,9 @@ export default function FacturarModal({
   };
 
   const etiqueta = 'block text-fg text-xs font-semibold mb-1.5';
+  // Una línea válida de ₡0 cuenta; solo se bloquea si no hay ninguna línea elegida.
+  const sinLineas = lineasActivas.length === 0 && lineasVariables.length === 0;
+  const advertencias =((resultado as (Factura & { advertencias?: string[] }) | null)?.advertencias ?? []).filter(Boolean);
 
   return (
     <ResponsiveModal
@@ -330,9 +341,10 @@ export default function FacturarModal({
         <Button variant="secondary" fullWidth onClick={onClose}>Cerrar</Button>
       ) : (
         <>
+          {sinLineas && <p role="status" className="w-full text-xs text-fg-muted sm:mr-auto sm:w-auto sm:self-center">Agregue al menos un servicio.</p>}
           <Button variant="secondary" onClick={onClose} disabled={enviando}>Cancelar</Button>
           <Button
-            disabled={enviando || faltaActividad}
+            disabled={enviando || faltaActividad || sinLineas}
             onClick={handleEmitir}
             icon={enviando ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <Check className="w-4 h-4" aria-hidden="true" />}
           >
@@ -370,12 +382,22 @@ export default function FacturarModal({
             {resultado.receptorEsTercero && <p>Facturado a: {resultado.receptorNombre}</p>}
             {resultado.estado === 'PENDIENTE' && <p className="text-xs">El comprobante quedó guardado y firmado; el sistema lo seguirá enviando a Hacienda automáticamente.</p>}
             {resultado.mensajeError && <p className="mt-1 break-words">{resultado.mensajeError}</p>}
+            {/* Avisos del servidor que conviene corregir antes de facturar en producción */}
+            {advertencias.length > 0 && (
+              <div className="mt-2 pt-2 border-t border-current/20 text-xs text-fg">
+                <p className="font-semibold">Antes de pasar a producción corrija:</p>
+                <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                  {advertencias.map((a, i) => <li key={i} className="break-words">{a}</li>)}
+                </ul>
+              </div>
+            )}
           </div>
         ) : (
           <>
             <p className="text-sm text-fg-muted">
               {etiquetaPersona}: <span className="font-semibold text-fg">{nombrePaciente}</span>
             </p>
+            {encabezadoExtra}
 
             {/* Receptor del comprobante */}
             <div className="space-y-3">
@@ -541,7 +563,11 @@ export default function FacturarModal({
                               <Input id={`facturar-var-monto-${s.id}`} type="number" min="0" step="0.01" inputMode="decimal" autoFocus
                                 value={abierta.monto} placeholder="ej: 7000"
                                 onChange={(e: any) => setNuevaVariable({ ...abierta, monto: e.target.value })}
-                                className="tabular-nums" />
+                                className="tabular-nums" aria-describedby={`facturar-var-ayuda-${s.id}`} />
+                              <p id={`facturar-var-ayuda-${s.id}`} className="text-xs text-fg-muted mt-1.5 tabular-nums">
+                                El sistema suma el IVA ({s.porcentajeIva ?? ivaPorDefecto} %) al facturar.
+                                {desgloseNuevo && <> Total con IVA: <span className="font-semibold text-fg">{colones(desgloseNuevo.total)}</span></>}
+                              </p>
                             </div>
                             <div>
                               <label htmlFor={`facturar-var-detalle-${s.id}`} className={etiqueta}>Detalle (opcional)</label>
@@ -552,7 +578,7 @@ export default function FacturarModal({
                             <p aria-live="polite" className={`text-xs tabular-nums ${desgloseNuevo ? 'text-fg-muted' : 'text-danger'}`}>
                               {desgloseNuevo
                                 ? `Base ${colones(desgloseNuevo.base)} · IVA ${desgloseNuevo.pct}% ${colones(desgloseNuevo.iva)} · Total ${colones(desgloseNuevo.total)}`
-                                : abierta.monto.trim() === '' ? 'Digite el monto final que paga el cliente.' : 'Digite un monto mayor a 0 con máximo 2 decimales.'}
+                                : abierta.monto.trim() === '' ? 'Digite el monto sin IVA.' : 'Digite un monto mayor a 0 con máximo 2 decimales.'}
                             </p>
                             <div className="flex items-center justify-end gap-2">
                               <Button variant="secondary" className="min-h-11" onClick={() => setNuevaVariable(null)}>Cancelar</Button>

@@ -52,6 +52,8 @@ export interface Company {
   logoUrl: string;
   actividadEconomica: string;
   perfilCompania: PerfilCompania;
+  // Términos con que la interfaz nombra a la empresa y a sus clientes según el perfil (perfiles_compania); solo lectura.
+  terminos?: { empresa: string | null; persona: string | null; personas: string | null } | null;
   estadoSaas: 'PENDIENTE' | 'ACTIVA' | 'SUSPENDIDA';
   maxUsuarios: number;
   montoMensual: number | null;
@@ -151,6 +153,7 @@ export interface Cita {
   idUsuarioNutricionista: number; // Profesional a cargo
   idConsulta?: number | null; // Se llena cuando se inicia la consulta
   idServicio?: number | null; // Servicio del catálogo elegido; su duracionMinutos define duracionMinutos de la cita
+  idCaso?: number | null; // Perfil Legal: caso al que pertenece la cita
   fechaHora: string; // Formato "YYYY-MM-DDTHH:MM"
   duracionMinutos: number;
   estadoCita: 'PROGRAMADA' | 'CONFIRMADA' | 'CANCELADA' | 'COMPLETADA' | 'NO_ASISTIO';
@@ -257,7 +260,62 @@ export interface CasoLegal {
   ultimoRecordatorioEn: string | null;
   notas: string;
   creadoEn: string;
+  juzgado: string;
+  contraparte: string;
+  honorariosPactados: number | null;
+  modalidadHonorarios: string | null; // código en modalidades_honorarios; null = como monto pactado
+  honorariosIncluyenIva: boolean; // true = el monto pactado incluye IVA
   documentos: DocumentoCaso[];
+  actuaciones: ActuacionCaso[];
+  resumen: ResumenFinancieroCaso;
+}
+
+// Forma de cobrar los honorarios de un caso (catálogo en BD). calculo: MONTO = monto pactado; CONSULTA = se
+// cobra cada consulta (el monto es la tarifa por consulta); SIN_COBRO = ad honorem.
+export interface ModalidadHonorarios {
+  codigo: string;
+  nombre: string;
+  descripcion: string;
+  calculo: 'MONTO' | 'CONSULTA' | 'SIN_COBRO';
+  orden: number;
+  activo: boolean;
+}
+
+// Respaldo del modo sin BD (con BD el catálogo vive en la tabla modalidades_honorarios).
+export const defaultModalidadesHonorarios: ModalidadHonorarios[] = [
+  { codigo: 'MONTO_FIJO', nombre: 'Monto pactado', descripcion: 'Se pacta un monto total por el caso.', calculo: 'MONTO', orden: 1, activo: true },
+  { codigo: 'CONSULTORIA', nombre: 'Por consultoría', descripcion: 'Se cobra cada consulta; el monto es la tarifa por consulta.', calculo: 'CONSULTA', orden: 2, activo: true },
+  { codigo: 'AD_HONOREM', nombre: 'Ad honorem', descripcion: 'Sin cobro de honorarios.', calculo: 'SIN_COBRO', orden: 3, activo: true }
+];
+
+// Movimiento del expediente: actuación realizada, audiencia o plazo con vencimiento. `fecha` es el día
+// (YYYY-MM-DD) de la actuación o el del vencimiento del plazo / la audiencia.
+export interface ActuacionCaso {
+  id: number;
+  idCaso: number;
+  tipo: 'ACTUACION' | 'AUDIENCIA' | 'PLAZO';
+  fecha: string;
+  hora: string | null;
+  descripcion: string;
+  cumplida: boolean;
+  creadoEn: string;
+}
+
+// Lo facturado y cobrado de un caso; se calcula en el servidor a partir de los comprobantes ligados.
+export interface ResumenFinancieroCaso {
+  pactado: number | null;
+  facturado: number;
+  cobrado: number;
+  porCobrar: number;
+  facturadoPrueba: number; // comprobantes SIMULADA (de prueba, nunca enviados a Hacienda): no suman a lo facturado real
+  facturadoSinIva: number; // lo facturado real con la venta neta sin IVA (misma regla de notas y ANULADA)
+  modalidad: string | null; // código de la modalidad de honorarios del caso (null = sin modalidad, como monto)
+  nombreModalidad: string | null; // nombre de la modalidad (también si ya está inactiva); null si no hay modalidad o no se conoce
+  calculo: 'MONTO' | 'CONSULTA' | 'SIN_COBRO'; // cómo se calcula el cobro; MONTO si no hay modalidad o falta el catálogo
+  porFacturar: number | null; // MONTO: pactado − facturado (≥ 0); CONSULTA, SIN_COBRO o sin pactado: null
+  facturadoDeMas: number | null; // MONTO: lo facturado por encima de lo pactado (≥ 0); si no aplica, null
+  consultasPorFacturar: number | null; // CONSULTA: citas COMPLETADA del caso sin factura vigente; si no aplica, null
+  facturas: Array<{ id: number; consecutivo: string; tipoDocumento: string; fechaEmision: string; total: number; estado: string; saldoPendiente: number | null }>;
 }
 
 export interface Consultation {
@@ -937,6 +995,7 @@ export interface Factura {
   idCompania: number;
   idCita: number | null;
   idConsulta: number | null; // solo en Facturas (no en NC/ND) — impide refacturar la misma consulta (UNIQUE en BD)
+  idCaso?: number | null; // Perfil Legal: caso al que pertenece el comprobante (las notas heredan el de su factura)
   idPaciente: number;
   clave: string; // 50 dígitos
   consecutivo: string; // 20 dígitos
@@ -980,6 +1039,8 @@ export interface Factura {
   correoError?: string | null;
   // Solo en la respuesta de emitir una Nota que quedó en cola de envío.
   aviso?: string;
+  // Solo en la respuesta de emitir un comprobante de prueba: datos del emisor que faltan y que bloquearían un envío real.
+  advertencias?: string[];
 }
 
 // Tercero guardado al que un paciente pide facturar (p. ej. la empresa donde trabaja).
@@ -1066,6 +1127,7 @@ export interface SaldoFavorCliente {
   creadoEn: string;
   creadoPor: string | null;
   // Que agrega GET /api/saldos-favor
+  fechaCreacion?: string; // día de creadoEn en Costa Rica (YYYY-MM-DD); creadoEn es un instante UTC
   clienteNombre?: string | null;
   consecutivoOrigen?: string | null;
   movimientos: MovimientoSaldoFavor[];

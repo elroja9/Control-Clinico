@@ -56,7 +56,8 @@ import { crearCacheCabys, verificarCabysConCache, type ResultadoCabys } from "./
 import { calcularProximoIntento, decidirAccionCola, clasificarRespuestaEnvio, estadoTrasConsultaCola, estadoSinRespuesta, bloqueoMinimoSeg, correoReclamable, type ParametrosCola } from "./server/haciendaCola";
 import { cabys as buscarCabysHacienda, contribuyente as consultarContribuyente, tipoCambio as consultarTipoCambio, exoneracion as consultarExoneracion, HaciendaPublicaError, type TipoCambio } from "./server/haciendaPublica";
 import { fechaCR, fechaHoraCR, sumarDiasCR } from "./src/utils/fechaCR";
-import { errorIdentificacion, soloDigitosIdentificacion } from "./src/utils/identificacion";
+import { errorIdentificacion, esTipoIdentificacion, soloDigitosIdentificacion, normalizarIdentificacion, identificacionParaGuardar } from "./src/utils/identificacion";
+import { terminoPersona } from "./src/utils/terminoPersona";
 import { normalizarCodigoActividad } from "./src/utils/codigoActividad";
 import { errorDatosFiscalesAlta } from "./src/utils/datosFiscales";
 import { ivaEfectivo, precioConIva } from "./src/utils/precios";
@@ -64,6 +65,7 @@ import { normalizarWhatsapp, normalizarMensajeWhatsapp, WhatsappInvalidoError } 
 import { normalizarModalidad, servicioCompatible } from "./src/utils/modalidad";
 import { esReservasEnLinea, normalizarReservasEnLinea, aceptaReservaEnLinea } from "./src/utils/reservasEnLinea";
 import { serviciosDefectoParaPerfil } from "./server/serviciosDefecto";
+import { calcularResumenCaso, contarConsultasPorFacturar, type CalculoHonorarios, type ComprobanteCaso, type CuentaCobrarCaso } from "./server/resumenCaso";
 import { parsearFacturaProveedorXML } from "./server/xmlProveedorParser";
 import type { CompaniaSmtpConfig } from "./src/data/mockData";
 import { sendMail, createTransportFromConfig } from "./server/mailer";
@@ -87,7 +89,7 @@ import { saldoFavorPorAnulacion, aplicarCreditoACuenta, estadoSaldoFavor, puedeR
 import { fijarUsuarioAuditoria, llamarProcedimiento, primeraFila, errorDeProcedimiento, cuerpoDeError, mensajeDePeriodoCerrado, mensajeProcedimientosFaltantes, leerVersionEsperada, consultarEstadoProcedimientos } from "./server/procedimientos";
 import type { EstadoProcedimientos } from "./server/procedimientos";
 import type { ConfigImap, AvanceCarpeta } from "./server/correoProveedores";
-import type { CategoriaActivo, Company, Patient, Cita, Consultation, CalendarBlock, CompanyPayment, HorarioAtencion, HorarioDomicilio, DiaSemana, Servicio, Factura, CuentaCobrar, PagoCuentaCobrar, SaldoFavorCliente, MovimientoSaldoFavor, Proveedor, CuentaPagar, PagoCuentaPagar, NotaCreditoProveedor, ReporteD104, ReporteD101, GastosManualesAnuales, PorcentajeDieta, PlantillaDieta, CasoLegal, DocumentoCaso, NotificationLog, CompaniaImapConfig } from "./src/data/mockData";
+import type { CategoriaActivo, Company, Patient, Cita, Consultation, CalendarBlock, CompanyPayment, HorarioAtencion, HorarioDomicilio, DiaSemana, Servicio, Factura, CuentaCobrar, PagoCuentaCobrar, SaldoFavorCliente, MovimientoSaldoFavor, Proveedor, CuentaPagar, PagoCuentaPagar, NotaCreditoProveedor, ReporteD104, ReporteD101, GastosManualesAnuales, PorcentajeDieta, PlantillaDieta, CasoLegal, ModalidadHonorarios, DocumentoCaso, ActuacionCaso, NotificationLog, CompaniaImapConfig } from "./src/data/mockData";
 import { DEFAULT_HORARIO_ATENCION } from "./src/data/mockData";
 import { createServer as createViteServer } from "vite";
 import {
@@ -103,7 +105,8 @@ import {
   defaultServicios,
   defaultFacturas,
   defaultPorcentajesDieta,
-  defaultPlantillasDieta
+  defaultPlantillasDieta,
+  defaultModalidadesHonorarios
 } from "./src/data/mockData";
 import { COSTA_RICA_PROVINCIAS } from "./src/data/costaRicaLocations";
 
@@ -150,8 +153,9 @@ let localGastosManuales: LocalGastosManuales[] = [];
 interface LocalCierreFiscal { id: number; idCompania: number; tipo: "D104" | "D101"; periodo: string; datos: ReporteD104 | ReporteD101; creadoPor: string | null; creadoEn: string; }
 let localCierresFiscales: LocalCierreFiscal[] = [];
 let localParametrosRenta: ParametrosRenta[] = [];
-let localCasos: Omit<CasoLegal, "documentos">[] = [];
+let localCasos: Omit<CasoLegal, "documentos" | "actuaciones" | "resumen">[] = [];
 let localDocumentosCaso: DocumentoCaso[] = [];
+let localActuacionesCaso: ActuacionCaso[] = [];
 
 interface LocalHaciendaConfig {
   idCompania: number;
@@ -489,6 +493,16 @@ function camposVaciosDelPaciente(existente: any, enviado: any): Record<string, a
 }
 
 // Un paciente nuevo sí necesita todos sus datos de contacto (uno existente no los envía).
+/**
+ * Identificación normalizada del paciente de una reserva pública, para buscarlo. Si queda vacía (p. ej. «-» o
+ * espacios) lanza el mismo 400 de datos faltantes: nunca se busca, para no ligar la reserva a un paciente sin cédula.
+ */
+function identificacionPublicaNormalizada(pac: any): string {
+  const normalizada = normalizarIdentificacion(typeof pac?.identificacion === "string" ? pac.identificacion : "");
+  if (!normalizada) throw new CitaError(400, "Faltan datos del paciente: nombre, correo, teléfono y fecha de nacimiento son obligatorios.");
+  return normalizada;
+}
+
 function validarDatosPacienteNuevo(pac: any): void {
   for (const campo of ["identificacion", "nombreCompleto", "correoElectronico", "telefono", "tipoIdentificacion", "fechaNacimiento"]) {
     if (typeof pac?.[campo] !== "string" || pac[campo].trim() === "") {
@@ -1257,6 +1271,47 @@ async function startServer() {
     return localUsers.find(u => u.id === id);
   }
 
+  /** Columna `identificacion` normalizada igual que normalizarIdentificacion (sin guiones ni espacios, mayúsculas). */
+  const SQL_IDENTIFICACION_NORMALIZADA = "UPPER(REPLACE(REPLACE(identificacion, '-', ''), ' ', ''))";
+
+  /** Modo sin BD: paciente de la empresa por identificación ya normalizada; prefiere el activo y el id menor. */
+  function localPatientPorIdentificacion(idCompania: number, identificacionNormalizada: string): Patient | undefined {
+    return localPatients
+      .filter(p => p.idCompania === idCompania && normalizarIdentificacion(p.identificacion) === identificacionNormalizada)
+      .sort((a, b) => (Number(b.activo !== false) - Number(a.activo !== false)) || a.id - b.id)[0];
+  }
+
+  /** Perfil de la empresa (Fisioterapia, Nutrición, Ambas, Spa, Legal), para textos que dependen de él. */
+  async function perfilDeEmpresa(idCompania: number): Promise<string | undefined> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT perfilCompania FROM companias WHERE id_compania = ?", [idCompania]);
+      return (rows as any[])[0]?.perfilCompania ?? undefined;
+    }
+    return localCompanies.find(c => c.id === idCompania)?.perfilCompania;
+  }
+
+  /** Términos de una fila de perfiles_compania; solo el perfil Legal los tiene (y completos), si no null. */
+  function terminosDeFila(perfil: string, fila: any): Company["terminos"] {
+    if (perfil !== "Legal" || !fila) return null;
+    if (fila.terminoEmpresa == null || fila.terminoPersona == null || fila.terminoPersonas == null) return null;
+    return { empresa: fila.terminoEmpresa, persona: fila.terminoPersona, personas: fila.terminoPersonas };
+  }
+
+  /**
+   * Términos con que la interfaz nombra a la empresa y a sus clientes (perfiles_compania), solo para Legal.
+   * Si la tabla o las columnas aún no existen (migración sin aplicar) o no hay fila, devuelve null: nunca
+   * debe romper el login ni la carga de la empresa.
+   */
+  async function terminosDePerfil(perfil: string | null | undefined): Promise<Company["terminos"]> {
+    if (!(dbConnected && pool) || perfil !== "Legal") return null;
+    try {
+      const [rows] = await pool.query("SELECT terminoEmpresa, terminoPersona, terminoPersonas FROM perfiles_compania WHERE perfil = ?", [perfil]);
+      return terminosDeFila(perfil, (rows as any[])[0]);
+    } catch {
+      return null;
+    }
+  }
+
   async function fetchCompanyById(id: number): Promise<Company | undefined> {
     if (dbConnected && pool) {
       const [rows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [id]);
@@ -1264,6 +1319,8 @@ async function startServer() {
       if (company) {
         company.horarioAtencion = await fetchHorarioAtencionCompania(company.id);
         company.horarioDomicilio = await fetchHorarioDomicilioCompania(company.id);
+        const terminos = await terminosDePerfil(company.perfilCompania);
+        if (terminos) company.terminos = terminos; // solo Legal: los demás perfiles no llevan el campo
       }
       return company;
     }
@@ -2275,6 +2332,8 @@ async function startServer() {
         await Promise.all(companias.map(async c => {
           c.horarioAtencion = await fetchHorarioAtencionCompania(c.id);
           c.horarioDomicilio = await fetchHorarioDomicilioCompania(c.id);
+          const terminos = await terminosDePerfil(c.perfilCompania);
+          if (terminos) c.terminos = terminos; // solo Legal
         }));
         res.json(companias);
       } else {
@@ -2307,6 +2366,23 @@ async function startServer() {
         c.identificacion = soloDigitosIdentificacion(c.identificacion);
         c.razonSocial = String(c.razonSocial).trim();
         c.correoEmisor = String(c.correoEmisor).trim();
+        // Los valores iniciales de cada perfil (IVA, actividad, logo, confirmación de citas) viven en la BD.
+        if (dbConnected && pool) {
+          const [perfilRows] = await pool.query("SELECT * FROM perfiles_compania WHERE perfil = ?", [c.perfilCompania]);
+          const perfil = (perfilRows as any[])[0];
+          if (!perfil) {
+            return res.status(503).json({ error: `Falta configurar el perfil de empresa "${c.perfilCompania}" en la base de datos (perfiles_compania).` });
+          }
+          c.ivaPorDefecto = Number(perfil.ivaPorDefecto);
+          if (!String(c.actividadEconomica ?? "").trim()) c.actividadEconomica = perfil.actividadEconomica ?? "";
+          else {
+            // Actividad elegida por la persona: si su código tiene IVA en actividades_iva, ese manda sobre el del perfil.
+            const [ivaActividad] = await ivaSugeridoPorActividad([String(c.actividadEconomica).trim()]);
+            if (ivaActividad != null) c.ivaPorDefecto = ivaActividad;
+          }
+          c.logoUrl = perfil.logoUrl ?? c.logoUrl ?? "";
+          c.requiereConfirmacionCitas = !!perfil.requiereConfirmacionCitas;
+        }
       }
 
       // Campos comerciales del SaaS (estado, límite de usuarios, cuota y vencimiento): solo los fija el
@@ -2363,6 +2439,24 @@ async function startServer() {
         if (c.id) {
           const [exists] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [c.id]);
           if ((exists as any).length > 0) {
+            // Tipo e identificación: undefined = se conserva lo guardado; si cambian se validan y se guardan solo
+            // con dígitos; si no cambian se deja el valor guardado tal cual, aunque sea antiguo o con otro formato.
+            {
+              const guardado = (exists as any[])[0];
+              const tipoEnviado = c.tipoIdentificacion === undefined ? guardado.tipoIdentificacion : c.tipoIdentificacion;
+              const idEnviada = c.identificacion === undefined ? guardado.identificacion : c.identificacion;
+              const cambio = tipoEnviado !== guardado.tipoIdentificacion || normalizarIdentificacion(idEnviada) !== normalizarIdentificacion(guardado.identificacion);
+              if (cambio) {
+                if (!esTipoIdentificacion(tipoEnviado)) return res.status(400).json({ error: "El tipo de identificación no es válido." });
+                const problema = errorIdentificacion(tipoEnviado, String(idEnviada ?? ""));
+                if (problema) return res.status(400).json({ error: problema });
+                c.tipoIdentificacion = tipoEnviado;
+                c.identificacion = soloDigitosIdentificacion(idEnviada);
+              } else {
+                c.tipoIdentificacion = guardado.tipoIdentificacion;
+                c.identificacion = guardado.identificacion;
+              }
+            }
             if (!puedeEditarCamposSaas) {
               const actual = (exists as any[])[0];
               c.estadoSaas = actual.estadoSaas;
@@ -2412,12 +2506,15 @@ async function startServer() {
         await guardarHorarioAtencionCompania(pool, c.id, c.horarioAtencion);
         if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
 
-        // Servicios por defecto según el colegio profesional correspondiente
-        // (Fisioterapia/Nutrición/Ambas únicamente — Spa no aplica).
-        for (const s of serviciosDefectoParaPerfil(c.perfilCompania)) {
+        // Servicios por defecto del perfil, leídos de servicios_defecto_perfil (editable en la BD).
+        const [defectoRows] = await pool.query(
+          "SELECT nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, precioVariable FROM servicios_defecto_perfil WHERE perfil = ? AND activo = 1 ORDER BY orden, id",
+          [c.perfilCompania]
+        );
+        for (const s of defectoRows as any[]) {
           await pool.query(
-            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [c.id, s.nombre, s.precio, s.porcentajeIva, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.activo ? 1 : 0]
+            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            [c.id, s.nombre, s.precioVariable ? 0 : Number(s.precio), s.porcentajeIva != null ? Number(s.porcentajeIva) : null, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.precioVariable ? 1 : 0]
           );
         }
 
@@ -2669,6 +2766,8 @@ async function startServer() {
   app.post("/api/users", async (req, res) => {
     try {
       const u = req.body;
+      // id 0 o ausente = usuario nuevo (el id lo asigna el motor); así el resto de la ruta lo trata como alta.
+      if (u && !Number(u.id)) delete u.id;
       // Invalida la caché de sesión vigente del usuario editado (rol/activo pudieron cambiar).
       const idUsuarioEditado = parseInt(u?.id);
       if (Number.isFinite(idUsuarioEditado)) {
@@ -2750,6 +2849,19 @@ async function startServer() {
         if (yaExiste) {
           return res.status(400).json({ error: "El nombre de usuario ya se encuentra registrado." });
         }
+      } else if (esAdminDeEmpresa) {
+        // Un administrador puede cambiar el usuario de acceso de un usuario existente: nunca vacío y,
+        // como el login es global, único en todo el sistema (excluyendo al propio usuario).
+        const usuarioNormalizado = String(u.usuario || "").trim().toLowerCase();
+        if (!usuarioNormalizado) return res.status(400).json({ error: "El nombre de usuario es obligatorio." });
+        const idPropio = Number(u.id);
+        const yaExiste = dbConnected && pool
+          ? ((await pool.query("SELECT id_usuario FROM usuarios WHERE LOWER(usuario) = ? AND id_usuario <> ?", [usuarioNormalizado, idPropio]))[0] as any).length > 0
+          : localUsers.some(item => item.id !== idPropio && item.usuario.trim().toLowerCase() === usuarioNormalizado);
+        if (yaExiste) {
+          return res.status(400).json({ error: "El nombre de usuario ya se encuentra registrado." });
+        }
+        u.usuario = String(u.usuario).trim();
       }
 
       // La contraseña PROPIA solo se cambia con POST /api/me/contrasena, que exige la actual. Antes
@@ -2771,15 +2883,15 @@ async function startServer() {
 
       if (dbConnected && pool) {
         if (u.id) {
-          // Scoped by idCompania too — an id that only collides by coincidence (never a real
-          // edit of this tenant's own record) must fall through to INSERT below instead of
-          // overwriting another company's user.
+          // Scoped by idCompania too: un id que no es de esta empresa nunca sobrescribe a un usuario ajeno
+          // ni se convierte en INSERT (el alta manda id 0).
           const [exists] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [u.id, idCompania]);
           const existingRow = (exists as any[])[0];
           if (!existingRow && !esAdminDeEmpresa) {
             // Auto-edición de un no administrador sin fila vigente: nunca se convierte en INSERT.
             return res.status(403).json({ error: "No autorizado." });
           }
+          if (!existingRow) return res.status(404).json({ error: "Usuario no encontrado." });
           if (existingRow) {
             // Un no administrador (auto-edición desde Mi perfil) conserva lo que ya tiene en la
             // base para rol, empresa, estado y usuario de acceso; el body no puede cambiarlos.
@@ -2887,21 +2999,89 @@ async function startServer() {
       const actividadEnviada = p.codigoActividad !== undefined;
       const actividadDb = normalizarCodigoActividadReceptor(p.codigoActividad);
       if (actividadEnviada) p.codigoActividad = actividadDb;
-      if (dbConnected && pool) {
-        if (p.id) {
-          // Scoped by idCompania too — see comment on the equivalent usuarios check above.
-          const [exists] = await pool.query("SELECT * FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [p.id, parseInt(p.idCompania)]);
-          if ((exists as any).length > 0) {
-            await pool.query(
-              "UPDATE pacientes SET idCompania = ?, nombreCompleto = ?, fechaNacimiento = ?, edad = ?, sexo = ?, ocupacion = ?, correoElectronico = ?, situacionVivienda = ?, tipoIdentificacion = ?, identificacion = ?, telefono = ?, provinciaId = ?, cantonId = ?, distritoId = ?, otrasSenas = ?, diabetes = ?, hipertension = ?, gastritis = ?, estrenimiento = ?, alergiasAlimentarias = ?, fracturas = ?, esguinces = ?, cirugiasOrtopedicas = ?, actividadFisica = ?" + (actividadEnviada ? ", codigoActividad = ?" : "") + " WHERE id_paciente = ?",
-              [
-                parseInt(p.idCompania), p.nombreCompleto, fechaNacimientoDb, edadDb, p.sexo || null, p.ocupacion, p.correoElectronico, p.situacionVivienda, p.tipoIdentificacion, p.identificacion, p.telefono, provinciaDb, cantonDb, distritoDb, p.otrasSenas, p.diabetes ? 1 : 0, p.hipertension ? 1 : 0, p.gastritis ? 1 : 0, p.estrenimiento ? 1 : 0, p.alergiasAlimentarias, p.fracturas, p.esguinces, p.cirugiasOrtopedicas, p.actividadFisica,
-                ...(actividadEnviada ? [actividadDb] : []),
-                p.id
-              ]
-            );
-            return res.json(p);
+
+      // El texto de los mensajes sigue al perfil: «paciente» o «cliente» (Legal).
+      const termino = terminoPersona(await perfilDeEmpresa(p.idCompania)).minuscula;
+      if (!String(p.nombreCompleto ?? "").trim()) return res.status(400).json({ error: `El nombre del ${termino} es obligatorio.` });
+      p.nombreCompleto = String(p.nombreCompleto).trim();
+
+      // Registro guardado (de esta empresa) al editar: sirve para la salvaguarda de abajo.
+      // id 0 o ausente = paciente nuevo (el id lo asigna el servidor); un id > 0 debe ser de esta empresa
+      // (si no, 404: nunca se convierte en INSERT ni toca registros ajenos).
+      const idPaciente = Number(p.id) || 0;
+      let guardado: any;
+      if (idPaciente > 0) {
+        if (dbConnected && pool) {
+          const [g] = await pool.query("SELECT tipoIdentificacion, identificacion, activo FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [idPaciente, p.idCompania]);
+          guardado = (g as any[])[0];
+        } else {
+          guardado = localPatients.find(x => x.id === idPaciente && x.idCompania === p.idCompania);
+        }
+        if (!guardado) return res.status(404).json({ error: "Paciente no encontrado." });
+        // Un expediente eliminado (activo = 0) no se toca ni se resucita desde un formulario abierto.
+        if (guardado.activo === false || (guardado.activo != null && Number(guardado.activo) === 0)) {
+          return res.status(409).json({ error: "Este expediente fue eliminado; recargue la página." });
+        }
+        p.id = idPaciente;
+      } else {
+        delete p.id;
+      }
+      // Salvaguarda: si la identificación y el tipo no cambiaron, no se revalida ni se busca duplicado y se
+      // conserva el valor guardado tal cual: los registros anteriores (formatos viejos, duplicados) deben
+      // seguir pudiéndose guardar.
+      const identificacionSinCambio = !!guardado
+        && normalizarIdentificacion(guardado.identificacion) === normalizarIdentificacion(p.identificacion)
+        // Registros viejos sin tipo guardado: el formulario envía '01' por defecto, no cuenta como cambio.
+        && (!guardado.tipoIdentificacion || String(guardado.tipoIdentificacion) === String(p.tipoIdentificacion ?? ""));
+      if (identificacionSinCambio) p.identificacion = guardado.identificacion;
+
+      // Identificación: vacía es válida (no todo cliente se factura). Si viene, se valida según su tipo
+      // y no puede repetirse en otro cliente activo de la empresa.
+      const identificacionTexto = identificacionSinCambio ? "" : String(p.identificacion ?? "").trim();
+      if (identificacionTexto) {
+        if (esTipoIdentificacion(p.tipoIdentificacion)) {
+          const errId = errorIdentificacion(p.tipoIdentificacion, identificacionTexto);
+          if (errId) return res.status(400).json({ error: errId });
+          p.identificacion = soloDigitosIdentificacion(identificacionTexto);
+        } else if (p.tipoIdentificacion === "EXT") {
+          // Extranjero sin identificación costarricense: no hay formato oficial, solo caracteres seguros.
+          if (!/^[A-Za-z0-9]{1,20}$/.test(identificacionTexto)) {
+            return res.status(400).json({ error: "La identificación de un extranjero solo lleva letras y números (máximo 20)." });
           }
+          p.identificacion = identificacionTexto;
+        } else {
+          p.identificacion = identificacionTexto;
+        }
+        const idNormalizada = normalizarIdentificacion(p.identificacion);
+        const idPropio = idPaciente;
+        let duplicado: string | undefined;
+        if (!idNormalizada) {
+          // Solo guiones o espacios: no es una identificación real, no se busca duplicado (coincidiría con clientes sin cédula).
+        } else if (dbConnected && pool) {
+          const [dup] = await pool.query(
+            `SELECT nombreCompleto FROM pacientes WHERE idCompania = ? AND activo = 1 AND id_paciente <> ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY id_paciente LIMIT 1`,
+            [p.idCompania, idPropio, idNormalizada]
+          );
+          duplicado = (dup as any[])[0]?.nombreCompleto;
+        } else {
+          duplicado = localPatients.find(x => x.idCompania === p.idCompania && x.activo !== false && x.id !== idPropio
+            && normalizarIdentificacion(x.identificacion) === idNormalizada)?.nombreCompleto;
+        }
+        if (duplicado !== undefined) return res.status(409).json({ error: `Ya existe un ${termino} activo con esa identificación: ${duplicado}.` });
+      }
+
+      if (dbConnected && pool) {
+        if (idPaciente > 0) {
+          // La existencia en esta empresa y el estado activo ya se verificaron arriba.
+          await pool.query(
+            "UPDATE pacientes SET idCompania = ?, nombreCompleto = ?, fechaNacimiento = ?, edad = ?, sexo = ?, ocupacion = ?, correoElectronico = ?, situacionVivienda = ?, tipoIdentificacion = ?, identificacion = ?, telefono = ?, provinciaId = ?, cantonId = ?, distritoId = ?, otrasSenas = ?, diabetes = ?, hipertension = ?, gastritis = ?, estrenimiento = ?, alergiasAlimentarias = ?, fracturas = ?, esguinces = ?, cirugiasOrtopedicas = ?, actividadFisica = ?" + (actividadEnviada ? ", codigoActividad = ?" : "") + " WHERE id_paciente = ? AND idCompania = ?",
+            [
+              parseInt(p.idCompania), p.nombreCompleto, fechaNacimientoDb, edadDb, p.sexo || null, p.ocupacion, p.correoElectronico, p.situacionVivienda, p.tipoIdentificacion, p.identificacion, p.telefono, provinciaDb, cantonDb, distritoDb, p.otrasSenas, p.diabetes ? 1 : 0, p.hipertension ? 1 : 0, p.gastritis ? 1 : 0, p.estrenimiento ? 1 : 0, p.alergiasAlimentarias, p.fracturas, p.esguinces, p.cirugiasOrtopedicas, p.actividadFisica,
+              ...(actividadEnviada ? [actividadDb] : []),
+              idPaciente, p.idCompania
+            ]
+          );
+          return res.json(p);
         }
         const [result] = await pool.query(
           "INSERT INTO pacientes (idCompania, nombreCompleto, fechaNacimiento, edad, sexo, ocupacion, correoElectronico, situacionVivienda, tipoIdentificacion, identificacion, telefono, provinciaId, cantonId, distritoId, otrasSenas, diabetes, hipertension, gastritis, estrenimiento, alergiasAlimentarias, fracturas, esguinces, cirugiasOrtopedicas, actividadFisica, codigoActividad) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2912,9 +3092,9 @@ async function startServer() {
         p.id = (result as any).insertId;
         res.json(p);
       } else {
-        if (p.id) {
+        if (idPaciente > 0) {
           localPatients = localPatients.map(item => {
-            if (item.id !== p.id) return item;
+            if (item.id !== idPaciente) return item;
             if (!actividadEnviada) p.codigoActividad = item.codigoActividad ?? null;
             return p;
           });
@@ -2935,7 +3115,10 @@ async function startServer() {
     try {
       const id = parseInt(req.params.id);
       const idCompania = sessionOf(req).idCompania;
+      const MENSAJE_CASOS_ABIERTOS = "Tiene casos abiertos; ciérrelos antes de eliminarlo.";
       if (dbConnected && pool) {
+        const [casosAbiertos] = await pool.query("SELECT 1 FROM casos_legales WHERE idPaciente = ? AND idCompania = ? AND estado = 'ABIERTO' LIMIT 1", [id, idCompania]);
+        if ((casosAbiertos as any[]).length > 0) return res.status(409).json({ error: MENSAJE_CASOS_ABIERTOS });
         const [result] = await pool.query(
           "UPDATE pacientes SET activo = 0 WHERE id_paciente = ? AND idCompania = ?",
           [id, idCompania]
@@ -2947,6 +3130,7 @@ async function startServer() {
       } else {
         const idx = localPatients.findIndex(p => p.id === id && p.idCompania === idCompania);
         if (idx === -1) return res.status(404).json({ error: "Paciente no encontrado." });
+        if (localCasos.some(c => c.idPaciente === id && c.idCompania === idCompania && c.estado === "ABIERTO")) return res.status(409).json({ error: MENSAJE_CASOS_ABIERTOS });
         localPatients[idx] = { ...localPatients[idx], activo: false };
         res.json({ success: true });
       }
@@ -3206,6 +3390,16 @@ async function startServer() {
       if (!pacienteOk) return res.status(400).json({ error: "El paciente no pertenece a esta empresa." });
       if (!servicioOk) return res.status(400).json({ error: "El servicio no pertenece a esta empresa." });
 
+      // Caso legal opcional: si el cliente no lo envía al editar, se conserva el de la cita.
+      const idCaso: number | null = ct.idCaso === undefined
+        ? (existingPre?.idCaso ?? null)
+        : (ct.idCaso === null || ct.idCaso === "" ? null : parseInt(ct.idCaso));
+      // Un caso cerrado solo se rechaza al asignarlo o cambiarlo: editar una cita que ya lo tenía sigue funcionando.
+      const casoCambia = idCaso !== null && Number(existingPre?.idCaso ?? 0) !== idCaso;
+      const errorCaso = await errorCasoDeCliente(idCaso, idCompania, idPaciente, casoCambia ? "El caso está cerrado; reábralo para agendar en él." : undefined);
+      if (errorCaso) return res.status(errorCaso.status).json({ error: errorCaso.error });
+      ct.idCaso = idCaso;
+
       // Reagendar una cita a domicilio: recalcular el traslado (misma lógica que la ruta pública).
       // Si no se puede calcular se conserva el valor anterior. Excederlo se permite (personal
       // interno) pero se devuelve una advertencia.
@@ -3249,7 +3443,8 @@ async function startServer() {
         tipoVisita, ct.direccionDomicilio || null,
         ct.pacienteLat != null ? parseFloat(ct.pacienteLat) : null,
         ct.pacienteLng != null ? parseFloat(ct.pacienteLng) : null,
-        ct.tiempoTrasladoMinutos != null ? parseInt(ct.tiempoTrasladoMinutos) : null
+        ct.tiempoTrasladoMinutos != null ? parseInt(ct.tiempoTrasladoMinutos) : null,
+        idCaso
       ];
 
       if (db) {
@@ -3277,13 +3472,13 @@ async function startServer() {
           // ya no se tocan (quedan como estén en la base).
           if (existing) {
             await connection.query(
-              "UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ? WHERE id = ?",
+              "UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ? WHERE id = ?",
               [...valores, existing.id]
             );
             ct.id = existing.id;
           } else {
             const [result] = await connection.query(
-              "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
               valores
             );
             ct.id = (result as any).insertId;
@@ -3339,17 +3534,18 @@ async function startServer() {
     try {
       const b = req.body;
       b.idCompania = sessionOf(req).idCompania;
+      // id 0 o ausente = bloqueo nuevo (el id lo asigna el servidor); un id > 0 debe ser de esta empresa.
+      const idBloque = Number(b.id) || 0;
       if (dbConnected && pool) {
-        if (b.id) {
+        if (idBloque > 0) {
           // Scoped by idCompania too — see comment on the equivalent usuarios check above.
-          const [exists] = await pool.query("SELECT id FROM calendar_blocks WHERE id = ? AND idCompania = ?", [b.id, parseInt(b.idCompania)]);
-          if ((exists as any).length > 0) {
-            await pool.query(
-              "UPDATE calendar_blocks SET idCompania = ?, idUsuarioNutricionista = ?, fechaInicio = ?, fechaFin = ?, horaInicio = ?, horaFin = ?, motivo = ? WHERE id = ?",
-              [parseInt(b.idCompania), parseInt(b.idUsuarioNutricionista), b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '', b.id]
-            );
-            return res.json(b);
-          }
+          const [exists] = await pool.query("SELECT id FROM calendar_blocks WHERE id = ? AND idCompania = ?", [idBloque, b.idCompania]);
+          if ((exists as any).length === 0) return res.status(404).json({ error: "Bloqueo no encontrado." });
+          await pool.query(
+            "UPDATE calendar_blocks SET idCompania = ?, idUsuarioNutricionista = ?, fechaInicio = ?, fechaFin = ?, horaInicio = ?, horaFin = ?, motivo = ? WHERE id = ? AND idCompania = ?",
+            [b.idCompania, parseInt(b.idUsuarioNutricionista), b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '', idBloque, b.idCompania]
+          );
+          return res.json(b);
         }
         const [result] = await pool.query(
           "INSERT INTO calendar_blocks (idCompania, idUsuarioNutricionista, fechaInicio, fechaFin, horaInicio, horaFin, motivo) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -3358,8 +3554,10 @@ async function startServer() {
         b.id = (result as any).insertId;
         res.json(b);
       } else {
-        if (b.id) {
-          localCalendarBlocks = localCalendarBlocks.map(item => item.id === b.id ? b : item);
+        if (idBloque > 0) {
+          if (!localCalendarBlocks.some(item => item.id === idBloque && item.idCompania === b.idCompania)) return res.status(404).json({ error: "Bloqueo no encontrado." });
+          b.id = idBloque;
+          localCalendarBlocks = localCalendarBlocks.map(item => item.id === idBloque ? b : item);
         } else {
           b.id = Math.max(0, ...localCalendarBlocks.map(item => item.id)) + 1;
           localCalendarBlocks.push(b);
@@ -3468,12 +3666,116 @@ async function startServer() {
   // --- Perfil Legal: casos y documentos (spec 2026-10-19-perfil-legal-casos-documentos) ---
   // El cliente es una fila de `pacientes`; de cada documento solo se guarda dónde está físicamente.
 
-  const formatearCaso = (row: any, documentos: DocumentoCaso[]): CasoLegal => ({
-    ...row,
-    recordatorioCadaDias: Number(row.recordatorioCadaDias) || 0,
-    notas: row.notas || '',
-    documentos: documentos.filter(d => d.idCaso === row.id).map(d => ({ ...d, notas: d.notas || '' }))
+  const formatearActuacion = (a: any): ActuacionCaso => ({
+    id: a.id, idCaso: a.idCaso, tipo: a.tipo, fecha: a.fecha, hora: a.hora || null,
+    descripcion: a.descripcion || '', cumplida: !!Number(a.cumplida), creadoEn: a.creadoEn
   });
+
+  const formatearCaso = (row: any, documentos: DocumentoCaso[], actuaciones: ActuacionCaso[], comprobantes: ComprobanteCaso[], cuentas: CuentaCobrarCaso[], calculos: Map<string, { calculo: CalculoHonorarios; nombre: string }>, consultasPorFacturar: number): CasoLegal => {
+    const honorarios = row.honorariosPactados == null ? null : Number(row.honorariosPactados);
+    // Sin modalidad (casos anteriores) se comporta como monto pactado con IVA incluido, como siempre.
+    const modalidad: string | null = row.modalidadHonorarios || null;
+    const incluyeIva = row.honorariosIncluyenIva == null ? true : !!Number(row.honorariosIncluyenIva);
+    const calculo: CalculoHonorarios = (modalidad && calculos.get(modalidad)?.calculo) || 'MONTO';
+    return {
+      ...row,
+      recordatorioCadaDias: Number(row.recordatorioCadaDias) || 0,
+      notas: row.notas || '',
+      juzgado: row.juzgado || '',
+      contraparte: row.contraparte || '',
+      honorariosPactados: honorarios,
+      modalidadHonorarios: modalidad,
+      honorariosIncluyenIva: incluyeIva,
+      documentos: documentos.filter(d => d.idCaso === row.id).map(d => ({ ...d, notas: d.notas || '' })),
+      actuaciones: actuaciones.filter(a => a.idCaso === row.id).map(formatearActuacion)
+        .sort((a, b) => (a.fecha === b.fecha ? (a.hora || '').localeCompare(b.hora || '') || a.id - b.id : a.fecha < b.fecha ? -1 : 1)),
+      resumen: calcularResumenCaso(honorarios, comprobantes, cuentas, { modalidad, nombreModalidad: modalidad ? (calculos.get(modalidad)?.nombre ?? null) : null, calculo, incluyeIva, consultasPorFacturar })
+    };
+  };
+
+  /** Cómo calcula cada modalidad de honorarios (código → calculo). Sin la tabla (migración sin aplicar) queda vacío: todo es monto. */
+  async function calculosDeModalidades(): Promise<Map<string, { calculo: CalculoHonorarios; nombre: string }>> {
+    if (dbConnected && pool) {
+      try {
+        // Incluye las inactivas: un caso con una modalidad ya desactivada sigue calculándose y mostrando su nombre.
+        const [rows] = await pool.query("SELECT codigo, nombre, calculo FROM modalidades_honorarios");
+        return new Map((rows as any[]).map(r => [String(r.codigo), { calculo: r.calculo as CalculoHonorarios, nombre: String(r.nombre) }]));
+      } catch {
+        return new Map();
+      }
+    }
+    return new Map(defaultModalidadesHonorarios.map(m => [m.codigo, { calculo: m.calculo, nombre: m.nombre }]));
+  }
+
+  /**
+   * Comprobantes de cada caso (por idCaso o, en notas sin idCaso, por la factura que referencian) y las
+   * cuentas por cobrar de esas facturas. Todo acotado a la empresa.
+   */
+  async function datosFinancierosDeCasos(idCompania: number, idsCaso: number[]): Promise<{ comprobantes: Map<number, ComprobanteCaso[]>; cuentas: CuentaCobrarCaso[]; consultas: Map<number, number> }> {
+    const comprobantes = new Map<number, ComprobanteCaso[]>();
+    const consultas = new Map<number, number>();
+    let cuentas: CuentaCobrarCaso[] = [];
+    if (idsCaso.length === 0) return { comprobantes, cuentas, consultas };
+    let filas: Array<ComprobanteCaso & { idCaso: number | null }>;
+    if (dbConnected && pool) {
+      // subtotal = venta neta sin IVA (ya descontados los descuentos): total − IVA.
+      const [rows] = await pool.query(
+        `SELECT id_factura AS id, consecutivo, tipoDocumento, fechaEmision, total, subtotal, estado, idFacturaReferencia, idCaso
+           FROM facturas
+          WHERE idCompania = ? AND (idCaso IN (?) OR idFacturaReferencia IN (SELECT b.id_factura FROM facturas b WHERE b.idCompania = ? AND b.idCaso IN (?)))`,
+        [idCompania, idsCaso, idCompania, idsCaso]
+      );
+      filas = (rows as any[]).map(r => ({ ...r, total: Number(r.total), subtotal: Number(r.subtotal), fechaEmision: String(r.fechaEmision) }));
+    } else {
+      const base = new Set(localFacturas.filter(f => f.idCompania === idCompania && f.idCaso != null && idsCaso.includes(f.idCaso)).map(f => f.id));
+      filas = localFacturas
+        .filter(f => f.idCompania === idCompania && ((f.idCaso != null && idsCaso.includes(f.idCaso)) || (f.idFacturaReferencia != null && base.has(f.idFacturaReferencia))))
+        .map(f => ({ id: f.id, consecutivo: f.consecutivo, tipoDocumento: f.tipoDocumento, fechaEmision: f.fechaEmision, total: f.total, subtotal: f.subtotal, estado: f.estado, idFacturaReferencia: f.idFacturaReferencia, idCaso: f.idCaso ?? null }));
+    }
+    const casoDeFactura = new Map(filas.filter(f => f.idCaso != null).map(f => [f.id, f.idCaso as number]));
+    for (const f of filas) {
+      const idCaso = f.idCaso ?? (f.idFacturaReferencia != null ? casoDeFactura.get(f.idFacturaReferencia) : undefined);
+      if (idCaso == null || !idsCaso.includes(idCaso)) continue;
+      const { idCaso: _omitido, ...comprobante } = f;
+      comprobantes.set(idCaso, [...(comprobantes.get(idCaso) || []), comprobante]);
+    }
+    const idsFactura = filas.map(f => f.id);
+    if (idsFactura.length > 0) {
+      if (dbConnected && pool) {
+        const [rows] = await pool.query("SELECT idFactura, saldoPendiente, estado FROM cuentas_cobrar WHERE idCompania = ? AND idFactura IN (?)", [idCompania, idsFactura]);
+        cuentas = (rows as any[]).map(r => ({ idFactura: r.idFactura, saldoPendiente: Number(r.saldoPendiente), estado: r.estado }));
+      } else {
+        cuentas = localCuentasCobrar
+          .filter(c => c.idCompania === idCompania && idsFactura.includes(c.idFactura))
+          .map(c => ({ idFactura: c.idFactura, saldoPendiente: Number(c.saldoPendiente), estado: c.estado }));
+      }
+    }
+
+    // Consultas por facturar (modalidad por consulta): citas COMPLETADA del caso sin factura vigente ligada por idCita.
+    let citas: Array<{ id: number; idCaso: number; estadoCita: string }>;
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT id, idCaso, estadoCita FROM citas WHERE idCompania = ? AND idCaso IN (?) AND estadoCita = 'COMPLETADA'", [idCompania, idsCaso]);
+      citas = rows as any[];
+    } else {
+      citas = localCitas
+        .filter(c => c.idCompania === idCompania && c.idCaso != null && idsCaso.includes(c.idCaso) && c.estadoCita === "COMPLETADA")
+        .map(c => ({ id: c.id, idCaso: c.idCaso as number, estadoCita: c.estadoCita }));
+    }
+    if (citas.length > 0) {
+      const idsCita = citas.map(c => c.id);
+      let facturasDeCitas: Array<{ idCita: number | null; tipoDocumento: string; estado: string }>;
+      if (dbConnected && pool) {
+        const [rows] = await pool.query("SELECT idCita, tipoDocumento, estado FROM facturas WHERE idCompania = ? AND idCita IN (?)", [idCompania, idsCita]);
+        facturasDeCitas = rows as any[];
+      } else {
+        facturasDeCitas = localFacturas.filter(f => f.idCompania === idCompania && f.idCita != null && idsCita.includes(f.idCita));
+      }
+      for (const idCaso of new Set(citas.map(c => c.idCaso))) {
+        consultas.set(idCaso, contarConsultasPorFacturar(citas.filter(c => c.idCaso === idCaso), facturasDeCitas));
+      }
+    }
+    return { comprobantes, cuentas, consultas };
+  }
 
   async function fetchCasos(filtro: { idCompania?: number; idCaso?: number; soloAbiertos?: boolean }): Promise<CasoLegal[]> {
     if (dbConnected && pool) {
@@ -3486,15 +3788,35 @@ async function startServer() {
       const [rows] = await pool.query(`SELECT * FROM casos_legales${where} ORDER BY id DESC`, params);
       const casos = rows as any[];
       if (casos.length === 0) return [];
-      const [docRows] = await pool.query("SELECT * FROM documentos_caso WHERE idCaso IN (?) ORDER BY id", [casos.map(c => c.id)]);
-      return casos.map(c => formatearCaso(c, docRows as DocumentoCaso[]));
+      const idsCaso = casos.map(c => c.id);
+      const [docRows] = await pool.query("SELECT * FROM documentos_caso WHERE idCaso IN (?) ORDER BY id", [idsCaso]);
+      const [actRows] = await pool.query("SELECT * FROM actuaciones_caso WHERE idCaso IN (?) ORDER BY fecha, id", [idsCaso]);
+      const finanzas = await finanzasPorEmpresa(casos);
+      const calculos = await calculosDeModalidades();
+      return casos.map(c => formatearCaso(c, docRows as DocumentoCaso[], actRows as any[], finanzas.comprobantes.get(c.id) || [], finanzas.cuentas.get(c.idCompania) || [], calculos, finanzas.consultas.get(c.id) || 0));
     }
-    return localCasos
+    const casos = localCasos
       .filter(c => (filtro.idCompania == null || c.idCompania === filtro.idCompania)
         && (filtro.idCaso == null || c.id === filtro.idCaso)
         && (!filtro.soloAbiertos || c.estado === 'ABIERTO'))
-      .sort((a, b) => b.id - a.id)
-      .map(c => formatearCaso(c, localDocumentosCaso));
+      .sort((a, b) => b.id - a.id);
+    const finanzas = await finanzasPorEmpresa(casos);
+    const calculos = await calculosDeModalidades();
+    return casos.map(c => formatearCaso(c, localDocumentosCaso, localActuacionesCaso, finanzas.comprobantes.get(c.id) || [], finanzas.cuentas.get(c.idCompania) || [], calculos, finanzas.consultas.get(c.id) || 0));
+  }
+
+  // Agrupa por empresa (el recordatorio automático recorre casos de todas) para leer las finanzas acotadas a cada una.
+  async function finanzasPorEmpresa(casos: Array<{ id: number; idCompania: number }>): Promise<{ comprobantes: Map<number, ComprobanteCaso[]>; cuentas: Map<number, CuentaCobrarCaso[]>; consultas: Map<number, number> }> {
+    const comprobantes = new Map<number, ComprobanteCaso[]>();
+    const cuentas = new Map<number, CuentaCobrarCaso[]>();
+    const consultas = new Map<number, number>();
+    for (const idCompania of new Set(casos.map(c => c.idCompania))) {
+      const r = await datosFinancierosDeCasos(idCompania, casos.filter(c => c.idCompania === idCompania).map(c => c.id));
+      r.comprobantes.forEach((v, k) => comprobantes.set(k, v));
+      r.consultas.forEach((v, k) => consultas.set(k, v));
+      cuentas.set(idCompania, r.cuentas);
+    }
+    return { comprobantes, cuentas, consultas };
   }
 
   // Motivos por los que un recordatorio no puede salir (sin correo, sin SMTP...): el envío manual
@@ -3577,6 +3899,27 @@ async function startServer() {
     }
   }
 
+  /** Catálogo de modalidades de honorarios (con BD: la tabla; sin BD: el respaldo). Lanza si falta la tabla. */
+  async function listarModalidadesHonorarios(soloActivas: boolean): Promise<ModalidadHonorarios[]> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query(`SELECT codigo, nombre, descripcion, calculo, orden, activo FROM modalidades_honorarios ${soloActivas ? "WHERE activo = 1" : ""} ORDER BY orden, codigo`);
+      return (rows as any[]).map(r => ({ codigo: String(r.codigo), nombre: String(r.nombre), descripcion: String(r.descripcion || ''), calculo: r.calculo as CalculoHonorarios, orden: Number(r.orden), activo: !!r.activo }));
+    }
+    return defaultModalidadesHonorarios.filter(m => !soloActivas || m.activo).sort((a, b) => a.orden - b.orden);
+  }
+
+  // Antes de las rutas /api/casos/:id para que "modalidades-honorarios" no se tome como un id.
+  app.get("/api/casos/modalidades-honorarios", requireAuth, async (_req, res) => {
+    try {
+      res.json(await listarModalidadesHonorarios(true));
+    } catch (err: any) {
+      if (err?.code === "ER_NO_SUCH_TABLE") {
+        return res.status(503).json({ error: "Las modalidades de honorarios no están disponibles: falta aplicar la migración docs/sql/2026-12-05-honorarios-y-actividades-iva.sql." });
+      }
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.get("/api/casos", requireAuth, async (req, res) => {
     try {
       res.json(await fetchCasos({ idCompania: sessionOf(req).idCompania }));
@@ -3594,13 +3937,61 @@ async function startServer() {
       const estado: CasoLegal['estado'] = b.estado === 'CERRADO' ? 'CERRADO' : 'ABIERTO';
       const recordatorioCadaDias = Number(b.recordatorioCadaDias);
       if (!titulo) return res.status(400).json({ error: "El título del caso es obligatorio." });
+      // Honorarios pactados: opcionales; si vienen deben ser un monto válido (≥ 0, máx. 2 decimales).
+      let honorariosPactados = b.honorariosPactados == null || String(b.honorariosPactados).trim() === '' ? null : Number(b.honorariosPactados);
+      if (honorariosPactados !== null && (!Number.isFinite(honorariosPactados) || honorariosPactados < 0 || honorariosPactados > 9999999999999)) {
+        return res.status(400).json({ error: "Los honorarios pactados deben ser un monto mayor o igual a cero." });
+      }
       if (!Number.isInteger(recordatorioCadaDias) || recordatorioCadaDias < 0 || recordatorioCadaDias > 365) {
         return res.status(400).json({ error: "El recordatorio debe ser un número de días entre 0 y 365 (0 = sin recordatorio)." });
       }
-      const clienteValido = dbConnected && pool
-        ? ((await pool.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ? AND activo = 1", [idPaciente, idCompania]))[0] as any[]).length > 0
-        : localPatients.some(p => p.id === idPaciente && p.idCompania === idCompania && p.activo !== false);
-      if (!clienteValido) return res.status(400).json({ error: "Seleccione un cliente válido de la empresa." });
+      // id 0 o ausente = caso nuevo; un id > 0 debe ser de esta empresa (si no, 404: nunca se convierte en INSERT).
+      const id = Number(b.id) || 0;
+      const existente = id > 0 ? (await fetchCasos({ idCompania, idCaso: id }))[0] : undefined;
+      if (id > 0 && !existente) return res.status(404).json({ error: "Caso no encontrado." });
+
+      // Modalidad de honorarios: undefined = conservar (en edición); null o vacío = sin modalidad (como monto);
+      // un código debe existir y estar activo (se tolera conservar el que el caso ya tenía aunque se haya desactivado).
+      let modalidadHonorarios: string | null = existente?.modalidadHonorarios ?? null;
+      if (b.modalidadHonorarios !== undefined) {
+        const codigo = b.modalidadHonorarios === null || String(b.modalidadHonorarios).trim() === '' ? null : String(b.modalidadHonorarios).trim();
+        if (codigo !== null && codigo !== (existente?.modalidadHonorarios ?? null)) {
+          let activas: ModalidadHonorarios[];
+          try {
+            activas = await listarModalidadesHonorarios(true);
+          } catch (err: any) {
+            if (err?.code === "ER_NO_SUCH_TABLE") return res.status(503).json({ error: "Las modalidades de honorarios no están disponibles: falta aplicar la migración docs/sql/2026-12-05-honorarios-y-actividades-iva.sql." });
+            throw err;
+          }
+          if (!activas.some(m => m.codigo === codigo)) return res.status(400).json({ error: "La modalidad de honorarios no existe o no está activa." });
+        }
+        modalidadHonorarios = codigo;
+      }
+      let honorariosIncluyenIva: boolean = existente?.honorariosIncluyenIva ?? true;
+      if (b.honorariosIncluyenIva !== undefined && b.honorariosIncluyenIva !== null) {
+        honorariosIncluyenIva = b.honorariosIncluyenIva === true || b.honorariosIncluyenIva === 1 || b.honorariosIncluyenIva === '1' || b.honorariosIncluyenIva === 'true';
+      }
+      // Sin cobro: no hay monto de honorarios que guardar.
+      if (modalidadHonorarios !== null) {
+        const calculos = await calculosDeModalidades();
+        if (calculos.get(modalidadHonorarios)?.calculo === 'SIN_COBRO') honorariosPactados = null;
+      }
+
+      const cambiaCliente = !existente || existente.idPaciente !== idPaciente;
+      if (existente && cambiaCliente) {
+        const conComprobantes = dbConnected && pool
+          ? ((await pool.query("SELECT 1 FROM facturas WHERE idCaso = ? AND idCompania = ? LIMIT 1", [existente.id, idCompania]))[0] as any[]).length > 0
+          : localFacturas.some(f => f.idCaso === existente.id && f.idCompania === idCompania);
+        if (conComprobantes) return res.status(409).json({ error: "El caso ya tiene comprobantes; no se puede pasar a otro cliente." });
+      }
+      // El cliente debe estar activo solo al crear o al cambiar de cliente: un caso de un cliente ya
+      // eliminado se puede seguir cerrando y editando.
+      if (cambiaCliente) {
+        const clienteValido = dbConnected && pool
+          ? ((await pool.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ? AND activo = 1", [idPaciente, idCompania]))[0] as any[]).length > 0
+          : localPatients.some(p => p.id === idPaciente && p.idCompania === idCompania && p.activo !== false);
+        if (!clienteValido) return res.status(400).json({ error: "Seleccione un cliente válido de la empresa." });
+      }
 
       const datos = {
         idPaciente,
@@ -3610,22 +4001,25 @@ async function startServer() {
         estado,
         ubicacionFisica: String(b.ubicacionFisica || '').trim().slice(0, 150),
         recordatorioCadaDias,
-        notas: String(b.notas || '')
+        notas: String(b.notas || ''),
+        juzgado: String(b.juzgado || '').trim().slice(0, 150),
+        contraparte: String(b.contraparte || '').trim().slice(0, 150),
+        honorariosPactados,
+        modalidadHonorarios,
+        honorariosIncluyenIva
       };
-      const id = parseInt(b.id);
-      const existente = Number.isInteger(id) ? (await fetchCasos({ idCompania, idCaso: id }))[0] : undefined;
       let idCaso: number;
       if (dbConnected && pool) {
         if (existente) {
           await pool.query(
-            "UPDATE casos_legales SET idPaciente = ?, numeroExpediente = ?, titulo = ?, materia = ?, estado = ?, ubicacionFisica = ?, recordatorioCadaDias = ?, notas = ? WHERE id = ? AND idCompania = ?",
-            [datos.idPaciente, datos.numeroExpediente, datos.titulo, datos.materia, datos.estado, datos.ubicacionFisica, datos.recordatorioCadaDias, datos.notas, existente.id, idCompania]
+            "UPDATE casos_legales SET idPaciente = ?, numeroExpediente = ?, titulo = ?, materia = ?, estado = ?, ubicacionFisica = ?, recordatorioCadaDias = ?, notas = ?, juzgado = ?, contraparte = ?, honorariosPactados = ?, modalidadHonorarios = ?, honorariosIncluyenIva = ? WHERE id = ? AND idCompania = ?",
+            [datos.idPaciente, datos.numeroExpediente, datos.titulo, datos.materia, datos.estado, datos.ubicacionFisica, datos.recordatorioCadaDias, datos.notas, datos.juzgado, datos.contraparte, datos.honorariosPactados, datos.modalidadHonorarios, datos.honorariosIncluyenIva ? 1 : 0, existente.id, idCompania]
           );
           idCaso = existente.id;
         } else {
           const [result] = await pool.query(
-            "INSERT INTO casos_legales (idCompania, idPaciente, numeroExpediente, titulo, materia, estado, ubicacionFisica, recordatorioCadaDias, notas, creadoEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, datos.idPaciente, datos.numeroExpediente, datos.titulo, datos.materia, datos.estado, datos.ubicacionFisica, datos.recordatorioCadaDias, datos.notas, new Date().toISOString()]
+            "INSERT INTO casos_legales (idCompania, idPaciente, numeroExpediente, titulo, materia, estado, ubicacionFisica, recordatorioCadaDias, notas, juzgado, contraparte, honorariosPactados, modalidadHonorarios, honorariosIncluyenIva, creadoEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [idCompania, datos.idPaciente, datos.numeroExpediente, datos.titulo, datos.materia, datos.estado, datos.ubicacionFisica, datos.recordatorioCadaDias, datos.notas, datos.juzgado, datos.contraparte, datos.honorariosPactados, datos.modalidadHonorarios, datos.honorariosIncluyenIva ? 1 : 0, new Date().toISOString()]
           );
           idCaso = (result as any).insertId;
         }
@@ -3645,13 +4039,19 @@ async function startServer() {
   app.delete("/api/casos/:id", requireAuth, async (req, res) => {
     try {
       const id = parseInt(req.params.id);
+      if (!Number.isInteger(id)) return res.status(404).json({ error: "Caso no encontrado." });
       const idCompania = sessionOf(req).idCompania;
+      const MENSAJE_CON_COMPROBANTES = "Este caso tiene comprobantes emitidos; ciérrelo en lugar de eliminarlo.";
       if (dbConnected && pool) {
-        // documentos_caso se borran en cascada (FK)
+        const [conFacturas] = await pool.query("SELECT 1 FROM facturas WHERE idCaso = ? AND idCompania = ? LIMIT 1", [id, idCompania]);
+        if ((conFacturas as any[]).length > 0) return res.status(409).json({ error: MENSAJE_CON_COMPROBANTES });
+        // documentos_caso y actuaciones_caso se borran en cascada (FK)
         await pool.query("DELETE FROM casos_legales WHERE id = ? AND idCompania = ?", [id, idCompania]);
       } else if (localCasos.some(c => c.id === id && c.idCompania === idCompania)) {
+        if (localFacturas.some(f => f.idCaso === id && f.idCompania === idCompania)) return res.status(409).json({ error: MENSAJE_CON_COMPROBANTES });
         localCasos = localCasos.filter(c => c.id !== id);
         localDocumentosCaso = localDocumentosCaso.filter(d => d.idCaso !== id);
+        localActuacionesCaso = localActuacionesCaso.filter(a => a.idCaso !== id);
       }
       res.json({ success: true });
     } catch (err: any) {
@@ -3668,8 +4068,10 @@ async function startServer() {
       const b = req.body || {};
       const nombre = String(b.nombre || '').trim().slice(0, 150);
       if (!nombre) return res.status(400).json({ error: "El nombre del documento es obligatorio." });
-      const esFecha = (v: any) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+      // Fecha real (rechaza 2026-02-31, no solo el formato).
+      const esFecha = (v: any) => esFechaYmdReal(v);
       if (b.fechaLimite && !esFecha(b.fechaLimite)) return res.status(400).json({ error: "La fecha límite no es válida." });
+      if (b.fechaRecibido && !esFecha(b.fechaRecibido)) return res.status(400).json({ error: "La fecha de recibido no es válida." });
       const estado: DocumentoCaso['estado'] = b.estado === 'RECIBIDO' ? 'RECIBIDO' : 'PENDIENTE';
       const datos = {
         nombre,
@@ -3716,6 +4118,72 @@ async function startServer() {
         const doc = localDocumentosCaso.find(d => d.id === id);
         if (doc && localCasos.some(c => c.id === doc.idCaso && c.idCompania === idCompania)) {
           localDocumentosCaso = localDocumentosCaso.filter(d => d.id !== id);
+        }
+      }
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Actuaciones, audiencias y plazos del expediente.
+  app.post("/api/casos/:id/actuaciones", requireAuth, async (req, res) => {
+    try {
+      const idCompania = sessionOf(req).idCompania;
+      const idCaso = parseInt(req.params.id);
+      if (!Number.isInteger(idCaso)) return res.status(404).json({ error: "Caso no encontrado." });
+      const caso = (await fetchCasos({ idCompania, idCaso }))[0];
+      if (!caso) return res.status(404).json({ error: "Caso no encontrado." });
+      const b = req.body || {};
+      const tipo = String(b.tipo || 'ACTUACION');
+      if (tipo !== 'ACTUACION' && tipo !== 'AUDIENCIA' && tipo !== 'PLAZO') {
+        return res.status(400).json({ error: "El tipo debe ser ACTUACION, AUDIENCIA o PLAZO." });
+      }
+      const fecha = String(b.fecha || '');
+      if (!esFechaYmdReal(fecha)) return res.status(400).json({ error: "La fecha no es válida (use el formato AAAA-MM-DD)." });
+      const hora = b.hora == null || String(b.hora).trim() === '' ? null : String(b.hora).trim();
+      if (hora !== null && !/^([01]\d|2[0-3]):[0-5]\d$/.test(hora)) return res.status(400).json({ error: "La hora no es válida (use el formato HH:MM)." });
+      const descripcion = String(b.descripcion || '').trim().slice(0, 2000);
+      if (!descripcion) return res.status(400).json({ error: "La descripción es obligatoria." });
+      const datos = { tipo: tipo as ActuacionCaso['tipo'], fecha, hora, descripcion, cumplida: b.cumplida === true || b.cumplida === 1 };
+      const existente = caso.actuaciones.find(a => a.id === parseInt(b.id));
+      if (dbConnected && pool) {
+        if (existente) {
+          await pool.query(
+            "UPDATE actuaciones_caso SET tipo = ?, fecha = ?, hora = ?, descripcion = ?, cumplida = ? WHERE id = ? AND idCaso = ?",
+            [datos.tipo, datos.fecha, datos.hora, datos.descripcion, datos.cumplida ? 1 : 0, existente.id, idCaso]
+          );
+        } else {
+          await pool.query(
+            "INSERT INTO actuaciones_caso (idCaso, tipo, fecha, hora, descripcion, cumplida, creadoPor, creadoEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [idCaso, datos.tipo, datos.fecha, datos.hora, datos.descripcion, datos.cumplida ? 1 : 0, sessionOf(req).userId ?? null, new Date().toISOString()]
+          );
+        }
+      } else if (existente) {
+        localActuacionesCaso = localActuacionesCaso.map(a => a.id === existente.id ? { ...a, ...datos } : a);
+      } else {
+        localActuacionesCaso.push({ id: Math.max(0, ...localActuacionesCaso.map(a => a.id)) + 1, idCaso, ...datos, creadoEn: new Date().toISOString() });
+      }
+      res.json((await fetchCasos({ idCompania, idCaso }))[0]);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.delete("/api/actuaciones-caso/:id", requireAuth, async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      if (!Number.isInteger(id)) return res.status(404).json({ error: "Actuación no encontrada." });
+      const idCompania = sessionOf(req).idCompania;
+      if (dbConnected && pool) {
+        await pool.query(
+          "DELETE a FROM actuaciones_caso a JOIN casos_legales c ON c.id = a.idCaso WHERE a.id = ? AND c.idCompania = ?",
+          [id, idCompania]
+        );
+      } else {
+        const act = localActuacionesCaso.find(a => a.id === id);
+        if (act && localCasos.some(c => c.id === act.idCaso && c.idCompania === idCompania)) {
+          localActuacionesCaso = localActuacionesCaso.filter(a => a.id !== id);
         }
       }
       res.json({ success: true });
@@ -3880,7 +4348,9 @@ async function startServer() {
       let avisoCabys: string | undefined;
       // Desactivar un servicio ya existente no se bloquea por datos viejos (no se va a facturar):
       // las validaciones corren al crearlo, editarlo o volver a activarlo.
-      const soloDesactiva = !!s.id && s.activo === false;
+      // id 0 o ausente = servicio nuevo (el id lo asigna el servidor); un id > 0 debe ser de esta empresa.
+      const idServicio = Number(s.id) || 0;
+      const soloDesactiva = idServicio > 0 && s.activo === false;
       if (codigoCabys && !soloDesactiva) {
         if (!/^\d{13}$/.test(codigoCabys)) return res.status(400).json({ error: "El código CABYS debe tener 13 dígitos." });
         const verificado = await verificarCabys(codigoCabys);
@@ -3901,20 +4371,19 @@ async function startServer() {
       const responder = (servicio: any) => res.json(avisoCabys ? { ...servicio, aviso: avisoCabys } : servicio);
 
       if (dbConnected && pool) {
-        if (s.id) {
+        if (idServicio > 0) {
           // Scoped by idCompania too — see comment on the equivalent usuarios check above.
           // `stock` NUNCA se toca aquí — solo POST /api/servicios/:id/ajustar-stock puede
           // cambiarlo, para que cada cambio de existencias quede en movimientos_inventario en
           // vez de poder sobreescribirse en silencio desde este formulario genérico.
-          const [exists] = await pool.query("SELECT id_servicio FROM servicios WHERE id_servicio = ? AND idCompania = ?", [s.id, parseInt(s.idCompania)]);
-          if ((exists as any).length > 0) {
-            await pool.query(
-              "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ? WHERE id_servicio = ?",
-              [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, s.id]
-            );
-            const [refreshed] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [s.id]);
-            return responder(servicioParaCliente((refreshed as any[])[0]));
-          }
+          const [exists] = await pool.query("SELECT id_servicio FROM servicios WHERE id_servicio = ? AND idCompania = ?", [idServicio, s.idCompania]);
+          if ((exists as any).length === 0) return res.status(404).json({ error: "Servicio no encontrado." });
+          await pool.query(
+            "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ? WHERE id_servicio = ? AND idCompania = ?",
+            [s.idCompania, s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, idServicio, s.idCompania]
+          );
+          const [refreshed] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [idServicio]);
+          return responder(servicioParaCliente((refreshed as any[])[0]));
         }
 
         const stockInicial = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
@@ -3939,10 +4408,12 @@ async function startServer() {
         s.costoUnitario = costoUnitario;
         s.codigoBarras = codigoBarras;
         s.modalidad = modalidad;
-        if (s.id && localServicios.some(item => item.id === s.id)) {
-          const existente = localServicios.find(item => item.id === s.id)!;
+        if (idServicio > 0) {
+          const existente = localServicios.find(item => item.id === idServicio && item.idCompania === s.idCompania);
+          if (!existente) return res.status(404).json({ error: "Servicio no encontrado." });
+          s.id = idServicio;
           s.stock = existente.stock; // igual que en modo MySQL: el stock no se toca aquí
-          localServicios = localServicios.map(item => item.id === s.id ? s : item);
+          localServicios = localServicios.map(item => item.id === idServicio ? s : item);
         } else {
           s.id = Math.max(0, ...localServicios.map(item => item.id)) + 1;
           s.stock = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
@@ -4055,14 +4526,30 @@ async function startServer() {
       if (!company) return res.status(404).json({ error: "Empresa no encontrada." });
 
       const nombresExistentes = new Set(existentes.map(s => s.nombre));
-      const porAgregar = serviciosDefectoParaPerfil(company.perfilCompania).filter(s => !nombresExistentes.has(s.nombre));
+      // Perfil Legal con BD: el catálogo sugerido sale de servicios_defecto_perfil. Los demás perfiles (y el
+      // modo sin BD) usan la lista de siempre.
+      let defecto: Array<Omit<Servicio, "id" | "idCompania">>;
+      if (dbConnected && pool && company.perfilCompania === "Legal") {
+        const [filas] = await pool.query(
+          "SELECT nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, precioVariable FROM servicios_defecto_perfil WHERE perfil = ? AND activo = 1 ORDER BY orden, id",
+          [company.perfilCompania]
+        );
+        defecto = (filas as any[]).map(f => ({
+          tipo: "SERVICIO" as const, stock: null, stockMinimo: null, costoUnitario: null, codigoBarras: null,
+          nombre: f.nombre, precio: f.precioVariable ? 0 : Number(f.precio), porcentajeIva: f.porcentajeIva != null ? Number(f.porcentajeIva) : null,
+          duracionMinutos: f.duracionMinutos, codigoCabys: f.codigoCabys, unidadMedida: f.unidadMedida, activo: true, precioVariable: !!f.precioVariable
+        }));
+      } else {
+        defecto = serviciosDefectoParaPerfil(company.perfilCompania);
+      }
+      const porAgregar = defecto.filter(s => !nombresExistentes.has(s.nombre));
 
       const agregados: Servicio[] = [];
       for (const s of porAgregar) {
         if (dbConnected && pool) {
           const [result] = await pool.query(
-            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, s.nombre, s.precio, s.porcentajeIva, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.activo ? 1 : 0]
+            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [idCompania, s.nombre, s.precio, s.porcentajeIva, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.activo ? 1 : 0, s.precioVariable ? 1 : 0]
           );
           agregados.push({ ...s, id: (result as any).insertId, idCompania });
         } else {
@@ -4093,9 +4580,10 @@ async function startServer() {
 
   function vistaConfigVacia(idCompania: number) {
     // Sin fila todavía: los valores por omisión reales son los DEFAULT de las columnas (la fila se
-    // crea al guardar o al emitir el primer comprobante).
+    // crea al guardar o al emitir el primer comprobante). Sin configuración se factura en pruebas
+    // locales (ver leerAmbienteHacienda), y la pantalla lo muestra así.
     return {
-      idCompania, ambiente: 'SANDBOX', usuarioAtv: '', tienePasswordAtv: false,
+      idCompania, ambiente: 'PRUEBAS_LOCAL', usuarioAtv: '', tienePasswordAtv: false,
       tieneCertificado: false, certificadoNombreArchivo: null, certificadoVenceEn: null,
       ultimoConsecutivo: 0, ultimoConsecutivoNc: 0, ultimoConsecutivoNd: 0, ultimoConsecutivoTe: 0,
       sucursal: null, terminal: null, numeracionMinimaFe: 0, numeracionMinimaNc: 0, numeracionMinimaNd: 0, numeracionMinimaTe: 0,
@@ -4352,7 +4840,7 @@ async function startServer() {
       }
       const n = NUMERACION_POR_TIPO[desglose.tipoDocumento];
       if (dbConnected && pool) {
-        await pool.query("INSERT IGNORE INTO compania_hacienda_config (id_compania) VALUES (?)", [idCompania]);
+        await pool.query("INSERT IGNORE INTO compania_hacienda_config (id_compania, ambiente) VALUES (?, 'PRUEBAS_LOCAL')", [idCompania]);
         await pool.query(`UPDATE compania_hacienda_config SET ${n.ultimo} = GREATEST(${n.ultimo}, ?) WHERE id_compania = ?`, [desglose.secuencial, idCompania]);
       } else {
         const cfg = configLocalHacienda(idCompania);
@@ -4446,6 +4934,19 @@ async function startServer() {
       if (!row || !row.usuarioAtv || !row.passwordAtvCifrado) return null;
       return { ambiente: row.ambiente, usuarioAtv: row.usuarioAtv, passwordAtv: decryptSecret(row.passwordAtvCifrado) };
     }
+  }
+
+  /**
+   * Ambiente de Hacienda de la empresa leído solo de la configuración (no de las credenciales ATV): una
+   * empresa en PRUEBAS_LOCAL puede no tener usuario/clave ATV y aun así emitir comprobantes de prueba.
+   * Sin fila de configuración es PRUEBAS_LOCAL, igual que configLocalHacienda.
+   */
+  async function leerAmbienteHacienda(idCompania: number): Promise<"SANDBOX" | "PRODUCCION" | "PRUEBAS_LOCAL"> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT ambiente FROM compania_hacienda_config WHERE id_compania = ?", [idCompania]);
+      return (rows as any[])[0]?.ambiente ?? "PRUEBAS_LOCAL";
+    }
+    return localHaciendaConfigs.find(c => c.idCompania === idCompania)?.ambiente ?? "PRUEBAS_LOCAL";
   }
 
   // Modo sin BD: la configuración de Hacienda solo existía si alguien la guardó, y los contadores
@@ -4808,7 +5309,7 @@ async function startServer() {
       const consulta = `SELECT ${n.ultimo} AS ultimo, ${n.minimo} AS minimo, sucursal, terminal FROM compania_hacienda_config WHERE id_compania = ? FOR UPDATE`;
       let [rows] = await connection.query(consulta, [idCompania]);
       if ((rows as any[]).length === 0) {
-        await connection.query("INSERT INTO compania_hacienda_config (id_compania) VALUES (?) ON DUPLICATE KEY UPDATE id_compania = id_compania", [idCompania]);
+        await connection.query("INSERT INTO compania_hacienda_config (id_compania, ambiente) VALUES (?, 'PRUEBAS_LOCAL') ON DUPLICATE KEY UPDATE id_compania = id_compania", [idCompania]);
         [rows] = await connection.query(consulta, [idCompania]);
       }
       const row = (rows as any[])[0];
@@ -4826,6 +5327,27 @@ async function startServer() {
   async function estadoConfigEmision(idCompania: number): Promise<{ certificadoVenceEn: string | null; correoAutomatico: boolean }> {
     const vista = await vistaConfigHacienda(idCompania);
     return { certificadoVenceEn: vista.certificadoVenceEn ?? null, correoAutomatico: vista.correoAutomatico !== false };
+  }
+
+  /**
+   * Valida un caso legal opcional ligado a una factura o cita: debe existir en la empresa de la sesión
+   * y ser del mismo cliente (400). Con `mensajeSiCerrado`, además rechaza (409) un caso CERRADO con ese
+   * mensaje. Devuelve el error o null si no hay caso o es válido.
+   */
+  async function errorCasoDeCliente(idCaso: number | null, idCompania: number, idPaciente: number, mensajeSiCerrado?: string): Promise<{ status: number; error: string } | null> {
+    if (idCaso == null) return null;
+    if (!Number.isInteger(idCaso)) return { status: 400, error: "El caso indicado no es válido." };
+    let caso: { idPaciente: number; estado: string } | undefined;
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT idPaciente, estado FROM casos_legales WHERE id = ? AND idCompania = ?", [idCaso, idCompania]);
+      caso = (rows as any[])[0];
+    } else {
+      caso = localCasos.find(c => c.id === idCaso && c.idCompania === idCompania);
+    }
+    if (!caso) return { status: 400, error: "El caso indicado no existe en la empresa." };
+    if (Number(caso.idPaciente) !== idPaciente) return { status: 400, error: "El caso indicado pertenece a otro cliente." };
+    if (mensajeSiCerrado && caso.estado === "CERRADO") return { status: 409, error: mensajeSiCerrado };
+    return null;
   }
 
   interface DocumentoNuevo {
@@ -4847,6 +5369,8 @@ async function startServer() {
     mediosPago: MedioPagoComprobante[];
     montoRecibido: number | null;
     idFacturaReferencia: number | null;
+    /** Caso legal al que pertenece el comprobante (perfil Legal); las notas heredan el de su factura. */
+    idCaso?: number | null;
     motivoAnulacion: string | null;
     xmlFirmado: string | null;
     receptor: ReceptorSnapshot;
@@ -4864,12 +5388,12 @@ async function startServer() {
         `INSERT INTO facturas (idCompania, idCita, id_consulta, idPaciente, clave, consecutivo, fechaEmision, ambiente, subtotal, totalIva, total, estado, mensajeError, creadaEn,
           condicionVenta, tipoDocumento, idFacturaReferencia, motivoAnulacion, medioPago, montoRecibido, plazoCredito, xml_firmado, respuesta_hacienda,
           receptor_tipo_id, receptor_numero, receptor_nombre, receptor_correo, receptor_actividad, receptor_es_tercero, correo_copia_paciente,
-          medios_pago, total_descuentos, hacienda_intentos, hacienda_post_realizado, hacienda_procesando_hasta, nota_efecto, efectos_aplicados, hacienda_origen_legado)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0)`,
+          medios_pago, total_descuentos, hacienda_intentos, hacienda_post_realizado, hacienda_procesando_hasta, nota_efecto, efectos_aplicados, hacienda_origen_legado, idCaso)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?)`,
         [d.idCompania, d.idCita, d.idConsulta, d.idPaciente, d.clave, d.consecutivo, d.fechaEmision, d.ambiente, d.resumen.totalVentaNeta, d.resumen.totalImpuesto, d.resumen.totalComprobante,
           d.estado, d.mensajeError, creadaEn, d.condicionVenta, d.tipoDocumento, d.idFacturaReferencia, d.motivoAnulacion, medioPrincipal, d.montoRecibido, d.plazoCredito, d.xmlFirmado,
           d.receptor.tipoIdentificacion, d.receptor.identificacion, recortarDetalle(d.receptor.nombre, LARGOS_RECEPTOR.nombre), d.receptor.correo, d.receptor.codigoActividad, d.receptor.esTercero ? 1 : 0, d.correoCopiaPaciente ? 1 : 0,
-          JSON.stringify(d.mediosPago), d.resumen.totalDescuentos, d.procesandoHasta, d.notaEfecto, d.notaEfecto ? 0 : 1]
+          JSON.stringify(d.mediosPago), d.resumen.totalDescuentos, d.procesandoHasta, d.notaEfecto, d.notaEfecto ? 0 : 1, d.idCaso ?? null]
       );
       const id = (result as any).insertId;
       await guardarLineasFactura(connection, id, d.lineas);
@@ -4881,7 +5405,7 @@ async function startServer() {
       fechaEmision: d.fechaEmision, ambiente: d.ambiente as any, lineas: d.lineas, subtotal: d.resumen.totalVentaNeta, totalIva: d.resumen.totalImpuesto,
       total: d.resumen.totalComprobante, estado: d.estado as any, mensajeError: d.mensajeError, creadaEn, condicionVenta: d.condicionVenta,
       tipoDocumento: d.tipoDocumento as any, idFacturaReferencia: d.idFacturaReferencia, motivoAnulacion: d.motivoAnulacion, medioPago: medioPrincipal,
-      montoRecibido: d.montoRecibido, plazoCredito: d.plazoCredito,
+      montoRecibido: d.montoRecibido, plazoCredito: d.plazoCredito, idCaso: d.idCaso ?? null,
       ...({
         xmlFirmado: d.xmlFirmado, respuestaHacienda: null, receptorSnapshot: d.receptor, correoCopiaPaciente: d.correoCopiaPaciente,
         mediosPago: d.mediosPago, totalDescuentos: d.resumen.totalDescuentos, haciendaIntentos: 0, haciendaPostRealizado: false,
@@ -4960,6 +5484,7 @@ async function startServer() {
     return {
       ...resto,
       idConsulta: doc.idConsulta ?? doc.id_consulta ?? null,
+      idCaso: doc.idCaso ?? null,
       lineas: lineas ?? (typeof doc.lineas === "string" ? JSON.parse(doc.lineas) : doc.lineas) ?? [],
       receptorNombre: snap?.nombre ?? doc.receptorNombre ?? null,
       receptorIdentificacion: snap?.identificacion ?? doc.receptorIdentificacion ?? null,
@@ -5636,9 +6161,9 @@ async function startServer() {
       if (!dbConnected || !pool) return res.json([]);
       const company = await fetchCompanyById(sessionOf(req).idCompania);
       const perfil = company?.perfilCompania;
-      // 'Ambas' ve los dos perfiles; Spa o Legal solo los generales.
-      const perfiles: string[] = perfil === "Ambas" ? ["Fisioterapia", "Nutrición"] : perfil === "Fisioterapia" || perfil === "Nutrición" ? [perfil] : [];
-      perfiles.push("General");
+      // 'Ambas' ve los dos perfiles; Legal solo los suyos (los generales son de salud); Spa solo los generales.
+      const perfiles: string[] = perfil === "Ambas" ? ["Fisioterapia", "Nutrición"] : perfil === "Fisioterapia" || perfil === "Nutrición" || perfil === "Legal" ? [perfil] : [];
+      if (perfil !== "Legal") perfiles.push("General");
       const [rows] = await pool.query(
         `SELECT codigo, descripcion, impuesto, perfil FROM cabys_sugeridos WHERE activo = 1 AND perfil IN (?) ORDER BY perfil = 'General', perfil, orden, id`,
         [perfiles]
@@ -5654,9 +6179,49 @@ async function startServer() {
     }
   });
 
+  /**
+   * IVA sugerido para cada código de actividad: gana el prefijo activo más largo de actividades_iva.
+   * Sin BD o sin la tabla (migración sin aplicar) todo queda en null, sin error.
+   */
+  async function ivaSugeridoPorActividad(codigos: string[]): Promise<Array<number | null>> {
+    if (!dbConnected || !pool || codigos.length === 0) return codigos.map(() => null);
+    let reglas: Array<{ prefijo: string; iva: number }>;
+    try {
+      const [rows] = await pool.query("SELECT prefijo, porcentajeIva FROM actividades_iva WHERE activo = 1");
+      reglas = (rows as any[]).map(r => ({ prefijo: String(r.prefijo), iva: Number(r.porcentajeIva) }));
+    } catch {
+      return codigos.map(() => null);
+    }
+    return codigos.map(codigo => {
+      const limpio = String(codigo || '').trim();
+      const regla = reglas.filter(r => limpio.startsWith(r.prefijo)).sort((a, b) => b.prefijo.length - a.prefijo.length)[0];
+      return regla ? regla.iva : null;
+    });
+  }
+
+  async function contribuyenteConIva(identificacion: string) {
+    const c = await consultarContribuyente(await parametroRequerido("hacienda_api_publica_url"), identificacion);
+    const ivas = await ivaSugeridoPorActividad(c.actividades.map(a => a.codigo));
+    return { ...c, actividades: c.actividades.map((a, i) => ({ ...a, ivaSugerido: ivas[i] })) };
+  }
+
   app.get("/api/hacienda/contribuyente/:identificacion", requireAuth, async (req, res) => {
     try {
-      res.json(await consultarContribuyente(await parametroRequerido("hacienda_api_publica_url"), req.params.identificacion));
+      res.json(await contribuyenteConIva(req.params.identificacion));
+    } catch (err: any) {
+      responderErrorHacienda(res, err, "Consulta de contribuyente");
+    }
+  });
+
+  // Consulta pública para el registro de una empresa nueva (sin sesión): solo lo necesario para precargar el formulario.
+  app.get("/api/public/hacienda/contribuyente/:identificacion", async (req, res) => {
+    try {
+      const c = await contribuyenteConIva(req.params.identificacion);
+      res.json({
+        nombre: c.nombre,
+        tipoIdentificacion: c.tipoIdentificacion,
+        actividades: c.actividades.map(a => ({ codigo: a.codigo, descripcion: a.descripcion, estado: a.estado, ivaSugerido: a.ivaSugerido }))
+      });
     } catch (err: any) {
       responderErrorHacienda(res, err, "Consulta de contribuyente");
     }
@@ -5841,7 +6406,7 @@ async function startServer() {
           // (la copia guardada en el comprobante o, en los anteriores, la del paciente, con el JOIN
           // acotado a la misma empresa). Nada clínico.
           `SELECT f.id_factura, f.id_consulta, f.idCompania, f.idCita, f.idPaciente, f.clave, f.consecutivo, f.fechaEmision, f.ambiente, f.subtotal, f.totalIva, f.total,
-                  f.estado, f.mensajeError, f.creadaEn, f.condicionVenta, f.tipoDocumento, f.idFacturaReferencia, f.motivoAnulacion, f.medioPago, f.montoRecibido, f.plazoCredito,
+                  f.estado, f.mensajeError, f.creadaEn, f.condicionVenta, f.tipoDocumento, f.idFacturaReferencia, f.idCaso, f.motivoAnulacion, f.medioPago, f.montoRecibido, f.plazoCredito,
                   f.receptor_tipo_id, f.receptor_numero, f.receptor_nombre, f.receptor_correo, f.receptor_actividad, f.receptor_es_tercero, f.correo_copia_paciente,
                   f.medios_pago, f.total_descuentos, f.hacienda_intentos, f.hacienda_consultas, f.hacienda_proximo_intento, f.hacienda_ultimo_intento, f.hacienda_error_detalle,
                   f.correo_enviado, f.correo_enviado_en, f.correo_error,
@@ -5987,6 +6552,7 @@ async function startServer() {
       const idCita = body.idCita != null ? parseInt(body.idCita) : null;
       const idConsulta = body.idConsulta != null ? parseInt(body.idConsulta) : null;
       const idPaciente = parseInt(body.idPaciente);
+      const idCaso = body.idCaso != null && body.idCaso !== "" ? parseInt(body.idCaso) : null;
       const condicionVenta = String(body.condicionVenta || "01");
       const montoRecibidoBody = body.montoRecibido != null && String(body.montoRecibido).trim() !== '' ? parseFloat(body.montoRecibido) : null;
       const modoPrueba = body.modoPrueba === true;
@@ -6040,6 +6606,11 @@ async function startServer() {
       if (!company) return res.status(404).json({ error: "Empresa no encontrada." });
       if (!paciente) return res.status(404).json({ error: "Paciente no encontrado." });
 
+      // Caso legal opcional: debe ser de la empresa y del mismo cliente que se factura.
+      // Un caso cerrado no admite comprobantes nuevos (las notas de crédito/débito no pasan por aquí).
+      const errorCaso = await errorCasoDeCliente(idCaso, idCompania, idPaciente, "El caso está cerrado; reábralo para facturarlo.");
+      if (errorCaso) return res.status(errorCaso.status).json({ error: errorCaso.error });
+
       // Receptor y tipo de comprobante: lo decide el servidor (Factura 01 con receptor identificado;
       // si no, Tiquete 04 sin <Receptor>). Nunca se confía en lo que diga el navegador.
       const receptorResuelto = await resolverReceptor(body.receptor, paciente, idCompania);
@@ -6066,16 +6637,15 @@ async function startServer() {
       if (condicionVenta === "02" && !(Number.isInteger(plazoCredito) && (plazoCredito as number) > 0)) {
         return res.status(400).json({ error: "Indique un plazo de crédito en días (número entero mayor que cero)." });
       }
-      if (!company.provincia || !company.canton || !company.distrito || !company.otrasSenas) {
-        return res.status(400).json({ error: "Configure la ubicación fiscal de la empresa (provincia/cantón/distrito/señas) en Configuración de Empresa antes de facturar." });
-      }
 
       const cert = await cargarCertificadoEmpresa(idCompania);
       const credenciales = await cargarCredencialesAtv(idCompania);
+      // El ambiente sale de la configuración, no de las credenciales: en PRUEBAS_LOCAL puede no haber ATV.
+      const ambienteEmpresa = await leerAmbienteHacienda(idCompania);
 
       // El modo prueba (por factura, o por ambiente de empresa PRUEBAS_LOCAL) nunca firma ni
       // envía nada a Hacienda — así que tampoco exige certificado ni credenciales ATV.
-      const omitirEnvioHacienda = modoPrueba || credenciales?.ambiente === "PRUEBAS_LOCAL";
+      const omitirEnvioHacienda = modoPrueba || ambienteEmpresa === "PRUEBAS_LOCAL";
 
       // La empresa de plataforma puede tener datos de demostración, pero nunca emite ante Hacienda
       // (un comprobante de prueba que no sale del servidor sí se permite).
@@ -6083,15 +6653,25 @@ async function startServer() {
         return res.status(403).json({ error: MENSAJE_PLATAFORMA_SIN_COMPROBANTES });
       }
 
-      // Validaciones previas a la transmisión, ANTES de reservar un consecutivo.
+      // Validaciones previas a la transmisión, ANTES de reservar un consecutivo. Todos los problemas de
+      // configuración (la ubicación fiscal incluida) se devuelven juntos para corregirlos de una vez.
+      const problemas: string[] = [];
+      // Datos del emisor que un comprobante de prueba no bloquea pero conviene avisar (se devuelven como advertencias).
+      let advertencias: string[] = [];
       if (!omitirEnvioHacienda) {
         const { certificadoVenceEn } = await estadoConfigEmision(idCompania);
-        const problemas = [
+        problemas.push(
           ...problemasEmisor(company),
           ...problemasTransmision({ tieneCertificado: !!cert, certificadoVenceEn, tieneCredencialesAtv: !!credenciales }, fechaCR())
-        ];
-        if (problemas.length > 0) return res.status(400).json({ error: problemas.join(" "), problemas });
+        );
+      } else {
+        advertencias = problemasEmisor(company);
+        // Un comprobante de prueba no se transmite, pero su XML igual lleva la ubicación fiscal del emisor.
+        if (!company.provincia || !company.canton || !company.distrito || !company.otrasSenas) {
+          problemas.push("Configure la ubicación fiscal de la empresa (provincia/cantón/distrito/señas) en Configuración de Empresa antes de facturar.");
+        }
       }
+      if (problemas.length > 0) return res.status(400).json({ error: problemas.join(" "), problemas });
 
       // Líneas: servicio de la empresa, CABYS, cantidad, existencias, descuento y <Detalle>.
       const codigoDescuento = String(body.codigoDescuento || p.codigoDescuentoDefecto);
@@ -6110,7 +6690,9 @@ async function startServer() {
         if (traeMonto && !esPrecioVariable) {
           return res.status(400).json({ error: `El servicio "${servicio.nombre}" no es de precio variable: su precio sale del catálogo.` });
         }
-        const cantidad = esPrecioVariable ? 1 : parseFloat((l.cantidad as any) || 1);
+        // Sin cantidad (undefined) es 1; una cantidad explícita 0, null, negativa o no numérica se rechaza abajo.
+        const cantidadEnviada: unknown = l.cantidad;
+        const cantidad = esPrecioVariable || cantidadEnviada === undefined ? 1 : (typeof cantidadEnviada === "string" && cantidadEnviada.trim() === "" ? NaN : Number(cantidadEnviada));
         if (!Number.isFinite(cantidad) || cantidad <= 0) return res.status(400).json({ error: `La cantidad de "${servicio.nombre}" debe ser mayor a 0.` });
         if (servicio.tipo === 'ARTICULO' && (servicio.stock || 0) < cantidad) {
           return res.status(400).json({ error: `Existencias insuficientes de "${servicio.nombre}" (disponible: ${servicio.stock || 0}, solicitado: ${cantidad}).` });
@@ -6183,6 +6765,7 @@ async function startServer() {
       // El vuelto solo tiene sentido si parte se pagó en efectivo.
       const montoRecibido = mediosPago.some(m => m.tipo === "01") ? montoRecibidoBody : null;
 
+      // Igual que antes: sin credenciales ATV el comprobante simulado queda como PRUEBAS_LOCAL.
       const ambiente = credenciales?.ambiente ?? "PRUEBAS_LOCAL";
       const mensajeSimulada = modoPrueba && credenciales?.ambiente !== "PRUEBAS_LOCAL"
         ? "Modo prueba activado para este comprobante — no se envió a Hacienda."
@@ -6234,7 +6817,7 @@ async function startServer() {
         const id = await insertarDocumento(connection, {
           idCompania, idCita, idConsulta, idPaciente, tipoDocumento, clave, consecutivo, fechaEmision: fechaEmisionTexto, ambiente,
           lineas: lineasCalculadas, resumen, estado: omitirEnvioHacienda ? "SIMULADA" : "PENDIENTE", mensajeError: omitirEnvioHacienda ? mensajeSimulada : null,
-          condicionVenta, plazoCredito, mediosPago, montoRecibido, idFacturaReferencia: null, motivoAnulacion: null, xmlFirmado,
+          condicionVenta, plazoCredito, mediosPago, montoRecibido, idFacturaReferencia: null, idCaso, motivoAnulacion: null, xmlFirmado,
           receptor, correoCopiaPaciente, notaEfecto: null, procesandoHasta
         });
 
@@ -6280,6 +6863,11 @@ async function startServer() {
           if (err.code === "ER_DUP_ENTRY" && idConsulta != null) {
             return res.status(409).json({ error: "Esta consulta ya fue facturada." });
           }
+          // Un monto o texto que no cabe en las columnas: enTransaccion ya hizo rollback (el consecutivo
+          // reservado vuelve atrás). Mensaje claro, sin filtrar el SQL.
+          if (["ER_WARN_DATA_OUT_OF_RANGE", "ER_DATA_OUT_OF_RANGE", "ER_DATA_TOO_LONG"].includes(err.code) || [1264, 1406, 1690].includes(err.errno)) {
+            return res.status(400).json({ error: "Los montos superan lo que admite el comprobante." });
+          }
           if (err.status) return res.status(err.status).json({ error: err.message });
           throw err;
         }
@@ -6294,7 +6882,8 @@ async function startServer() {
 
       if (omitirEnvioHacienda) {
         const doc = await cargarFacturaPorId(id);
-        return res.json(documentoParaCliente(doc, await lineasDeFactura(doc)));
+        const vista = documentoParaCliente(doc, await lineasDeFactura(doc));
+        return res.json(advertencias.length > 0 ? { ...vista, advertencias } : vista);
       }
       // Ya está guardado (PENDIENTE, con su XML firmado): un intento de transmisión ahora mismo. Si
       // no se resuelve, la cola lo sigue en segundo plano.
@@ -6383,6 +6972,10 @@ async function startServer() {
   // se emitió la factura: una clave de SANDBOX no existe en PRODUCCIÓN, y Hacienda rechazaría la
   // Nota para siempre.
   async function exigirConfigHacienda(idCompania: number, ambienteFactura: string, company?: Company): Promise<{ cert: CertificadoEmpresa; credenciales: CredencialesAtv }> {
+    // En pruebas locales no hay nada que transmitir: se avisa eso y no la falta de credenciales ATV.
+    if (await leerAmbienteHacienda(idCompania) === "PRUEBAS_LOCAL") {
+      throw Object.assign(new Error("La empresa está en ambiente de pruebas locales: no se puede transmitir una Nota sobre un comprobante que Hacienda aceptó."), { status: 400 });
+    }
     const credenciales = await cargarCredencialesAtv(idCompania);
     const cert = await cargarCertificadoEmpresa(idCompania);
     const { certificadoVenceEn } = await estadoConfigEmision(idCompania);
@@ -6809,7 +7402,7 @@ async function startServer() {
       return insertarDocumento(connection, {
         idCompania: factura.idCompania, idCita: null, idConsulta: null, idPaciente: factura.idPaciente, tipoDocumento, clave, consecutivo,
         fechaEmision: fechaEmisionCR(fechaEmision), ambiente: credenciales.ambiente, lineas, resumen, estado: "PENDIENTE", mensajeError: null,
-        condicionVenta, plazoCredito, mediosPago, montoRecibido: null, idFacturaReferencia: factura.id, motivoAnulacion: motivo, xmlFirmado,
+        condicionVenta, plazoCredito, mediosPago, montoRecibido: null, idFacturaReferencia: factura.id, idCaso: factura.idCaso ?? null, motivoAnulacion: motivo, xmlFirmado,
         receptor, correoCopiaPaciente: !!Number(leerCampo(factura, "correo_copia_paciente", "correoCopiaPaciente") ?? 0), notaEfecto, procesandoHasta
       });
     };
@@ -7490,7 +8083,7 @@ async function startServer() {
       const ok = problemas.length === 0 && !!idp?.ok;
       const verificadaEn = ok ? new Date() : null;
       if (dbConnected && pool) {
-        await pool.query("INSERT IGNORE INTO compania_hacienda_config (id_compania) VALUES (?)", [idCompania]);
+        await pool.query("INSERT IGNORE INTO compania_hacienda_config (id_compania, ambiente) VALUES (?, 'PRUEBAS_LOCAL')", [idCompania]);
         await pool.query("UPDATE compania_hacienda_config SET config_verificada = ?, config_verificada_en = ? WHERE id_compania = ?", [ok ? 1 : 0, verificadaEn, idCompania]);
       } else {
         const cfg = configLocalHacienda(idCompania);
@@ -7613,6 +8206,13 @@ async function startServer() {
     return true;
   }
 
+  // `creadoEn` es un instante UTC (lo escribe fn_iso_ahora() en los procedimientos): su "día" en UTC puede ser
+  // el siguiente al de Costa Rica (11 p. m. CR = 05:00 UTC del día siguiente). Se entrega además el día de CR.
+  const diaCRDeInstante = (instante: unknown): string => {
+    const d = new Date(String(instante));
+    return Number.isNaN(d.getTime()) ? String(instante ?? "").slice(0, 10) : fechaCR(d);
+  };
+
   app.get("/api/saldos-favor", requireAuth, async (req, res) => {
     try {
       const idCompania = sessionOf(req).idCompania;
@@ -7631,13 +8231,14 @@ async function startServer() {
           if (!porSaldo.has(m.idSaldoFavor)) porSaldo.set(m.idSaldoFavor, []);
           porSaldo.get(m.idSaldoFavor)!.push({ ...m, monto: Number(m.monto) });
         }
-        res.json((saldos as any[]).map(s => ({ ...s, monto: Number(s.monto), saldoDisponible: Number(s.saldoDisponible), movimientos: porSaldo.get(s.id) || [] })));
+        res.json((saldos as any[]).map(s => ({ ...s, monto: Number(s.monto), saldoDisponible: Number(s.saldoDisponible), fechaCreacion: diaCRDeInstante(s.creadoEn), movimientos: porSaldo.get(s.id) || [] })));
       } else {
         res.json(localSaldosFavor
           .filter(s => s.idCompania === idCompania)
           .sort((a, b) => b.id - a.id)
           .map(s => ({
             ...s,
+            fechaCreacion: diaCRDeInstante(s.creadoEn),
             clienteNombre: localPatients.find(p => p.id === s.idPaciente && p.idCompania === idCompania)?.nombreCompleto ?? null,
             consecutivoOrigen: (localFacturas.find(f => f.id === s.idFacturaOrigen && f.idCompania === idCompania) as any)?.consecutivo ?? null,
             movimientos: localSaldosFavorMov.filter(m => m.idSaldoFavor === s.id)
@@ -10254,8 +10855,17 @@ async function startServer() {
       } else {
         companies = localCompanies.filter(c => c.estadoSaas === "ACTIVA" && !esCompaniaPlataforma(c.id));
       }
+      // Términos por perfil: una sola lectura de perfiles_compania (si falla, null para todas).
+      const terminosPorPerfil = new Map<string, Company["terminos"]>();
+      if (dbConnected && pool) {
+        try {
+          const [filas] = await pool.query("SELECT perfil, terminoEmpresa, terminoPersona, terminoPersonas FROM perfiles_compania");
+          for (const f of filas as any[]) terminosPorPerfil.set(f.perfil, terminosDeFila(f.perfil, f));
+        } catch { /* migración sin aplicar: sin términos */ }
+      }
       res.json(companies.map(c => ({
         id: c.id,
+        ...(terminosPorPerfil.get(c.perfilCompania) ? { terminos: terminosPorPerfil.get(c.perfilCompania) } : {}), // solo Legal
         nombreComercial: c.nombreComercial,
         perfilCompania: c.perfilCompania,
         logoUrl: c.logoUrl,
@@ -10268,6 +10878,17 @@ async function startServer() {
         whatsappReservas: c.whatsappReservas || null,
         mensajeWhatsappReservas: c.mensajeWhatsappReservas || null
       })));
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Perfiles de empresa y su IVA por defecto (para el registro). Solo esos dos campos; sin sesión.
+  app.get("/api/public/perfiles-compania", async (_req, res) => {
+    try {
+      if (!(dbConnected && pool)) return res.json([]);
+      const [rows] = await pool.query("SELECT perfil, ivaPorDefecto FROM perfiles_compania ORDER BY perfil");
+      res.json((rows as any[]).map(r => ({ perfil: r.perfil, ivaPorDefecto: Number(r.ivaPorDefecto) })));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -10315,7 +10936,8 @@ async function startServer() {
         precio: s.precio,
         precioConIva: precioConIva(s.precio, ivaEfectivo(s, ivaDefecto)),
         duracionMinutos: s.duracionMinutos,
-        modalidad: normalizarModalidad(s.modalidad)
+        modalidad: normalizarModalidad(s.modalidad),
+        precioVariable: !!s.precioVariable
       })));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -10331,13 +10953,16 @@ async function startServer() {
       }
       const idCompania = parseInt(req.params.id);
       if (esCompaniaPlataforma(idCompania)) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
-      const identificacion = req.params.identificacion;
+      // Se compara normalizado (sin guiones ni espacios, mayúsculas) en ambos lados.
+      const identificacion = normalizarIdentificacion(req.params.identificacion);
+      // Vacía tras normalizar («-», espacios): no se consulta, para no revelar a un paciente sin cédula.
+      if (!identificacion) return res.status(404).json({ error: "Paciente no encontrado." });
       let patient: Patient | undefined;
       if (dbConnected && pool) {
-        const [rows] = await pool.query("SELECT * FROM pacientes WHERE idCompania = ? AND identificacion = ?", [idCompania, identificacion]);
+        const [rows] = await pool.query(`SELECT * FROM pacientes WHERE idCompania = ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY activo DESC, id_paciente LIMIT 1`, [idCompania, identificacion]);
         patient = (rows as any[]).map(row => normalizeRow(row, 'id_paciente'))[0];
       } else {
-        patient = localPatients.find(p => p.idCompania === idCompania && p.identificacion === identificacion);
+        patient = localPatientPorIdentificacion(idCompania, identificacion);
       }
       if (!patient) return res.status(404).json({ error: "Paciente no encontrado." });
       res.json({ existe: true, nombre: (patient.nombreCompleto || "").trim().split(/\s+/)[0] || "" });
@@ -10579,7 +11204,7 @@ async function startServer() {
           }
 
           // Buscar o crear paciente por cédula
-          const [existing] = await connection.query("SELECT * FROM pacientes WHERE idCompania = ? AND identificacion = ?", [idCompania, pac.identificacion]);
+          const [existing] = await connection.query(`SELECT * FROM pacientes WHERE idCompania = ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY activo DESC, id_paciente LIMIT 1`, [idCompania, identificacionPublicaNormalizada(pac)]);
           paciente = (existing as any[]).map(row => normalizeRow(row, 'id_paciente'))[0];
 
           if (!paciente) {
@@ -10600,7 +11225,8 @@ async function startServer() {
               correoElectronico: pac.correoElectronico,
               situacionVivienda: "SOLO",
               tipoIdentificacion: pac.tipoIdentificacion,
-              identificacion: pac.identificacion,
+              // Tipo 01-04 con cédula válida: solo dígitos; si no, tal cual (la reserva nunca se rechaza por formato).
+              identificacion: identificacionParaGuardar(pac.tipoIdentificacion, pac.identificacion),
               telefono: pac.telefono,
               provinciaId: 1,
               cantonId: 101,
@@ -10691,7 +11317,7 @@ async function startServer() {
           return res.status(409).json({ error: "Ese horario ya no está disponible. Por favor escoja otro." });
         }
 
-        paciente = localPatients.find(p => p.idCompania === idCompania && p.identificacion === pac.identificacion);
+        paciente = localPatientPorIdentificacion(idCompania, identificacionPublicaNormalizada(pac));
 
         if (!paciente) {
           validarDatosPacienteNuevo(pac);
@@ -10711,7 +11337,7 @@ async function startServer() {
             correoElectronico: pac.correoElectronico,
             situacionVivienda: "SOLO",
             tipoIdentificacion: pac.tipoIdentificacion,
-            identificacion: pac.identificacion,
+            identificacion: identificacionParaGuardar(pac.tipoIdentificacion, pac.identificacion),
             telefono: pac.telefono,
             provinciaId: 1,
             cantonId: 101,

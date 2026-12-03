@@ -43,7 +43,7 @@ export default function OnlineBookingShare({ company }: OnlineBookingShareProps)
               Reservas en línea
             </span>
           }
-          description="Comparte este enlace con tus pacientes para que agenden su cita por su cuenta, sin necesidad de llamar."
+          description={`Comparte este enlace con tus ${company.perfilCompania === 'Legal' ? 'clientes' : 'pacientes'} para que agenden su cita por su cuenta, sin necesidad de llamar.`}
         />
         <CardBody className="space-y-5">
           {desactivadas && (

@@ -6,6 +6,7 @@ import { enlaceWhatsapp } from '../utils/whatsapp';
 import { aceptaReservaEnLinea, normalizarReservasEnLinea, tiposVisitaEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea, TipoVisita } from '../utils/reservasEnLinea';
 import { formatearColones } from '../utils/precios';
+import { terminosEmpresa, capitalizar, type TerminosEmpresa } from '../utils/terminosEmpresa';
 import { Avatar } from './ui/Avatar';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
@@ -26,6 +27,7 @@ interface ClinicaPublica {
   reservasEnLinea?: ReservasEnLinea;
   whatsappReservas?: string | null;
   mensajeWhatsappReservas?: string | null;
+  terminos?: TerminosEmpresa | null;
 }
 
 interface ProfesionalPublico {
@@ -42,7 +44,16 @@ interface ServicioPublico {
   precioConIva: number;
   duracionMinutos: number;
   modalidad?: 'CONSULTORIO' | 'DOMICILIO' | 'AMBOS';
+  precioVariable?: boolean;
 }
+
+// Un servicio de precio variable (o sin precio fijo) se fija al atender: no se muestra como ₡0,00.
+// El precio variable aplica a todo perfil. En Legal, un servicio sin tarifa fija (₡0) también se
+// ofrece «a convenir»; en los demás perfiles un precio fijo en 0 se muestra como siempre.
+const esPrecioAConvenir = (s: Pick<ServicioPublico, 'precio' | 'precioConIva' | 'precioVariable'>, esLegal: boolean) =>
+  s.precioVariable === true || (esLegal && !((s.precioConIva ?? s.precio) > 0));
+const textoPrecioServicio = (s: Pick<ServicioPublico, 'precio' | 'precioConIva' | 'precioVariable'>, esLegal: boolean) =>
+  esPrecioAConvenir(s, esLegal) ? 'Precio a convenir' : formatearColones(s.precioConIva ?? s.precio);
 
 // Pasos 1=clínica, 2=profesional, 3=servicio (se salta si la empresa no tiene
 // catálogo de servicios activos), 4=tipo de visita + horario, 5=dirección de
@@ -116,6 +127,11 @@ export default function PublicBooking() {
 
   const clinica = clinicas.find(c => c.id === clinicaId);
   const profesional = profesionales.find(p => p.id === profesionalId);
+  // Textos por perfil de la empresa elegida (genéricos mientras no hay una elegida)
+  const termino = terminosEmpresa(clinica);
+  const esLegalClinica = !!termino;
+  // Solo la etiqueta (el valor enviado sigue siendo CONSULTORIO): un despacho atiende en «oficina»
+  const lugarCita = esLegalClinica ? 'oficina' : 'consultorio';
 
   const reservasEnLinea = normalizarReservasEnLinea(clinica?.reservasEnLinea);
   const tiposPermitidos = tiposVisitaEnLinea(reservasEnLinea);
@@ -315,7 +331,7 @@ export default function PublicBooking() {
   // Reserva automática apagada para este tipo de visita => se pide el espacio por WhatsApp.
   const reservaAutomatica = tipoVisita === 'DOMICILIO' ? clinica?.reservaAutoDomicilio !== false : clinica?.reservaAutoConsultorio !== false;
   const mensajeSolicitud = clinica?.mensajeWhatsappReservas
-    || `Hola, quisiera solicitar un espacio para una cita ${tipoVisita === 'DOMICILIO' ? 'a domicilio' : 'en consultorio'}${servicio ? ` de ${servicio.nombre}` : ''}.${nombreCompleto.trim() ? ` Mi nombre es ${nombreCompleto.trim()}.` : ''}`;
+    || `Hola, quisiera solicitar un espacio para una cita ${tipoVisita === 'DOMICILIO' ? 'a domicilio' : `en ${lugarCita}`}${servicio ? ` de ${servicio.nombre}` : ''}.${nombreCompleto.trim() ? ` Mi nombre es ${nombreCompleto.trim()}.` : ''}`;
   const enlaceSolicitud = enlaceWhatsapp(clinica?.whatsappReservas, mensajeSolicitud);
   const enlaceClinicaCerrada = enlaceWhatsapp(clinica?.whatsappReservas, clinica?.mensajeWhatsappReservas || 'Hola, quisiera agendar una cita.');
 
@@ -327,7 +343,7 @@ export default function PublicBooking() {
       <span>Tipo de visita:</span>
       <Badge tone="brand">
         {tiposPermitidos[0] === 'DOMICILIO' ? <Home className="w-3 h-3" aria-hidden="true" /> : <Building2 className="w-3 h-3" aria-hidden="true" />}
-        {tiposPermitidos[0] === 'DOMICILIO' ? 'A domicilio' : 'En consultorio'}
+        {tiposPermitidos[0] === 'DOMICILIO' ? 'A domicilio' : `En ${lugarCita}`}
       </Badge>
     </p>
   ) : (
@@ -337,7 +353,7 @@ export default function PublicBooking() {
         value={tipoVisita}
         onChange={(v) => cambiarTipoVisita(v)}
         options={[
-          { value: 'CONSULTORIO', label: 'En consultorio', icon: <Building2 /> },
+          { value: 'CONSULTORIO', label: `En ${lugarCita}`, icon: <Building2 /> },
           { value: 'DOMICILIO', label: 'A domicilio', icon: <Home />, disabled: domicilioDeshabilitado }
         ]}
         className="[&>button]:min-h-12"
@@ -350,7 +366,7 @@ export default function PublicBooking() {
   const pasosVisibles: Paso[] = [1, 2, ...(serviciosOfrecidos.length > 0 ? [3 as Paso] : []), 4, ...(tipoVisita === 'DOMICILIO' ? [5 as Paso] : []), 6];
   const indicePaso = pasosVisibles.indexOf(paso);
   const NOMBRE_PASO: Record<Paso, string> = {
-    0: 'Reservas no disponibles', 1: 'Clínica', 2: 'Profesional', 3: 'Servicio', 4: 'Fecha y hora', 5: 'Dirección', 6: 'Sus datos', 7: 'Listo'
+    0: 'Reservas no disponibles', 1: termino ? capitalizar(termino.empresa) : 'Clínica', 2: 'Profesional', 3: 'Servicio', 4: 'Fecha y hora', 5: 'Dirección', 6: 'Sus datos', 7: 'Listo'
   };
 
   const fechaLegible = (f: string) => {
@@ -395,7 +411,8 @@ export default function PublicBooking() {
     </div>
   );
 
-  const totalConIva = servicio ? formatearColones(servicio.precioConIva ?? servicio.precio) : null;
+  const totalConIva = servicio ? textoPrecioServicio(servicio, esLegalClinica) : null;
+  const totalAConvenir = !!servicio && esPrecioAConvenir(servicio, esLegalClinica);
   const mostrarResumen = !!clinica && paso >= 2 && paso <= 6;
 
   // Contenido del resumen: columna lateral en escritorio y hoja inferior en móvil
@@ -405,7 +422,7 @@ export default function PublicBooking() {
         <div className="flex items-center gap-3">
           <img src={clinica.logoUrl} alt="" width={36} height={36} className="w-9 h-9 rounded-control object-cover border border-border shrink-0" referrerPolicy="no-referrer" />
           <div className="min-w-0">
-            <dt className="sr-only">Clínica</dt>
+            <dt className="sr-only">{termino ? capitalizar(termino.empresa) : 'Clínica'}</dt>
             <dd className="font-semibold text-fg truncate">{clinica.nombreComercial}</dd>
           </div>
         </div>
@@ -429,7 +446,7 @@ export default function PublicBooking() {
       {paso >= 4 && (
         <div>
           <dt className="text-xs text-fg-subtle">Tipo de visita</dt>
-          <dd className="font-semibold text-fg">{tipoVisita === 'DOMICILIO' ? 'A domicilio' : 'En consultorio'}</dd>
+          <dd className="font-semibold text-fg">{tipoVisita === 'DOMICILIO' ? 'A domicilio' : `En ${lugarCita}`}</dd>
         </div>
       )}
       {horaSeleccionada && (
@@ -448,7 +465,7 @@ export default function PublicBooking() {
         <div className="pt-3 border-t border-border flex items-end justify-between gap-2">
           <div>
             <dt className="text-xs text-fg-subtle">Total</dt>
-            <dd className="text-xs text-fg-muted">IVA incluido</dd>
+            {!totalAConvenir && <dd className="text-xs text-fg-muted">IVA incluido</dd>}
           </div>
           <dd className="text-heading font-semibold text-fg tabular-nums">{totalConIva}</dd>
         </div>
@@ -514,7 +531,7 @@ export default function PublicBooking() {
           <main className={cx('min-w-0 bg-surface rounded-panel border border-border shadow-md p-4 min-[400px]:p-5 sm:p-8', !mostrarResumen && 'max-w-xl mx-auto', mostrarResumen && 'pb-6')}>
             {paso === 0 && clinica && (
               <section className="space-y-4" aria-labelledby="paso-titulo">
-                {tituloPaso(<AlertCircle className="w-5 h-5" />, 'Esta clínica no está recibiendo reservas en línea.')}
+                {tituloPaso(<AlertCircle className="w-5 h-5" />, termino ? `${clinica.nombreComercial} no está recibiendo reservas en línea.` : 'Esta clínica no está recibiendo reservas en línea.')}
                 {enlaceClinicaCerrada ? (
                   <a
                     href={enlaceClinicaCerrada}
@@ -525,7 +542,7 @@ export default function PublicBooking() {
                     <MessageCircle className="w-4 h-4" aria-hidden="true" /> Escribir por WhatsApp
                   </a>
                 ) : (
-                  <p className="text-sm text-fg-muted">Comuníquese con la clínica para agendar</p>
+                  <p className="text-sm text-fg-muted">Comuníquese con {termino ? clinica.nombreComercial : 'la clínica'} para agendar</p>
                 )}
                 {clinicasVisibles.length > 0 && (
                   <Button variant="outline" fullWidth onClick={() => { setClinicaId(null); irAPaso(1); }}>
@@ -566,7 +583,7 @@ export default function PublicBooking() {
 
             {paso === 2 && (
               <section className="space-y-4" aria-labelledby="paso-titulo">
-                <button type="button" onClick={() => irAPaso(1)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> Cambiar clínica</button>
+                <button type="button" onClick={() => irAPaso(1)} className={backBtn}><ArrowLeft className="w-4 h-4" aria-hidden="true" /> {termino ? `Cambiar de ${termino.empresa}` : 'Cambiar clínica'}</button>
                 {tituloPaso(<UserIcon className="w-5 h-5" />, 'Escoja su profesional', 'Quién lo atenderá en su cita.')}
                 <div className="grid gap-3 sm:grid-cols-2">
                   {profesionales.map(p => {
@@ -594,7 +611,7 @@ export default function PublicBooking() {
                 {profesionales.length === 0 && <p className="text-fg-muted text-sm text-center py-4">Este centro no tiene profesionales disponibles.</p>}
                 {soloDomicilioAutomatico && profesionales.length > 0 && !profesionales.some(p => p.aceptaDomicilio) && (
                   <p role="status" className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3">
-                    Por ahora ningún profesional de esta clínica atiende a domicilio. Comuníquese con la clínica para agendar.
+                    Por ahora ningún profesional de {termino ? clinica?.nombreComercial : 'esta clínica'} atiende a domicilio. Comuníquese con {termino ? clinica?.nombreComercial : 'la clínica'} para agendar.
                   </p>
                 )}
               </section>
@@ -624,13 +641,13 @@ export default function PublicBooking() {
                         <span className="inline-flex items-center gap-1"><Clock className="w-3.5 h-3.5" aria-hidden="true" />{s.duracionMinutos} min</span>
                         <span className="inline-flex items-center gap-1">
                           {modalidadMostrada(s) === 'DOMICILIO' ? <Home className="w-3.5 h-3.5" aria-hidden="true" /> : <Building2 className="w-3.5 h-3.5" aria-hidden="true" />}
-                          {modalidadMostrada(s) === 'DOMICILIO' ? 'A domicilio' : modalidadMostrada(s) === 'AMBOS' ? 'Consultorio o domicilio' : 'En consultorio'}
+                          {modalidadMostrada(s) === 'DOMICILIO' ? 'A domicilio' : modalidadMostrada(s) === 'AMBOS' ? `${esLegalClinica ? 'Oficina' : 'Consultorio'} o domicilio` : `En ${lugarCita}`}
                         </span>
                       </span>
                     </span>
                     <span className="shrink-0 text-right">
-                      <span className="text-heading font-semibold text-brand-ink tabular-nums block">{formatearColones(s.precioConIva ?? s.precio)}</span>
-                      <span className="text-xs text-fg-muted block">IVA incluido</span>
+                      <span className="text-heading font-semibold text-brand-ink tabular-nums block">{textoPrecioServicio(s, esLegalClinica)}</span>
+                      {!esPrecioAConvenir(s, esLegalClinica) && <span className="text-xs text-fg-muted block">IVA incluido</span>}
                     </span>
                   </button>
                 ))}
@@ -659,7 +676,7 @@ export default function PublicBooking() {
                     {enlaceSolicitud ? (
                       <>
                         <p className="text-sm text-fg-muted">
-                          Para este tipo de cita la clínica coordina el horario por mensaje. Escríbanos y le confirmaremos un espacio.
+                          Para este tipo de cita {termino ? clinica?.nombreComercial : 'la clínica'} coordina el horario por mensaje. Escríbanos y le confirmaremos un espacio.
                         </p>
                         <a
                           href={enlaceSolicitud}
@@ -671,7 +688,7 @@ export default function PublicBooking() {
                         </a>
                       </>
                     ) : (
-                      <p className="text-sm text-fg-muted">Comuníquese con la clínica para agendar</p>
+                      <p className="text-sm text-fg-muted">Comuníquese con {termino ? clinica?.nombreComercial : 'la clínica'} para agendar</p>
                     )}
                   </div>
                 ) : (
@@ -799,7 +816,7 @@ export default function PublicBooking() {
                     <span aria-live="polite" className={pacienteEncontrado ? 'text-success font-medium' : undefined}>
                       {pacienteEncontrado
                         ? `Ya está registrado(a) como ${nombrePacienteExistente}. Usaremos los datos de contacto que tenemos registrados.`
-                        : 'Si ya es paciente, lo reconoceremos con su cédula.'}
+                        : `Si ya es ${termino ? termino.persona : 'paciente'}, lo reconoceremos con su cédula.`}
                     </span>
                   }
                 >

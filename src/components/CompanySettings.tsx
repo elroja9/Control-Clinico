@@ -1,12 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import PlantillaDietaManager from './PlantillaDietaManager';
 import { Company, CompaniaSmtpConfig, SmtpConfigInput, HaciendaConfig, HaciendaConfigInput, User, HorarioAtencion, HorarioDomicilio, DiaSemana, DEFAULT_HORARIO_ATENCION, Servicio, PorcentajeDieta, PlantillaDieta, PerfilCompania } from '../data/mockData';
 import CorreoEntranteSettings from './CorreoEntranteSettings';
 import { COSTA_RICA_PROVINCIAS } from '../data/costaRicaLocations';
 import { Plus, Check, Settings, Sparkles, Building, Mail, ShieldCheck, Upload, AlertCircle, Users as UsersIcon, UserPlus, Power, Clock, Receipt, Edit, X, Palette, CalendarCheck } from 'lucide-react';
 import { notify, confirmar } from './ui/Feedback';
+import { terminosEmpresa } from '../utils/terminosEmpresa';
 import { baseDesdePrecioConIva, formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
 import { useCatalogosHacienda } from '../utils/facturacion';
+import { TIPOS_IDENTIFICACION, errorIdentificacion, normalizarIdentificacion } from '../utils/identificacion';
+import type { TipoIdentificacion } from '../utils/identificacion';
+import ActividadEmpresaField from './ActividadEmpresaField';
 import { aceptaReservaEnLinea, normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
@@ -90,7 +94,7 @@ function validarHorarioDomicilio(h: HorarioDomicilio): Partial<Record<DiaSemana,
 
 // --- Piezas visuales compartidas (solo presentación) ---
 
-type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas';
+export type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas';
 
 const SECCION_PREFIJO = 'cs-';
 
@@ -159,8 +163,9 @@ interface CompanySettingsProps {
   companies: Company[];
   selectedCompanyId: number;
   onSelectCompany: (id: number) => void;
-  onUpdateCompany: (company: Company) => void;
-  onAddCompany: (company: Company) => void;
+  onUpdateCompany: (company: Company) => Promise<boolean>;
+  /** Resuelve con la empresa creada (id real del servidor) o null si falló. */
+  onAddCompany: (company: Company) => Promise<Company | null>;
   smtpConfigs: CompaniaSmtpConfig[];
   onUpdateSmtpConfig: (config: SmtpConfigInput) => void;
   users: User[];
@@ -179,6 +184,10 @@ interface CompanySettingsProps {
   onDeletePlantillaDieta: (id: number) => void;
   /** Empresa de plataforma (lo decide el servidor): no emite comprobantes electrónicos. */
   esCompaniaPlataforma?: boolean;
+  /** Sección que se abre y se enfoca al entrar (p. ej. desde la guía «Primeros pasos»). */
+  seccionInicial?: SeccionId | null;
+  /** Avisa si el formulario de Empresa tiene cambios sin guardar (para confirmar al salir de la pestaña). */
+  onCambiosSinGuardar?: (hay: boolean) => void;
 }
 
 export default function CompanySettings({
@@ -202,9 +211,20 @@ export default function CompanySettings({
   plantillasDieta,
   onSavePlantillaDieta,
   onDeletePlantillaDieta,
-  esCompaniaPlataforma = false
+  esCompaniaPlataforma = false,
+  seccionInicial = null,
+  onCambiosSinGuardar
 }: CompanySettingsProps) {
   const currentCompany = companies.find(c => c.id === selectedCompanyId) || companies[0];
+  // Textos propios del perfil Legal; null en los demás perfiles (conservan los textos originales)
+  const t = terminosEmpresa(currentCompany);
+  const esLegalEmpresa = currentCompany.perfilCompania === 'Legal';
+  // Solo la etiqueta: el valor guardado sigue siendo CONSULTORIO. Un despacho atiende en «oficina».
+  const lugar = esLegalEmpresa ? 'oficina' : 'consultorio';
+  const Lugar = esLegalEmpresa ? 'Oficina' : 'Consultorio';
+  const etiquetaReservas: Record<ReservasEnLinea, string> = esLegalEmpresa
+    ? { ...ETIQUETA_RESERVAS_EN_LINEA, TODAS: 'Oficina y domicilio', SOLO_CONSULTORIO: 'Solo en oficina' }
+    : ETIQUETA_RESERVAS_EN_LINEA;
 
   // Forms for editing/creating
   const [isEditing, setIsEditing] = useState(false);
@@ -267,6 +287,8 @@ export default function CompanySettings({
   const [servicioPrecioVariable, setServicioPrecioVariable] = useState(false);
   const [cabysResultados, setCabysResultados] = useState<Array<{ codigo: string; descripcion: string }>>([]);
   const [buscandoCabys, setBuscandoCabys] = useState(false);
+  // Texto de la última búsqueda de CABYS que terminó sin resultados ('' = ninguna)
+  const [cabysSinResultados, setCabysSinResultados] = useState('');
   const [cargandoServiciosDefecto, setCargandoServiciosDefecto] = useState(false);
   const [mensajeServiciosDefecto, setMensajeServiciosDefecto] = useState('');
   const [ajustandoStockId, setAjustandoStockId] = useState<number | null>(null);
@@ -328,6 +350,7 @@ export default function CompanySettings({
   // Edit fields
   const [editName, setEditName] = useState(currentCompany.nombreComercial);
   const [editRazon, setEditRazon] = useState(currentCompany.razonSocial);
+  const [editTipoId, setEditTipoId] = useState<TipoIdentificacion>(currentCompany.tipoIdentificacion || '02');
   const [editIdent, setEditIdent] = useState(currentCompany.identificacion);
   const [editCorreo, setEditCorreo] = useState(currentCompany.correoEmisor);
   const [editIva, setEditIva] = useState(currentCompany.ivaPorDefecto);
@@ -387,7 +410,7 @@ export default function CompanySettings({
   const [smtpProbando, setSmtpProbando] = useState(false);
 
   // --- Hacienda Digital Signature State ---
-  const [haciendaAmbiente, setHaciendaAmbiente] = useState<'SANDBOX' | 'PRODUCCION' | 'PRUEBAS_LOCAL'>('SANDBOX');
+  const [haciendaAmbiente, setHaciendaAmbiente] = useState<'SANDBOX' | 'PRODUCCION' | 'PRUEBAS_LOCAL'>('PRUEBAS_LOCAL');
   const [haciendaUsuarioAtv, setHaciendaUsuarioAtv] = useState('');
   const [haciendaPasswordAtv, setHaciendaPasswordAtv] = useState('');
   const [haciendaTienePasswordAtv, setHaciendaTienePasswordAtv] = useState(false);
@@ -477,7 +500,8 @@ export default function CompanySettings({
     e.preventDefault();
     const matched = smtpConfigs.find(s => s.idCompania === selectedCompanyId);
     const updatedSmtp: SmtpConfigInput = {
-      id: matched ? matched.id : Math.max(...smtpConfigs.map(s => s.id), 0) + 1,
+      // Sin configuración previa, id 0: el servidor asigna el real (el tipo exige el campo)
+      id: matched ? matched.id : 0,
       idCompania: selectedCompanyId,
       proveedor: smtpProveedor,
       smtpHost: smtpHost,
@@ -672,31 +696,115 @@ export default function CompanySettings({
   const handleSelect = (id: number) => {
     onSelectCompany(id);
     const comp = companies.find(c => c.id === id);
-    if (comp) {
-      setEditName(comp.nombreComercial);
-      setEditRazon(comp.razonSocial);
-      setEditIdent(comp.identificacion);
-      setEditCorreo(comp.correoEmisor);
-      setEditIva(comp.ivaPorDefecto);
-      setEditActividad(comp.actividadEconomica || '');
-      setEditColorPri(comp.colorPrimario);
-      setEditColorSide(comp.colorSidebar);
-      setEditLogo(comp.logoUrl);
-      setEditPerfil(comp.perfilCompania || 'Ambas');
-      setEditRequiereConfirmacion(comp.requiereConfirmacionCitas || false);
-      setEditRegimenSimplificado(comp.regimenSimplificado || false);
-      setEditReservaAutoConsultorio(reservaActiva(comp.reservaAutoConsultorio));
-      setEditReservaAutoDomicilio(reservaActiva(comp.reservaAutoDomicilio));
-      setEditReservasEnLinea(normalizarReservasEnLinea(comp.reservasEnLinea));
-      setEditWhatsappReservas(comp.whatsappReservas || '');
-      setEditMensajeWhatsapp(comp.mensajeWhatsappReservas || '');
-      setEditPlazoClientes(String(comp.plazoCreditoClientesDias ?? ''));
-      setEditPlazoProveedores(String(comp.plazoCreditoProveedoresDias ?? ''));
-      setEditProvincia(comp.provincia || '');
-      setEditCanton(comp.canton || '');
-      setEditDistrito(comp.distrito || '');
-      setEditOtrasSenas(comp.otrasSenas || '');
+    if (comp) cargarCamposEdicion(comp);
+    setIsEditing(false);
+    setIsAdding(false);
+  };
+
+  // Vuelve los campos del formulario de empresa a lo guardado (al elegir otra empresa o descartar cambios)
+  const cargarCamposEdicion = (comp: Company) => {
+    setEditName(comp.nombreComercial);
+    setEditRazon(comp.razonSocial);
+    setEditTipoId(comp.tipoIdentificacion || '02');
+    setEditIdent(comp.identificacion);
+    setEditCorreo(comp.correoEmisor);
+    setEditIva(comp.ivaPorDefecto);
+    setEditActividad(comp.actividadEconomica || '');
+    setEditColorPri(comp.colorPrimario);
+    setEditColorSide(comp.colorSidebar);
+    setEditLogo(comp.logoUrl);
+    setEditPerfil(comp.perfilCompania || 'Ambas');
+    setEditRequiereConfirmacion(comp.requiereConfirmacionCitas || false);
+    setEditRegimenSimplificado(comp.regimenSimplificado || false);
+    setEditReservaAutoConsultorio(reservaActiva(comp.reservaAutoConsultorio));
+    setEditReservaAutoDomicilio(reservaActiva(comp.reservaAutoDomicilio));
+    setEditReservasEnLinea(normalizarReservasEnLinea(comp.reservasEnLinea));
+    setEditWhatsappReservas(comp.whatsappReservas || '');
+    setEditMensajeWhatsapp(comp.mensajeWhatsappReservas || '');
+    setEditPlazoClientes(String(comp.plazoCreditoClientesDias ?? ''));
+    setEditPlazoProveedores(String(comp.plazoCreditoProveedoresDias ?? ''));
+    setEditProvincia(comp.provincia || '');
+    setEditCanton(comp.canton || '');
+    setEditDistrito(comp.distrito || '');
+    setEditOtrasSenas(comp.otrasSenas || '');
+  };
+
+  // Al abrir la edición, o al cambiar de empresa, los campos parten de lo guardado (el servidor puede haber
+  // normalizado lo que se digitó la vez anterior; sin esto el formulario nacería «sucio»).
+  useEffect(() => {
+    if (isEditing && currentCompany) cargarCamposEdicion(currentCompany);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEditing]);
+  useEffect(() => {
+    setIsEditing(false);
+    setIsAdding(false);
+    if (currentCompany) cargarCamposEdicion(currentCompany);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedCompanyId]);
+
+  // Comparación tolerante: null, undefined y '' son iguales, y los números se comparan como texto recortado
+  const igual = (a: unknown, b: unknown) => String(a ?? '').trim() === String(b ?? '').trim();
+  // La cédula se valida según su tipo, salvo que ni el tipo ni la cédula hayan cambiado (registros viejos
+  // con otro formato no deben quedar bloqueados). En el alta no hay nada guardado con qué comparar.
+  const identSinCambios = !isAdding &&
+    editTipoId === (currentCompany.tipoIdentificacion || '02') &&
+    normalizarIdentificacion(editIdent) === normalizarIdentificacion(currentCompany.identificacion);
+  const errIdentEmpresa = identSinCambios || !editIdent.trim() ? null : errorIdentificacion(editTipoId, editIdent);
+
+  // Hay cambios sin guardar en el formulario de Empresa / Marca / Reservas
+  const empresaSinGuardar = isEditing && !isAdding && !(
+    igual(editName, currentCompany.nombreComercial) &&
+    igual(editRazon, currentCompany.razonSocial) &&
+    editTipoId === (currentCompany.tipoIdentificacion || '02') &&
+    igual(editIdent, currentCompany.identificacion) &&
+    igual(editCorreo, currentCompany.correoEmisor) &&
+    Number(editIva) === Number(currentCompany.ivaPorDefecto) &&
+    igual(editActividad, currentCompany.actividadEconomica) &&
+    igual(editColorPri, currentCompany.colorPrimario) &&
+    igual(editColorSide, currentCompany.colorSidebar) &&
+    igual(editLogo, currentCompany.logoUrl) &&
+    igual(editPerfil, currentCompany.perfilCompania || 'Ambas') &&
+    editRequiereConfirmacion === !!currentCompany.requiereConfirmacionCitas &&
+    editRegimenSimplificado === !!currentCompany.regimenSimplificado &&
+    editReservaAutoConsultorio === reservaActiva(currentCompany.reservaAutoConsultorio) &&
+    editReservaAutoDomicilio === reservaActiva(currentCompany.reservaAutoDomicilio) &&
+    editReservasEnLinea === normalizarReservasEnLinea(currentCompany.reservasEnLinea) &&
+    igual(editWhatsappReservas, currentCompany.whatsappReservas) &&
+    igual(editMensajeWhatsapp, currentCompany.mensajeWhatsappReservas) &&
+    igual(editPlazoClientes, currentCompany.plazoCreditoClientesDias) &&
+    igual(editPlazoProveedores, currentCompany.plazoCreditoProveedoresDias) &&
+    igual(editProvincia, currentCompany.provincia) &&
+    igual(editCanton, currentCompany.canton) &&
+    igual(editDistrito, currentCompany.distrito) &&
+    igual(editOtrasSenas, currentCompany.otrasSenas)
+  );
+
+  // Avisa al cerrar o recargar la pestaña mientras haya cambios sin guardar
+  useEffect(() => {
+    if (!empresaSinGuardar) return;
+    const avisar = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', avisar);
+    return () => window.removeEventListener('beforeunload', avisar);
+  }, [empresaSinGuardar]);
+
+  // App lo usa para pedir confirmación al cambiar de pestaña con cambios sin guardar
+  useEffect(() => {
+    onCambiosSinGuardar?.(empresaSinGuardar);
+    return () => onCambiosSinGuardar?.(false);
+  }, [empresaSinGuardar]);
+
+  const cancelarEdicionEmpresa = async () => {
+    if (empresaSinGuardar) {
+      const ok = await confirmar({
+        title: '¿Descartar los cambios?',
+        message: 'Hay cambios sin guardar en los datos de la empresa. Si cancela ahora, se perderán.',
+        confirmText: 'Descartar cambios',
+        cancelText: 'Seguir editando',
+        tone: 'warning'
+      });
+      if (!ok) return;
     }
+    cargarCamposEdicion(currentCompany);
     setIsEditing(false);
     setIsAdding(false);
   };
@@ -726,7 +834,11 @@ export default function CompanySettings({
     e.target.value = '';
   };
 
-  const saveEdit = () => {
+  const saveEdit = async () => {
+    if (errIdentEmpresa) {
+      notify.error(errIdentEmpresa);
+      return;
+    }
     const plazoClientes = Number(editPlazoClientes);
     const plazoProveedores = Number(editPlazoProveedores);
     if (![plazoClientes, plazoProveedores].every(v => Number.isInteger(v) && v > 0)) {
@@ -738,7 +850,17 @@ export default function CompanySettings({
       notify.error('El número de WhatsApp debe tener entre 8 y 15 dígitos.');
       return;
     }
-    onUpdateCompany({
+    if (!identSinCambios) {
+      const ok = await confirmar({
+        title: '¿Cambiar la identificación?',
+        message: 'Cambiar la identificación cambia el emisor de los próximos comprobantes. Verifique que coincida con su usuario ATV y certificado.',
+        confirmText: 'Guardar cambio',
+        cancelText: 'Revisar',
+        tone: 'warning'
+      });
+      if (!ok) return;
+    }
+    const guardada = await onUpdateCompany({
       ...currentCompany,
       reservaAutoConsultorio: editReservaAutoConsultorio,
       reservaAutoDomicilio: editReservaAutoDomicilio,
@@ -747,6 +869,7 @@ export default function CompanySettings({
       mensajeWhatsappReservas: editMensajeWhatsapp.trim() === '' ? null : editMensajeWhatsapp.trim(),
       nombreComercial: editName,
       razonSocial: editRazon,
+      tipoIdentificacion: editTipoId,
       identificacion: editIdent,
       correoEmisor: editCorreo,
       ivaPorDefecto: parseFloat(editIva.toString()),
@@ -764,23 +887,22 @@ export default function CompanySettings({
       distrito: editDistrito,
       otrasSenas: editOtrasSenas
     });
-    setIsEditing(false);
+    // Si el servidor lo rechazó, el formulario queda abierto con lo digitado (App ya mostró el error).
+    if (guardada) setIsEditing(false);
   };
 
-  const createCompany = () => {
-    // `companies` here is pre-filtered to the single active company (see CompanySettings
-    // caller in App.tsx), so Math.max() over it previously always produced
-    // selectedCompanyId + 1 — an id that routinely already belongs to a different,
-    // unrelated company. The server's upsert-by-id logic (POST /api/companies) would then
-    // silently overwrite that other company's entire profile instead of inserting a new
-    // branch. Date.now() avoids colliding with real sequential DB ids, matching the same
-    // placeholder-id pattern already used for new consultations.
-    const newId = Date.now();
+  const createCompany = async () => {
+    if (errIdentEmpresa) {
+      notify.error(errIdentEmpresa);
+      return;
+    }
+    // id 0 = alta: el servidor asigna el id real. Un id inventado aquí (máx+1 o la hora) podía
+    // coincidir con otra empresa y el servidor la sobrescribiría en vez de crear una sucursal.
     const newComp: Company = {
-      id: newId,
-      nombreComercial: editName || `Nueva Clínica ${newId}`,
-      razonSocial: editRazon || "Clínica de Rehabilitación S.A.",
-      tipoIdentificacion: "02",
+      id: 0,
+      nombreComercial: editName || (t ? `Nuevo ${t.empresa}` : 'Nueva Clínica'),
+      razonSocial: editRazon || (t ? `Nuevo ${t.empresa} S.A.` : "Clínica de Rehabilitación S.A."),
+      tipoIdentificacion: editTipoId,
       identificacion: editIdent || "3-101-000000",
       correoEmisor: editCorreo || "info@nuevaclinica.com",
       ivaPorDefecto: parseFloat(editIva.toString()),
@@ -802,14 +924,17 @@ export default function CompanySettings({
       distrito: editDistrito,
       otrasSenas: editOtrasSenas
     };
-    onAddCompany(newComp);
+    const creada = await onAddCompany(newComp);
+    // Si falló, el formulario sigue abierto con lo digitado (App ya mostró el error)
+    if (!creada) return;
     setIsAdding(false);
-    handleSelect(newId);
+    handleSelect(creada.id);
   };
 
   const openAddForm = () => {
     setEditName('');
     setEditRazon('');
+    setEditTipoId('02');
     setEditIdent('');
     setEditCorreo('');
     setEditIva(4.0);
@@ -850,7 +975,7 @@ export default function CompanySettings({
       return;
     }
     const newUser: User = {
-      id: Math.max(0, ...users.map(u => u.id)) + 1,
+      id: 0, // el servidor asigna el id real
       idCompania: currentCompany.id,
       nombre: newUserNombre,
       usuario: newUserUsuario,
@@ -954,6 +1079,7 @@ export default function CompanySettings({
   };
 
   const buscarCabys = (q: string) => {
+    setCabysSinResultados('');
     if (q.trim().length < 3) {
       setCabysResultados([]);
       return;
@@ -963,6 +1089,8 @@ export default function CompanySettings({
       .then(res => res.json())
       .then(data => {
         const lista = Array.isArray(data) ? data : (data?.cabys || []);
+        // Solo una búsqueda que terminó bien y sin resultados (no si falló)
+        if (lista.length === 0) setCabysSinResultados(q.trim());
         setCabysResultados(lista.slice(0, 8).map((item: any) => ({
           codigo: item.codigo || item.code || '',
           descripcion: item.descripcion || item.description || ''
@@ -1008,7 +1136,7 @@ export default function CompanySettings({
     }
     const servicioExistente = servicioEditId != null ? servicios.find(s => s.id === servicioEditId) : undefined;
     const servicio: Servicio = {
-      id: servicioEditId ?? Math.max(0, ...servicios.map(s => s.id)) + 1,
+      id: servicioEditId ?? 0, // alta: el servidor asigna el id real
       idCompania: currentCompany.id,
       tipo: servicioTipo,
       nombre: servicioNombre.trim(),
@@ -1231,6 +1359,51 @@ export default function CompanySettings({
     });
   };
 
+  // Entrada dirigida a una sección (desde «Primeros pasos»): se abre, queda arriba y recibe el foco.
+  // Las secciones cambian de alto al abrirse y al cargar datos, así que se realinea (sin animación) con un
+  // ResizeObserver hasta ~1,5 s o hasta que la persona haga scroll por su cuenta.
+  const guiandoScroll = useRef(false);
+  useEffect(() => {
+    if (!seccionInicial) return;
+    const id = seccionInicial;
+    let observer: ResizeObserver | null = null;
+    let fin: ReturnType<typeof setTimeout> | undefined;
+    const alinear = () => document.getElementById(`${SECCION_PREFIJO}${id}`)?.scrollIntoView({ behavior: 'auto', block: 'start' });
+    const terminar = () => {
+      guiandoScroll.current = false;
+      observer?.disconnect();
+      if (fin) clearTimeout(fin);
+      window.removeEventListener('wheel', terminar);
+      window.removeEventListener('touchmove', terminar);
+      window.removeEventListener('keydown', terminar);
+    };
+    // Se espera un tick para que el DOM de las secciones ya exista
+    const inicio = setTimeout(() => {
+      guiandoScroll.current = true;
+      setSeccionActiva(id);
+      if (enVista && !seccionesAbiertas.includes(id)) cambiarSeccionAbierta(id, true);
+      requestAnimationFrame(() => {
+        alinear();
+        const el = document.getElementById(`${SECCION_PREFIJO}${id}`);
+        const encabezado = el?.querySelector<HTMLElement>('h2, h3');
+        if (encabezado) {
+          encabezado.tabIndex = -1;
+          encabezado.focus({ preventScroll: true });
+        }
+        if (typeof ResizeObserver !== 'undefined') {
+          observer = new ResizeObserver(alinear);
+          observer.observe(document.body);
+        }
+        window.addEventListener('wheel', terminar, { passive: true });
+        window.addEventListener('touchmove', terminar, { passive: true });
+        window.addEventListener('keydown', terminar);
+        fin = setTimeout(terminar, 1500);
+      });
+    }, 50);
+    return () => { clearTimeout(inicio); terminar(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seccionInicial]);
+
   // Resalta en el índice la sección que está a la vista mientras se hace scroll.
   const claveNav = seccionesNav.map(s => s.id).join(',');
   useEffect(() => {
@@ -1240,11 +1413,13 @@ export default function CompanySettings({
       .map(id => document.getElementById(`${SECCION_PREFIJO}${id}`))
       .filter((el): el is HTMLElement => el !== null);
     if (elementos.length === 0) return;
+    // El observer solo informa las secciones que cambian: se recuerda la visibilidad de todas y se elige
+    // la primera visible según el orden del índice.
+    const visibles = new Map<string, boolean>();
     const observer = new IntersectionObserver(entries => {
-      const visible = entries
-        .filter(e => e.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-      if (visible) setSeccionActiva(visible.target.id.slice(SECCION_PREFIJO.length) as SeccionId);
+      entries.forEach(e => visibles.set(e.target.id, e.isIntersecting));
+      const primera = elementos.find(el => visibles.get(el.id));
+      if (primera && !guiandoScroll.current) setSeccionActiva(primera.id.slice(SECCION_PREFIJO.length) as SeccionId);
     }, { rootMargin: '-10% 0px -70% 0px' });
     elementos.forEach(el => observer.observe(el));
     return () => observer.disconnect();
@@ -1329,7 +1504,7 @@ export default function CompanySettings({
                 )}
                 <div className="min-w-0">
                   <h3 className="text-heading font-semibold text-fg tracking-tight truncate">{currentCompany.nombreComercial}</h3>
-                  <p className="text-sm text-fg-muted truncate">Clínica / empresa activa · {currentCompany.identificacion}</p>
+                  <p className="text-sm text-fg-muted truncate">{t ? 'Empresa activa' : 'Clínica / empresa activa'} · {TIPOS_IDENTIFICACION.find(tipo => tipo.codigo === currentCompany.tipoIdentificacion)?.etiqueta ?? ''} {currentCompany.identificacion}</p>
                 </div>
               </div>
               {companies.length > 1 && (
@@ -1388,7 +1563,7 @@ export default function CompanySettings({
                 {...plegable('empresa')}
                 icon={<Building />}
                 title="Empresa"
-                description="Datos fiscales y de facturación de la clínica."
+                description={t ? `Datos fiscales y de facturación de su ${t.empresa}.` : 'Datos fiscales y de facturación de la clínica.'}
                 actions={
                   <Button variant="outline" size="sm" onClick={() => setIsEditing(true)} icon={<Settings className="w-4 h-4" aria-hidden="true" />}>
                     Editar
@@ -1401,7 +1576,7 @@ export default function CompanySettings({
                     {renderDato('Correo de facturas', currentCompany.correoEmisor)}
                     {renderDato('IVA por defecto', `${currentCompany.ivaPorDefecto}%`)}
                     {renderDato('Actividad económica', currentCompany.actividadEconomica || 'No configurada')}
-                    {renderDato('Perfil de la clínica', <Badge tone="brand">{currentCompany.perfilCompania || 'Ambas'}</Badge>)}
+                    {renderDato(t ? `Perfil de su ${t.empresa}` : 'Perfil de la clínica', <Badge tone="brand">{currentCompany.perfilCompania || 'Ambas'}</Badge>)}
                     {renderDato('Plazos de crédito', `Clientes ${currentCompany.plazoCreditoClientesDias ?? '—'} días · Proveedores ${currentCompany.plazoCreditoProveedoresDias ?? '—'} días`)}
                   </dl>
                 </CardBody>
@@ -1414,7 +1589,7 @@ export default function CompanySettings({
                 {...plegable('marca')}
                 icon={<Palette />}
                 title="Marca"
-                description="Logo y colores que identifican a la clínica en la aplicación."
+                description={t ? `Logo y colores que identifican a su ${t.empresa} en la aplicación.` : 'Logo y colores que identifican a la clínica en la aplicación.'}
                 actions={
                   <Button variant="outline" size="sm" onClick={() => setIsEditing(true)} icon={<Settings className="w-4 h-4" aria-hidden="true" />}>
                     Editar marca
@@ -1456,7 +1631,7 @@ export default function CompanySettings({
                     <div className="space-y-3">
                       <div>
                         <h4 className="text-sm font-semibold text-fg">Horario de atención</h4>
-                        <p className="text-xs text-fg-muted">Horario general de la clínica.</p>
+                        <p className="text-xs text-fg-muted">{t ? `Horario general de su ${t.empresa}.` : 'Horario general de la clínica.'}</p>
                       </div>
                       {/* Una lista con divisores (no una tarjeta por día) y las horas en una grilla
                           de 2 columnas flexibles: en el iPhone las horas ya no se cortan ("08:00 a."). */}
@@ -1678,7 +1853,7 @@ export default function CompanySettings({
                               value={servicioModalidad}
                               onChange={(v: 'CONSULTORIO' | 'DOMICILIO' | 'AMBOS') => setServicioModalidad(v)}
                               options={[
-                                { value: 'CONSULTORIO', label: 'Consultorio' },
+                                { value: 'CONSULTORIO', label: Lugar },
                                 { value: 'DOMICILIO', label: 'A domicilio' },
                                 { value: 'AMBOS', label: 'Ambos' }
                               ]}
@@ -1742,6 +1917,9 @@ export default function CompanySettings({
                                   onChange={(e) => { setServicioCabys(e.target.value); buscarCabys(e.target.value); }}
                                   placeholder="Código o nombre del servicio"
                                 />
+                                {!buscandoCabys && !cabysCompleto && cabysSinResultados !== '' && cabysSinResultados === servicioCabys.trim() && cabysResultados.length === 0 && (
+                                  <p role="status" className="mt-1.5 text-xs text-fg-muted">Sin resultados para “{cabysSinResultados}”. Pruebe con otra palabra.</p>
+                                )}
                                 {cabysResultados.length > 0 && (
                                   <div className="absolute z-20 mt-1 w-full max-h-[min(18rem,50vh)] overflow-y-auto overscroll-contain bg-surface border border-border rounded-control shadow-lg">
                                     {cabysResultados.map((r: any) => (
@@ -1777,7 +1955,7 @@ export default function CompanySettings({
 
                         {/* En móvil las acciones quedan fijas abajo (sobre la barra de inicio de iOS)
                             para no tener que bajar hasta el final del formulario. */}
-                        <div className="sticky bottom-0 z-10 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-0 bg-surface-muted/95 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
+                        <div className="sticky sm:static bottom-0 z-10 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-0 bg-surface-muted/95 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
                           <Button variant="outline" onClick={() => setIsServicioFormOpen(false)}>
                             Cancelar
                           </Button>
@@ -1830,9 +2008,9 @@ export default function CompanySettings({
                                   )}
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     {!esArticulo && s.modalidad && s.modalidad !== 'AMBOS' ? (
-                                      <Badge tone="info">{s.modalidad === 'DOMICILIO' ? 'A domicilio' : 'Consultorio'}</Badge>
+                                      <Badge tone="info">{s.modalidad === 'DOMICILIO' ? 'A domicilio' : Lugar}</Badge>
                                     ) : !esArticulo && (
-                                      <Badge tone="neutral">Consultorio y domicilio</Badge>
+                                      <Badge tone="neutral">{Lugar} y domicilio</Badge>
                                     )}
                                     {!s.codigoCabys && (
                                       <Badge tone="warning">Sin código CABYS — no se puede facturar</Badge>
@@ -1943,7 +2121,7 @@ export default function CompanySettings({
                           )}
                         </div>
                         {/* Acciones fijas abajo en móvil (sobre la barra de inicio de iOS), como el formulario de servicio. */}
-                        <div className="sticky bottom-0 z-10 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-0 bg-surface-muted/95 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
+                        <div className="sticky sm:static bottom-0 z-10 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-0 bg-surface-muted/95 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
                           <Button variant="outline" onClick={() => setIsAddingUser(false)}>
                             Cancelar
                           </Button>
@@ -1986,7 +2164,7 @@ export default function CompanySettings({
                   {...plegable('smtp')}
                   icon={<Mail />}
                   title="Parámetros SMTP y alertas por correo"
-                  description="Configura las credenciales de correo de la clínica para enviar recordatorios y confirmaciones automáticas de citas."
+                  description={t ? `Configura las credenciales de correo de su ${t.empresa} para enviar recordatorios y confirmaciones automáticas de citas.` : 'Configura las credenciales de correo de la clínica para enviar recordatorios y confirmaciones automáticas de citas.'}
                   badge={<Badge tone={smtpActivo ? 'success' : 'neutral'}>{smtpActivo ? 'Activo' : 'Apagado'}</Badge>}
                 >
                   <CardBody className="space-y-5">
@@ -2070,7 +2248,7 @@ export default function CompanySettings({
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 pt-5 border-t border-border">
                       <Field label="Nombre de remitente" required>
-                        <Input type="text" required value={smtpRemitenteNombre} onChange={(e) => setSmtpRemitenteNombre(e.target.value)} placeholder="ej: Clínica FisioNutri" />
+                        <Input type="text" required value={smtpRemitenteNombre} onChange={(e) => setSmtpRemitenteNombre(e.target.value)} placeholder={t ? `ej: Mi ${t.empresa}` : 'ej: Clínica FisioNutri'} />
                       </Field>
                       <Field label="Correo de remitente" required>
                         <Input type="email" required value={smtpRemitenteCorreo} onChange={(e) => setSmtpRemitenteCorreo(e.target.value)} placeholder="ej: citas@miempresa.com" />
@@ -2277,7 +2455,7 @@ export default function CompanySettings({
                             <input type="checkbox" className="mt-0.5 w-4 h-4" checked={haciendaCorreoAutomatico} onChange={(e) => setHaciendaCorreoAutomatico(e.target.checked)} />
                             <span>
                               Enviar el comprobante por correo automáticamente cuando Hacienda lo acepte
-                              <span className="block text-xs text-fg-muted">Va al receptor (el paciente o el tercero facturado) con el PDF, el XML firmado y la respuesta de Hacienda. Requiere el correo SMTP activo.</span>
+                              <span className="block text-xs text-fg-muted">Va al receptor (el {t ? t.persona : 'paciente'} o el tercero facturado) con el PDF, el XML firmado y la respuesta de Hacienda. Requiere el correo SMTP activo.</span>
                             </span>
                           </label>
                         </fieldset>
@@ -2285,7 +2463,7 @@ export default function CompanySettings({
                         <fieldset className="min-w-0 space-y-3">
                           <legend className="text-sm font-semibold text-fg">Numeración mínima</legend>
                           <p className="text-xs text-fg-muted">
-                            Si la clínica viene de otro sistema con la misma sucursal y terminal, indique el último número que ya usó allá: el siguiente comprobante de ese tipo usará ese más uno.
+                            Si {t ? `su ${t.empresa}` : 'la clínica'} viene de otro sistema con la misma sucursal y terminal, indique el último número que ya usó allá: el siguiente comprobante de ese tipo usará ese más uno.
                           </p>
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
                             {CAMPOS_NUMERACION_MINIMA.map(({ campo, etiqueta }) => (
@@ -2357,7 +2535,7 @@ export default function CompanySettings({
                 {...plegable('reservas')}
                 icon={<CalendarCheck />}
                 title="Reservas en línea"
-                description="Cómo se confirman las citas que los pacientes reservan desde la página pública."
+                description={`Cómo se confirman las citas que los ${t ? t.personas : 'pacientes'} reservan desde la página pública.`}
                 badge={reservasEnLineaActual === 'NINGUNA' ? <Badge tone="neutral">Desactivadas</Badge> : undefined}
                 actions={
                   <Button variant="outline" size="sm" onClick={() => setIsEditing(true)} icon={<Settings className="w-4 h-4" aria-hidden="true" />}>
@@ -2369,11 +2547,11 @@ export default function CompanySettings({
                   <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
                     {renderDato('Citas que se pueden reservar', (
                       <Badge tone={reservasEnLineaActual === 'TODAS' ? 'success' : reservasEnLineaActual === 'NINGUNA' ? 'danger' : 'warning'}>
-                        {ETIQUETA_RESERVAS_EN_LINEA[reservasEnLineaActual]}
+                        {etiquetaReservas[reservasEnLineaActual]}
                       </Badge>
                     ))}
                     {renderDato('Citas en línea', currentCompany.requiereConfirmacionCitas ? 'Requieren confirmación manual' : 'Se auto-confirman')}
-                    {renderDato('Reserva automática en consultorio', (
+                    {renderDato(`Reserva automática en ${lugar}`, (
                       !aceptaReservaEnLinea(reservasEnLineaActual, 'CONSULTORIO') ? <Badge tone="neutral">Desactivada</Badge> : (
                         <Badge tone={reservaActiva(currentCompany.reservaAutoConsultorio) ? 'success' : 'neutral'}>
                           {reservaActiva(currentCompany.reservaAutoConsultorio) ? 'Activa' : 'Apagada'}
@@ -2466,7 +2644,7 @@ export default function CompanySettings({
             <Seccion id="empresa">
               <Card>
                 <CardHeader
-                  title={tituloConIcono(<Building />, isAdding ? 'Registrar nueva sucursal / clínica' : 'Datos de la empresa')}
+                  title={tituloConIcono(<Building />, isAdding ? `Registrar nueva sucursal / ${t ? t.empresa : 'clínica'}` : 'Datos de la empresa')}
                   description="Los cambios de empresa, marca y reservas en línea se guardan juntos con el botón del final."
                 />
                 <CardBody className="space-y-5">
@@ -2478,13 +2656,19 @@ export default function CompanySettings({
                     <Field label="Razón social" className="col-span-2 sm:col-span-1">
                       <Input type="text" value={editRazon} onChange={(e) => setEditRazon(e.target.value)} />
                     </Field>
-                    <Field label="Cédula física o jurídica" className="col-span-2 sm:col-span-1">
+                    <Field label="Tipo de identificación" className="col-span-2 sm:col-span-1">
+                      <Select value={editTipoId} onChange={(e) => setEditTipoId(e.target.value as TipoIdentificacion)}>
+                        {TIPOS_IDENTIFICACION.map(tipo => <option key={tipo.codigo} value={tipo.codigo}>{tipo.etiqueta}</option>)}
+                      </Select>
+                    </Field>
+                    <Field label="Identificación" error={errIdentEmpresa} className="col-span-2 sm:col-span-1"
+                      hint={TIPOS_IDENTIFICACION.find(tipo => tipo.codigo === editTipoId)?.ayuda}>
                       <Input type="text" value={editIdent} onChange={(e) => setEditIdent(e.target.value)} placeholder="ej: 3-101-234567" />
                     </Field>
                     <Field label="Correo emisor" hint="El que figura ante Hacienda." className="col-span-2 sm:col-span-1">
                       <Input type="text" inputMode="email" autoCapitalize="none" value={editCorreo} onChange={(e) => setEditCorreo(e.target.value)} />
                     </Field>
-                    <Field label="Perfil de la clínica" className="col-span-2 sm:col-span-1">
+                    <Field label={t ? `Perfil de su ${t.empresa}` : 'Perfil de la clínica'} className="col-span-2 sm:col-span-1">
                       <Select value={editPerfil} onChange={(e) => setEditPerfil(e.target.value as PerfilCompania)}>
                         <option value="Ambas">Ambas (Fisioterapia y Nutrición)</option>
                         <option value="Fisioterapia">Sólo Fisioterapia</option>
@@ -2493,9 +2677,20 @@ export default function CompanySettings({
                         <option value="Legal">Despacho de Abogados</option>
                       </Select>
                     </Field>
-                    <Field label="Actividad económica" hint="Código de Hacienda, formato 8610.0 (puede ir seguido de una descripción)">
-                      <Input type="text" value={editActividad} onChange={(e) => setEditActividad(e.target.value)} placeholder="ej. 8610.0" />
-                    </Field>
+                    <div className="col-span-2 sm:col-span-1">
+                      <ActividadEmpresaField
+                        id="empresa-actividad"
+                        label="Actividad económica"
+                        hint="Código de Hacienda, formato 8610.0 (puede ir seguido de una descripción)"
+                        tipoIdentificacion={editTipoId}
+                        identificacion={editIdent}
+                        value={editActividad}
+                        onChange={setEditActividad}
+                        onIva={setEditIva}
+                        razonSocial={editRazon}
+                        onUsarNombre={setEditRazon}
+                      />
+                    </div>
                     <Field label="IVA por defecto (%)">
                       <Input type="number" min="0" max="100" step="0.01" inputMode="decimal" value={editIva} onChange={(e) => setEditIva(parseFloat(e.target.value) || 0)} />
                     </Field>
@@ -2571,7 +2766,7 @@ export default function CompanySettings({
               <Card>
                 <CardHeader
                   title={tituloConIcono(<Palette />, 'Marca')}
-                  description="Colores y logo de la clínica."
+                  description={t ? `Colores y logo de su ${t.empresa}.` : 'Colores y logo de la clínica.'}
                 />
                 <CardBody className="space-y-5">
                   {/* Los dos colores caben lado a lado en el iPhone (muestra de 44px + código hex). */}
@@ -2624,9 +2819,9 @@ export default function CompanySettings({
                 <CardBody className="space-y-5">
                   <Field label="Citas que se pueden reservar en línea" hint="Solo afecta la página pública; desde la agenda puede seguir agendando cualquier cita.">
                     <Select value={editReservasEnLinea} onChange={(e) => setEditReservasEnLinea(e.target.value as ReservasEnLinea)}>
-                      <option value="TODAS">Consultorio y domicilio</option>
-                      <option value="SOLO_CONSULTORIO">Solo en consultorio</option>
-                      <option value="SOLO_DOMICILIO">Solo a domicilio (consultorio desactivado)</option>
+                      <option value="TODAS">{Lugar} y domicilio</option>
+                      <option value="SOLO_CONSULTORIO">Solo en {lugar}</option>
+                      <option value="SOLO_DOMICILIO">Solo a domicilio ({esLegalEmpresa ? 'oficina desactivada' : 'consultorio desactivado'})</option>
                       <option value="NINGUNA">Desactivadas por completo</option>
                     </Select>
                   </Field>
@@ -2649,7 +2844,7 @@ export default function CompanySettings({
                         onChange={(e) => setEditReservaAutoConsultorio(e.target.checked)}
                         className={cajaCheck}
                       />
-                      <span>Reserva automática en consultorio</span>
+                      <span>Reserva automática en {lugar}</span>
                     </label>
                     <label className={filaCheck}>
                       <input
@@ -2687,7 +2882,7 @@ export default function CompanySettings({
                   {((editAceptaConsultorio && !editReservaAutoConsultorio) || (editAceptaDomicilio && !editReservaAutoDomicilio)) && editWhatsappReservas.trim() === '' && (
                     <p role="alert" className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                      <span className="min-w-0">Hay una reserva automática apagada y no hay número de WhatsApp: los pacientes verán solo "Comuníquese con la clínica para agendar".</span>
+                      <span className="min-w-0">Hay una reserva automática apagada y no hay número de WhatsApp: los {t ? t.personas : 'pacientes'} verán solo "Comuníquese con {t ? currentCompany.nombreComercial : 'la clínica'} para agendar".</span>
                     </p>
                   )}
                 </CardBody>
@@ -2697,7 +2892,7 @@ export default function CompanySettings({
             {/* Acciones del formulario (empresa, marca y reservas se guardan juntas). En móvil quedan fijas
                 abajo, sobre la barra de inicio de iOS, durante todo el formulario; desde sm, al final. */}
             <div className="sticky bottom-0 z-20 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:static sm:p-0 bg-bg/90 sm:bg-transparent backdrop-blur-md sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none print:hidden">
-              <Button variant="outline" onClick={() => { setEditReservasEnLinea(normalizarReservasEnLinea(currentCompany.reservasEnLinea)); setIsEditing(false); setIsAdding(false); }}>
+              <Button variant="outline" onClick={cancelarEdicionEmpresa}>
                 Cancelar
               </Button>
               <Button onClick={isAdding ? createCompany : saveEdit} icon={<Check className="w-4 h-4" aria-hidden="true" />}>

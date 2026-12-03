@@ -22,6 +22,8 @@ interface CxCManagerProps {
   onDevolverSaldoFavor: (idSaldo: number, devolucion: { monto: number; medioPago: string; referencia: string; fecha: string }) => Promise<void>;
   puedeGestionarSaldos?: boolean; // solo Administrador: aplicar y devolver saldos a favor
   soloLectura?: boolean; // Contador: sin registrar abonos
+  /** Cómo se llama a la persona atendida en esta empresa (singular, minúscula): «cliente», «paciente»… */
+  persona?: string;
 }
 
 // Con la fecha de hoy en Costa Rica: con la fecha UTC, después de las 6 p.m. una cuenta que vence
@@ -49,7 +51,7 @@ const FILTROS = [['TODAS', 'Todas'], ['PENDIENTE', 'Al día'], ['VENCIDA', 'Venc
 /** Monto como texto con 2 decimales para un campo numérico (el servidor acepta el saldo exacto). */
 const textoMonto = (n: number) => (Math.round(n * 100) / 100).toFixed(2);
 
-export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor, onAplicarSaldoFavor, onDevolverSaldoFavor, puedeGestionarSaldos = false, soloLectura = false }: CxCManagerProps) {
+export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor, onAplicarSaldoFavor, onDevolverSaldoFavor, puedeGestionarSaldos = false, soloLectura = false, persona = 'paciente' }: CxCManagerProps) {
   const { catalogos } = useCatalogosHacienda();
   const mediosPago = catalogos?.mediosPago ?? [];
   const nombreMedioPago = (codigo: string | null) => (codigo ? mediosPago.find(m => m.codigo === codigo)?.descripcion ?? codigo : '');
@@ -74,9 +76,9 @@ export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor
   const [referenciaDevolucion, setReferenciaDevolucion] = useState('');
 
   const nombrePaciente = (idPaciente: number, cuenta?: CuentaCobrar) =>
-    patients.find(p => p.id === idPaciente)?.nombreCompleto || cuenta?.receptorNombre || `Paciente #${idPaciente}`;
+    patients.find(p => p.id === idPaciente)?.nombreCompleto || cuenta?.receptorNombre || `${persona.charAt(0).toUpperCase()}${persona.slice(1)} #${idPaciente}`;
   const nombreCliente = (s: SaldoFavorCliente) =>
-    patients.find(p => p.id === s.idPaciente)?.nombreCompleto || s.clienteNombre || `Paciente #${s.idPaciente}`;
+    patients.find(p => p.id === s.idPaciente)?.nombreCompleto || s.clienteNombre || `${persona.charAt(0).toUpperCase()}${persona.slice(1)} #${s.idPaciente}`;
   const origenTexto = (s: SaldoFavorCliente) => {
     const ref = s.consecutivoOrigen ? ` ${s.consecutivoOrigen}` : '';
     return s.origen === 'ANULACION' ? `Anulación de factura${ref}` : `Nota de crédito${ref}`;
@@ -259,7 +261,7 @@ export default function CxCManager({ cxc, patients, onRegistrarPago, saldosFavor
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <span className="font-semibold text-fg text-body block">{nombreCliente(s)}</span>
-                    <span className="text-xs text-fg-muted block">{origenTexto(s)} &middot; {fechaCorta(s.creadoEn)}</span>
+                    <span className="text-xs text-fg-muted block">{origenTexto(s)} &middot; {fechaCorta(s.fechaCreacion ?? s.creadoEn)}</span>
                   </div>
                   <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                     <div className="text-right tabular-nums">

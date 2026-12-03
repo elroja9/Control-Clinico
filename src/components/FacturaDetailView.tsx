@@ -5,6 +5,7 @@ import { Printer, Mail, RefreshCw, FileMinus, FilePlus, Receipt, AlertCircle, Se
 import { colones, useCatalogosHacienda, textoMediosPago } from '../utils/facturacion';
 import { Button, type ButtonVariant } from './ui/Button';
 import { Badge, type BadgeTone } from './ui/Badge';
+import { terminosEmpresa, capitalizar } from '../utils/terminosEmpresa';
 
 interface FacturaDetailViewProps {
   factura: Factura;
@@ -261,7 +262,7 @@ export default function FacturaDetailView({ factura, patient, company, referenci
             </div>
             {nombrePacienteAtendido && (
               <div className="col-span-2 sm:col-span-4">
-                <span className="text-fg-muted block text-xs">Paciente</span>
+                <span className="text-fg-muted block text-xs">{terminosEmpresa(company) ? capitalizar(terminosEmpresa(company)!.persona) : 'Paciente'}</span>
                 <span className="font-medium text-fg block break-words">{nombrePacienteAtendido}</span>
               </div>
             )}

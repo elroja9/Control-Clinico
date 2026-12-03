@@ -17,7 +17,8 @@ const doc = (id: number, nombre: string, fechaLimite: string | null): DocumentoC
 const caso: CasoLegal = {
   id: 1, idCompania: 1, idPaciente: 1, numeroExpediente: '24-000123-0180-FA', titulo: 'Divorcio', materia: 'Familia',
   estado: 'ABIERTO', ubicacionFisica: 'Archivador 2', recordatorioCadaDias: 7, ultimoRecordatorioEn: null,
-  notas: '', creadoEn: '2026-10-01T00:00:00.000Z', documentos: []
+  notas: '', creadoEn: '2026-10-01T00:00:00.000Z', juzgado: '', contraparte: '', honorariosPactados: null, modalidadHonorarios: null, honorariosIncluyenIva: true, documentos: [], actuaciones: [],
+  resumen: { pactado: null, facturado: 0, cobrado: 0, porCobrar: 0, facturadoPrueba: 0, facturadoSinIva: 0, modalidad: null, nombreModalidad: null, calculo: 'MONTO', porFacturar: null, facturadoDeMas: null, consultasPorFacturar: null, facturas: [] }
 };
 
 describe('renderRecordatorioDocumentosEmail', () => {

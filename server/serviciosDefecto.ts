@@ -1,4 +1,6 @@
-// Servicios por defecto para nuevas empresas de Fisioterapia/Nutrición/Ambas — Spa/Bienestar
+// RESPALDO DEL MODO SIN BD (memoria). Con base de datos, los servicios por defecto de cada perfil
+// (incluido Legal) se leen de la tabla servicios_defecto_perfil (docs/sql/2026-12-04-legal-casos-primeros-pasos.sql):
+// ahí es donde se editan. Estas listas solo cubren Fisioterapia/Nutrición/Ambas cuando no hay BD — Spa/Bienestar
 // queda excluido a propósito (esos negocios definen su propio catálogo de servicios, no hay un
 // colegio profesional que regule "sesión de sauna").
 //
@@ -35,9 +37,8 @@ const SERVICIOS_NUTRICION: ServicioDefecto[] = [
 ];
 
 /**
- * Servicios por defecto según el perfil de la empresa. Devuelve [] para 'Spa' (y cualquier
- * perfil que no sea Fisioterapia/Nutrición/Ambas) — a propósito, por instrucción explícita de
- * limitar esto a los colegios de fisioterapia y nutrición únicamente (Spa y Legal → ninguno).
+ * Servicios por defecto según el perfil, solo para el modo sin BD. Devuelve [] para 'Spa' y para
+ * cualquier perfil que no sea Fisioterapia/Nutrición/Ambas (Legal vive únicamente en la BD).
  */
 export function serviciosDefectoParaPerfil(perfilCompania: string): ServicioDefecto[] {
   if (perfilCompania === "Fisioterapia") return SERVICIOS_FISIOTERAPIA;

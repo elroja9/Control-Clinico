@@ -38,19 +38,29 @@ export function tipoExigeActividad(catalogos: CatalogosHacienda | null, tipo: st
   return !!tipo && (catalogos?.tiposIdExigenActividadReceptor ?? ['02']).includes(tipo);
 }
 
-export interface ActividadContribuyente { codigo: string; descripcion: string }
+/** `ivaSugerido`: IVA (%) que el servidor deduce de la actividad; null si no lo sabe. */
+export interface ActividadContribuyente { codigo: string; descripcion: string; ivaSugerido: number | null }
 
 /**
  * Consulta un contribuyente en Hacienda (vía el servidor) y devuelve su nombre y sus actividades
  * económicas activas (formato 8610.0). Lanza Error con un mensaje en español si no se encuentra.
+ * `publico` usa la ruta sin sesión (registro de una empresa nueva, aún sin usuario).
  */
-export async function consultarContribuyente(numero: string): Promise<{ nombre: string; actividades: ActividadContribuyente[] }> {
-  const res = await fetch(`/api/hacienda/contribuyente/${numero.replace(/\D/g, '')}`);
+export async function consultarContribuyente(
+  numero: string,
+  opciones: { publico?: boolean } = {}
+): Promise<{ nombre: string; actividades: ActividadContribuyente[] }> {
+  const ruta = opciones.publico ? '/api/public/hacienda/contribuyente' : '/api/hacienda/contribuyente';
+  const res = await fetch(`${ruta}/${numero.replace(/\D/g, '')}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'No se encontró en Hacienda.');
-  const actividades = ((data.actividades || []) as Array<{ codigo: string; descripcion: string; estado: string | null }>)
+  const actividades = ((data.actividades || []) as Array<{ codigo: string; descripcion: string; estado: string | null; ivaSugerido?: number | null }>)
     .filter(a => normalizarCodigoActividad(a.codigo) !== null && (!a.estado || a.estado === 'A'))
-    .map(a => ({ codigo: a.codigo.trim(), descripcion: a.descripcion }));
+    .map(a => ({
+      codigo: a.codigo.trim(),
+      descripcion: a.descripcion,
+      ivaSugerido: typeof a.ivaSugerido === 'number' && Number.isFinite(a.ivaSugerido) ? a.ivaSugerido : null
+    }));
   return { nombre: String(data.nombre ?? ''), actividades };
 }
 

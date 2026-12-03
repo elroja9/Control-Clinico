@@ -1,4 +1,4 @@
-import { useState, useEffect, type CSSProperties } from 'react';
+import { useState, useEffect, Fragment, type CSSProperties } from 'react';
 import {
   Users,
   Activity,
@@ -84,7 +84,10 @@ import {
   CasoLegal
 } from './data/mockData';
 import { terminoPersona } from './utils/terminoPersona';
-import CompanySettings from './components/CompanySettings';
+import { terminosEmpresa } from './utils/terminosEmpresa';
+import CompanySettings, { type SeccionId } from './components/CompanySettings';
+import PrimerosPasos, { type DestinoPaso } from './components/PrimerosPasos';
+import FacturacionDirectaModal from './components/FacturacionDirectaModal';
 import PatientForm from './components/PatientForm';
 import ConsultationForm from './components/ConsultationForm';
 import ReportView from './components/ReportView';
@@ -142,6 +145,14 @@ const hoyLocal = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
+
+// Suma días a una fecha YYYY-MM-DD en hora local (sin pasar por UTC)
+const sumarDiasFecha = (fecha: string, dias: number) => {
+  const [y, m, d] = fecha.split('-').map(Number);
+  const f = new Date(y, m - 1, d + dias);
+  return `${f.getFullYear()}-${String(f.getMonth() + 1).padStart(2, '0')}-${String(f.getDate()).padStart(2, '0')}`;
+};
+const fechaCorta = (fecha: string) => fecha.split('-').reverse().join('/');
 
 interface NavItem {
   id: TabId;
@@ -455,10 +466,12 @@ export default function App() {
 
   // El Contador solo ve estas pestañas: cualquier otra (hash manual, enlace viejo) cae en Facturación.
   // El servidor además le niega los datos clínicos (lista blanca por rol), esto es solo la capa visual.
-  const activeTab: TabId = esContador && !TABS_CONTADOR.includes(activeTabState) ? 'facturacion' : activeTabState;
+  // Un despacho (Legal) no tiene historial de consultas ni reportería: esos enlaces caen en el resumen.
+  const legalSinPestana = !!currentUser && activeCompany?.perfilCompania === 'Legal' && (activeTabState === 'consultations' || activeTabState === 'reporteria');
+  const activeTab: TabId = esContador && !TABS_CONTADOR.includes(activeTabState) ? 'facturacion' : legalSinPestana ? 'dashboard' : activeTabState;
   useEffect(() => {
-    if (esContador && activeTab !== activeTabState) window.location.hash = `/${activeTab}`;
-  }, [esContador, activeTab, activeTabState]);
+    if ((esContador || legalSinPestana) && activeTab !== activeTabState) window.location.hash = `/${activeTab}`;
+  }, [esContador, legalSinPestana, activeTab, activeTabState]);
 
   const setActiveTab = (tab: TabId) => {
     setActiveTabState(tab);
@@ -531,7 +544,8 @@ export default function App() {
     }
   };
 
-  const handleUpdateCompany = (updated: Company) => {
+  // Devuelve true si se guardó; si no, el formulario de Configuración se queda abierto con el error visible.
+  const handleUpdateCompany = (updated: Company): Promise<boolean> =>
     fetch('/api/companies', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -545,18 +559,20 @@ export default function App() {
       // datos, así que el cambio desaparece en el siguiente refresco.
       if (!res.ok) {
         notify.error(data.error || 'No se pudo guardar la empresa.');
-        return;
+        return false;
       }
       setCompanies(prev => prev.map(c => c.id === data.id ? data : c));
-      notify.success('Los datos de la clínica se guardaron.');
+      notify.success(data.perfilCompania === 'Legal' ? 'Los datos del despacho se guardaron.' : 'Los datos de la clínica se guardaron.');
+      return true;
     })
     .catch(err => {
       console.error("Error updating company in MySQL:", err);
       notify.error('Error de conexión al guardar la empresa.');
+      return false;
     });
-  };
 
-  const handleAddCompany = (newComp: Company) => {
+  // Devuelve la empresa creada (con el id real del servidor) o null si falló
+  const handleAddCompany = (newComp: Company): Promise<Company | null> =>
     fetch('/api/companies', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -566,16 +582,17 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         notify.error(data.error || 'No se pudo crear la empresa.');
-        return;
+        return null;
       }
       setCompanies(prev => [...prev, data]);
       notify.success('Empresa creada.');
+      return data as Company;
     })
     .catch(err => {
       console.error("Error adding company to MySQL:", err);
       notify.error('Error de conexión al crear la empresa.');
+      return null;
     });
-  };
 
   const handleLogout = () => {
     fetch('/api/logout', { method: 'POST' }).catch(() => {});
@@ -587,6 +604,16 @@ export default function App() {
   const [patientSearch, setPatientSearch] = useState('');
   const [consultationSearch, setConsultationSearch] = useState('');
   const [casosClienteFiltro, setCasosClienteFiltro] = useState<number | null>(null);
+  // Caso que se está facturando desde su ficha (abre la facturación directa con cliente y caso)
+  const [facturandoCaso, setFacturandoCaso] = useState<CasoLegal | null>(null);
+  // Cita pedida desde un caso: la agenda abre el formulario con el cliente y el caso elegidos
+  const [citaDesdeCaso, setCitaDesdeCaso] = useState<{ idPaciente: number; idCaso: number | null } | null>(null);
+  // Sección de Configuración a la que llevó «Primeros pasos»
+  const [seccionConfigInicial, setSeccionConfigInicial] = useState<SeccionId | null>(null);
+  // Caso a abrir desde el dashboard (plazos y audiencias)
+  const [casoAbrirId, setCasoAbrirId] = useState<number | null>(null);
+  // El formulario de Empresa en Configuración tiene cambios sin guardar
+  const [configConCambios, setConfigConCambios] = useState(false);
 
   // Modals and form state
   const [isAddingPatient, setIsAddingPatient] = useState(false);
@@ -612,30 +639,34 @@ export default function App() {
   });
 
   // --- Handlers ---
-  const handleSavePatient = (savedPatient: Patient) => {
-    fetch('/api/patients', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(savedPatient)
-    })
-    .then(res => res.json())
-    .then(data => {
+  // Resuelve { ok: true } si el servidor lo guardó. Si lo rechaza (cédula inválida, duplicado, nombre vacío) o no
+  // hay conexión, devuelve el mensaje para mostrarlo dentro del formulario, NO inserta nada en memoria y el
+  // formulario queda abierto con lo digitado.
+  const handleSavePatient = async (savedPatient: Patient): Promise<{ ok: boolean; error?: string; status?: number }> => {
+    const singular = terminoPersona(activeCompany?.perfilCompania).singular;
+    try {
+      const res = await fetch('/api/patients', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(savedPatient)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: data.error || `No se pudo guardar el ${singular.toLowerCase()}.` };
+      }
       setPatients(prev => {
         const exists = prev.some(p => p.id === data.id);
         return exists ? prev.map(p => p.id === data.id ? data : p) : [...prev, data];
       });
-    })
-    .catch(err => {
+      setIsAddingPatient(false);
+      setEditingPatient(null);
+      // El aviso de éxito es del perfil Legal; los demás perfiles no lo mostraban
+      if (activeCompany?.perfilCompania === 'Legal') notify.success(`${singular} guardado.`);
+      return { ok: true };
+    } catch (err) {
       console.error("Error saving patient to MySQL:", err);
-      const exists = patients.some(p => p.id === savedPatient.id);
-      if (exists) {
-        setPatients(prev => prev.map(p => p.id === savedPatient.id ? savedPatient : p));
-      } else {
-        setPatients(prev => [...prev, savedPatient]);
-      }
-    });
-    setIsAddingPatient(false);
-    setEditingPatient(null);
+      return { ok: false, error: 'No se pudo conectar con el servidor. Intente de nuevo.' };
+    }
   };
 
   // Alta rápida de cliente desde Facturación directa. Usa el mismo POST /api/patients que la ficha,
@@ -689,10 +720,13 @@ export default function App() {
 
   const handleDeletePatient = async (id: number) => {
     const paciente = patients.find(p => p.id === id);
+    const legal = activeCompany?.perfilCompania === 'Legal';
     const ok = await confirmar({
-      title: '¿Eliminar este expediente?',
-      message: `${paciente ? `Se eliminará el expediente de ${paciente.nombreCompleto}. ` : ''}Sus consultas históricas se conservan.`,
-      confirmText: 'Eliminar expediente',
+      title: legal ? '¿Eliminar este cliente?' : '¿Eliminar este expediente?',
+      message: legal
+        ? `${paciente ? `Se eliminará a ${paciente.nombreCompleto} de su lista de clientes.` : 'Se eliminará este cliente.'}`
+        : `${paciente ? `Se eliminará el expediente de ${paciente.nombreCompleto}. ` : ''}Sus consultas históricas se conservan.`,
+      confirmText: legal ? 'Eliminar cliente' : 'Eliminar expediente',
       tone: 'danger'
     });
     if (!ok) return;
@@ -701,7 +735,7 @@ export default function App() {
       .then(({ ok, data }) => {
         if (!ok) throw new Error(data.error || 'No se pudo eliminar el paciente.');
         setPatients(prev => prev.filter(p => p.id !== id));
-        notify.success('Expediente eliminado.');
+        notify.success(legal ? 'Cliente eliminado.' : 'Expediente eliminado.');
       })
       .catch(err => notify.error(err.message || 'No se pudo eliminar el paciente.'));
   };
@@ -771,7 +805,7 @@ export default function App() {
     if (!res.ok) throw new Error(data.error || 'No se pudo guardar la cita.');
     const { advertencia, ...cita } = data as Cita & { advertencia?: string };
     setCitas(prev => {
-      // Una cita nueva se envía con un id provisional (Date.now): el servidor devuelve el real.
+      // Una cita nueva se envía con id 0: el servidor devuelve el real.
       const sinProvisional = cita.id !== savedCita.id ? prev.filter(c => c.id !== savedCita.id) : prev;
       const exists = sinProvisional.some(c => c.id === cita.id);
       return exists ? sinProvisional.map(c => c.id === cita.id ? cita : c) : [...sinProvisional, cita];
@@ -785,8 +819,12 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(block)
     })
-    .then(res => res.json())
-    .then(data => {
+    .then(async res => {
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || 'No se pudo guardar el bloqueo.');
+        return;
+      }
       setCalendarBlocks(prev => {
         const exists = prev.some(b => b.id === data.id);
         return exists ? prev.map(b => b.id === data.id ? data : b) : [...prev, data];
@@ -794,6 +832,11 @@ export default function App() {
     })
     .catch(err => {
       console.error("Error saving calendar block to MySQL:", err);
+      // Un alta (id 0) no tiene id real: no se inserta una fila falsa
+      if (!block.id) {
+        notify.error('No se pudo conectar con el servidor. Intente de nuevo.');
+        return;
+      }
       setCalendarBlocks(prev => {
         const exists = prev.some(b => b.id === block.id);
         return exists ? prev.map(b => b.id === block.id ? block : b) : [...prev, block];
@@ -869,6 +912,11 @@ export default function App() {
       return true;
     } catch (err) {
       console.error("Error saving servicio to MySQL:", err);
+      // Un alta (id 0) no tiene id real: no se inserta una fila falsa
+      if (!servicio.id) {
+        notify.error('No se pudo conectar con el servidor. Intente de nuevo.');
+        return false;
+      }
       setServicios(prev => {
         const exists = prev.some(s => s.id === servicio.id);
         return exists ? prev.map(s => s.id === servicio.id ? servicio : s) : [...prev, servicio];
@@ -901,6 +949,7 @@ export default function App() {
     plazoCreditoDias: number | null;
     modoPrueba: boolean;
     lineas: Array<{ idServicio: number; cantidad: number }>;
+    idCaso?: number | null;
   }): Promise<Factura> => {
     const res = await fetch('/api/facturas', {
       method: 'POST',
@@ -927,6 +976,20 @@ export default function App() {
     if (resServicios.ok) {
       const data = await resServicios.json();
       if (data && data.length > 0) setServicios(data);
+    }
+    // El resumen financiero del caso (facturado/cobrado/por cobrar) cambia con cualquier operación de facturación.
+    if (activeCompany?.perfilCompania === 'Legal') await recargarCasos();
+  };
+
+  // Recarga los casos: el resumen financiero (facturado/cobrado/por cobrar) lo calcula el servidor.
+  const recargarCasos = async () => {
+    try {
+      const res = await fetch('/api/casos');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data)) setCasos(data);
+    } catch {
+      // Sin conexión: se conserva lo que ya estaba en pantalla.
     }
   };
 
@@ -1018,6 +1081,8 @@ export default function App() {
     setCxc(prev => prev.map(c => c.id === idCuentaCobrar
       ? { ...c, saldoPendiente: data.saldoPendiente, estado: data.estado, pagos: [...c.pagos, data.pago] }
       : c));
+    // El cobrado del caso depende de los abonos.
+    if (activeCompany?.perfilCompania === 'Legal') await recargarCasos();
   };
 
   // Aplicar o devolver un saldo a favor mueve a la vez el saldo, la cuenta por cobrar y sus abonos:
@@ -1026,6 +1091,7 @@ export default function App() {
     const [resCxc, resSaldos] = await Promise.all([fetch('/api/cxc'), fetch('/api/saldos-favor')]);
     if (resCxc.ok) setCxc(await resCxc.json());
     if (resSaldos.ok) setSaldosFavor(await resSaldos.json());
+    if (activeCompany?.perfilCompania === 'Legal') await recargarCasos();
   };
 
   const handleAplicarSaldoFavor = async (idSaldo: number, idCuentaCobrar: number, monto: number): Promise<void> => {
@@ -1206,35 +1272,21 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updatedSmtp)
     })
-    .then(res => res.json())
-    .then(data => {
+    .then(async res => {
+      const data = await res.json();
+      if (!res.ok) {
+        notify.error(data.error || 'No se pudo guardar la configuración de correo.');
+        return;
+      }
       setSmtpConfigs(prev => {
         const exists = prev.some(s => s.idCompania === data.idCompania);
         return exists ? prev.map(s => s.idCompania === data.idCompania ? data : s) : [...prev, data];
       });
     })
     .catch(err => {
+      // Sin respuesta del servidor no se inventa una fila local (no tendría un id real)
       console.error("Error saving SMTP config to MySQL:", err);
-      setSmtpConfigs(prev => {
-        const existing = prev.find(s => s.idCompania === updatedSmtp.idCompania);
-        const merged: CompaniaSmtpConfig = {
-          id: existing ? existing.id : Math.max(0, ...prev.map(s => s.id)) + 1,
-          idCompania: updatedSmtp.idCompania,
-          proveedor: updatedSmtp.proveedor,
-          smtpHost: updatedSmtp.smtpHost,
-          smtpPort: updatedSmtp.smtpPort,
-          smtpSeguridad: updatedSmtp.smtpSeguridad,
-          smtpUsuario: updatedSmtp.smtpUsuario,
-          smtpPasswordCifrado: existing?.smtpPasswordCifrado || '',
-          remitenteNombre: updatedSmtp.remitenteNombre,
-          remitenteCorreo: updatedSmtp.remitenteCorreo,
-          recordatorioHorasAntes: updatedSmtp.recordatorioHorasAntes,
-          activo: updatedSmtp.activo,
-          tieneContrasena: !!existing?.smtpPasswordCifrado
-        };
-        const exists = prev.some(s => s.idCompania === updatedSmtp.idCompania);
-        return exists ? prev.map(s => s.idCompania === updatedSmtp.idCompania ? merged : s) : [...prev, merged];
-      });
+      notify.error('No se pudo conectar con el servidor. Intente de nuevo.');
     });
   };
 
@@ -1416,6 +1468,14 @@ export default function App() {
   const casosDeLaCompania = casos.filter(c => c.idCompania === selectedCompanyId);
   const docsPendientes = casosDeLaCompania.filter(c => c.estado === 'ABIERTO').flatMap(c => c.documentos.filter(d => d.estado === 'PENDIENTE'));
   const docsVencidos = docsPendientes.filter(d => d.fechaLimite && d.fechaLimite < hoy).length;
+  // Plazos y audiencias de casos abiertos sin cumplir: vencidos y de los próximos 14 días
+  const limitePlazos = sumarDiasFecha(hoy, 14);
+  const plazosProximos = casosDeLaCompania
+    .filter(c => c.estado === 'ABIERTO')
+    .flatMap(c => (c.actuaciones ?? [])
+      .filter(a => (a.tipo === 'PLAZO' || a.tipo === 'AUDIENCIA') && !a.cumplida && a.fecha <= limitePlazos)
+      .map(a => ({ caso: c, actuacion: a })))
+    .sort((x, y) => (x.actuacion.fecha + (x.actuacion.hora ?? '')).localeCompare(y.actuacion.fecha + (y.actuacion.hora ?? '')));
   const horaActual = new Date().getHours();
   const saludo = horaActual < 12 ? 'Buenos días' : horaActual < 19 ? 'Buenas tardes' : 'Buenas noches';
   // "Dr. Keneth Rojas" → "Dr. Keneth" (con título se conserva el nombre de pila)
@@ -1492,9 +1552,9 @@ export default function App() {
 
   // Navegar desde el menú también cierra el reporte o el formulario abierto; si hay un
   // formulario a medio llenar se pide confirmación para no perder lo digitado.
-  const navigateTo = async (tab: TabId) => {
+  const navigateTo = async (tab: TabId, seccionConfig?: SeccionId) => {
     setIsMobileMenuOpen(false);
-    if (hayFormularioAbierto) {
+    if (hayFormularioAbierto || (activeTab === 'branding' && configConCambios && tab !== 'branding')) {
       const ok = await confirmar({
         title: '¿Salir sin guardar?',
         message: 'Tiene un formulario abierto. Si sale ahora, los cambios que no ha guardado se perderán.',
@@ -1509,6 +1569,7 @@ export default function App() {
       setEditingPatient(null);
     }
     setSelectedReportConsultation(null);
+    setSeccionConfigInicial(seccionConfig ?? null);
     setActiveTab(tab);
   };
 
@@ -1565,7 +1626,7 @@ export default function App() {
     : activeConsultationPatient
     ? 'Consulta'
     : isAddingPatient || editingPatient
-    ? (editingPatient ? 'Editar expediente' : 'Nuevo expediente')
+    ? (esLegal ? (editingPatient ? 'Editar cliente' : 'Nuevo cliente') : (editingPatient ? 'Editar expediente' : 'Nuevo expediente'))
     : navGroups.flatMap(g => g.items).find(i => i.id === activeTab)?.label ?? activeCompany.nombreComercial;
 
   // Color de marca de la clínica expuesto como variable CSS (los tonos se derivan con color-mix en index.css)
@@ -1683,12 +1744,16 @@ export default function App() {
           <div className="hidden xl:flex items-center gap-4 text-xs font-medium text-fg-muted bg-surface-muted px-3.5 py-2 rounded-control">
             <div className="flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{filteredPatientsByCompany.length} expedientes</span>
+              <span>{filteredPatientsByCompany.length} {esLegal ? (filteredPatientsByCompany.length === 1 ? 'cliente' : 'clientes') : 'expedientes'}</span>
             </div>
             <div className="w-px h-3.5 bg-border-strong" aria-hidden="true"></div>
             <div className="flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{filteredConsultationsByCompany.length} consultas</span>
+              {esLegal ? <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" /> : <Activity className="w-3.5 h-3.5" aria-hidden="true" />}
+              <span>
+                {esLegal
+                  ? (() => { const n = casosDeLaCompania.filter(c => c.estado === 'ABIERTO').length; return `${n} ${n === 1 ? 'caso abierto' : 'casos abiertos'}`; })()
+                  : `${filteredConsultationsByCompany.length} consultas`}
+              </span>
             </div>
           </div>
           )}
@@ -1807,6 +1872,26 @@ export default function App() {
                   </div>
                 </Card>
 
+                {/* Guía de primeros pasos: las secciones de configuración que enlaza son de Administrador;
+                    la empresa de plataforma no emite comprobantes, así que no la necesita */}
+                {currentUser.rol === 'Administrador' && !esCompaniaPlataforma && (
+                  // La key va en un Fragment: al cambiar de empresa o usuario se remonta y relee la preferencia de ocultar
+                  <Fragment key={`${selectedCompanyId}-${currentUser.id}`}>
+                  <PrimerosPasos
+                    company={activeCompany}
+                    currentUser={currentUser}
+                    usuarios={users.filter(u => u.idCompania === selectedCompanyId)}
+                    servicios={servicios}
+                    totalClientes={filteredPatientsByCompany.length}
+                    totalCasos={casosDeLaCompania.length}
+                    totalCitas={citasDeLaCompania.length}
+                    // Una factura rechazada o en error no cuenta como «primera factura»
+                    totalFacturas={facturas.filter(f => f.idCompania === selectedCompanyId && f.estado !== 'RECHAZADA' && f.estado !== 'ERROR').length}
+                    onIr={(destino: DestinoPaso) => navigateTo(destino.tab, destino.seccion)}
+                  />
+                  </Fragment>
+                )}
+
                 {/* Dashboard Widgets */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
                   {[
@@ -1830,6 +1915,51 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                {/* Perfil Legal: plazos y audiencias por cumplir (vencidos y próximos 14 días) */}
+                {esLegal && (
+                  <section className="bg-surface rounded-card border border-border shadow-xs overflow-hidden" aria-labelledby="proximos-plazos">
+                    <div className="px-5 py-3.5 border-b border-border flex justify-between items-center gap-3">
+                      <h3 id="proximos-plazos" className="text-body font-semibold text-fg">Próximos plazos y audiencias</h3>
+                      <Button variant="ghost" size="sm" className="-mr-2" onClick={() => navigateTo('casos')}>
+                        Ver casos
+                      </Button>
+                    </div>
+                    {plazosProximos.length === 0 ? (
+                      <p className="px-5 py-6 text-sm text-fg-muted">No hay plazos ni audiencias pendientes en los próximos 14 días.</p>
+                    ) : (
+                      <ul className="divide-y divide-border">
+                        {plazosProximos.map(({ caso, actuacion }) => {
+                          const vencida = actuacion.fecha < hoy;
+                          const cliente = patients.find(p => p.id === caso.idPaciente)?.nombreCompleto;
+                          return (
+                            <li key={actuacion.id}>
+                              <button
+                                type="button"
+                                onClick={() => { setCasoAbrirId(caso.id); navigateTo('casos'); }}
+                                className="w-full min-h-14 px-5 py-3 text-left flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-4 hover:bg-surface-muted/60 transition-colors"
+                              >
+                                <span className="flex items-center gap-2 shrink-0 sm:w-56">
+                                  <Badge tone={vencida ? 'danger' : 'warning'}>{vencida ? 'Vencido' : actuacion.tipo === 'AUDIENCIA' ? 'Audiencia' : 'Plazo'}</Badge>
+                                  <span className="text-sm font-semibold text-fg tabular-nums">
+                                    {fechaCorta(actuacion.fecha)}{actuacion.hora ? ` ${actuacion.hora}` : ''}
+                                  </span>
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block text-sm text-fg truncate">{actuacion.descripcion}</span>
+                                  <span className="block text-xs text-fg-muted truncate">
+                                    {caso.numeroExpediente ? `${caso.numeroExpediente} · ` : ''}{caso.titulo}{cliente ? ` · ${cliente}` : ''}
+                                  </span>
+                                </span>
+                                <span className="sr-only">Abrir el caso</span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </section>
+                )}
 
                 {/* Health trends - weight tracking and pain distribution */}
                 <div className={`grid grid-cols-1 ${activeCompany.perfilCompania === 'Ambas' ? 'md:grid-cols-2' : 'md:grid-cols-1'} gap-6`}>
@@ -2303,6 +2433,7 @@ export default function App() {
                   onRecargar={recargarFacturas}
                   onCrearFactura={handleCrearFactura}
                   onCrearCliente={handleCrearCliente}
+                  casos={esLegal ? casosDeLaCompania : undefined}
                 />
                 <CxCManager
                   cxc={cxc.filter(c => c.idCompania === selectedCompanyId)}
@@ -2312,6 +2443,7 @@ export default function App() {
                   onAplicarSaldoFavor={handleAplicarSaldoFavor}
                   onDevolverSaldoFavor={handleDevolverSaldoFavor}
                   puedeGestionarSaldos={currentUser?.rol === 'Administrador'}
+                  persona={terminosEmpresa(activeCompany)?.persona}
                   soloLectura={esContador}
                 />
               </div>
@@ -2366,6 +2498,42 @@ export default function App() {
                 onCasoGuardado={(caso) => setCasos(prev => prev.some(c => c.id === caso.id) ? prev.map(c => c.id === caso.id ? caso : c) : [caso, ...prev])}
                 onCasoEliminado={(id) => setCasos(prev => prev.filter(c => c.id !== id))}
                 onNotificacion={handleAddNotificationLog}
+                facturas={facturas.filter(f => f.idCompania === selectedCompanyId)}
+                citas={citasDeLaCompania}
+                onFacturarCaso={(caso) => setFacturandoCaso(caso)}
+                onAgendarCaso={(caso) => {
+                  setCitaDesdeCaso({ idPaciente: caso.idPaciente, idCaso: caso.id });
+                  navigateTo('agenda');
+                }}
+                idCasoInicial={casoAbrirId}
+                onCasoInicialConsumido={() => setCasoAbrirId(null)}
+              />
+            )}
+
+            {/* Facturar desde un caso: facturación directa con el cliente y el caso ya elegidos */}
+            {facturandoCaso && esLegal && (
+              <FacturacionDirectaModal
+                idCompania={selectedCompanyId}
+                clientes={filteredPatientsByCompany}
+                servicios={servicios.filter(s => s.idCompania === selectedCompanyId)}
+                ivaPorDefecto={activeCompany.ivaPorDefecto}
+                plazoCreditoDefecto={activeCompany.plazoCreditoClientesDias}
+                onCrearCliente={handleCrearCliente}
+                onCrearFactura={async (payload) => {
+                  const factura = await handleCrearFactura(payload);
+                  // El resumen financiero del caso viene del servidor: se recarga para refrescarlo
+                  recargarCasos();
+                  return factura;
+                }}
+                onVerificarEstadoFactura={handleVerificarEstadoFactura}
+                onClose={() => { setFacturandoCaso(null); recargarCasos(); }}
+                themeColor={activeCompany.colorPrimario}
+                etiquetaPersona={persona.singular}
+                clienteInicial={filteredPatientsByCompany.find(p => p.id === facturandoCaso.idPaciente)}
+                casoInicial={facturandoCaso}
+                casos={casosDeLaCompania}
+                citas={citasDeLaCompania}
+                facturas={facturas.filter(f => f.idCompania === selectedCompanyId)}
               />
             )}
 
@@ -2393,6 +2561,8 @@ export default function App() {
                 onSavePlantillaDieta={handleSavePlantillaDieta}
                 onDeletePlantillaDieta={handleDeletePlantillaDieta}
                 esCompaniaPlataforma={esCompaniaPlataforma}
+                seccionInicial={seccionConfigInicial}
+                onCambiosSinGuardar={setConfigConCambios}
               />
             )}
 
@@ -2415,7 +2585,7 @@ export default function App() {
             {activeTab === 'saas-admin' && esSaasAdmin && <ParametrosRentaManager />}
 
             {activeTab === 'mi-perfil' && (
-              <MyProfile currentUser={currentUser} onSaveUser={handleSaveUser} />
+              <MyProfile currentUser={currentUser} onSaveUser={handleSaveUser} personas={persona.minusculaPlural} />
             )}
 
             {activeTab === 'reservas-online' && (
@@ -2446,6 +2616,10 @@ export default function App() {
                 plazoCreditoDefecto={activeCompany.plazoCreditoClientesDias}
                 themeColor={activeCompany.colorPrimario}
                 perfilCompania={activeCompany.perfilCompania}
+                terminos={terminosEmpresa(activeCompany)}
+                casos={esLegal ? casosDeLaCompania : undefined}
+                citaInicial={citaDesdeCaso}
+                onCitaInicialConsumida={() => setCitaDesdeCaso(null)}
               />
             )}
 
@@ -2457,7 +2631,11 @@ export default function App() {
       {/* Persistent Page Footer */}
       <footer className="mt-auto pt-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] px-4 bg-surface text-fg-subtle text-xs text-center border-t border-border shrink-0 print:hidden">
         <p className="font-semibold text-fg-muted">TuanisBooking © {new Date().getFullYear()}</p>
-        <p className="text-xs mt-1">Plataforma clínica para el control integral de pacientes con facturación digital autorizada</p>
+        <p className="text-xs mt-1">
+          {esLegal
+            ? 'Plataforma para el control integral de clientes y casos con facturación digital autorizada'
+            : 'Plataforma clínica para el control integral de pacientes con facturación digital autorizada'}
+        </p>
       </footer>
 
       </div>

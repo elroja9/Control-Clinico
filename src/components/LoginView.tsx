@@ -10,6 +10,7 @@ import { SegmentedControl } from './ui/SegmentedControl';
 import { TIPOS_IDENTIFICACION, errorIdentificacion, soloDigitosIdentificacion, type TipoIdentificacion } from '../utils/identificacion';
 import { errorDatosFiscalesAlta } from '../utils/datosFiscales';
 import { COSTA_RICA_PROVINCIAS } from '../data/costaRicaLocations';
+import ActividadEmpresaField from './ActividadEmpresaField';
 
 /** Banderas que el servidor calcula para la sesión (login y GET /api/me). */
 export interface BanderasSesion {
@@ -72,6 +73,7 @@ export default function LoginView({
   const [compTipoId, setCompTipoId] = useState<TipoIdentificacion>('02');
   const [compIdent, setCompIdent] = useState('');
   const [compIdentTocada, setCompIdentTocada] = useState(false);
+  const [compActividad, setCompActividad] = useState('');
   const [compProvincia, setCompProvincia] = useState('');
   const [compCanton, setCompCanton] = useState('');
   const [compDistrito, setCompDistrito] = useState('');
@@ -198,24 +200,22 @@ export default function LoginView({
         tipoIdentificacion: compTipoId,
         identificacion: soloDigitosIdentificacion(compIdent),
         correoEmisor: compCorreo.trim(),
-        ivaPorDefecto: 4.0,
+        // IVA, logo, actividad económica y confirmación de citas por perfil viven en la tabla
+        // perfiles_compania: el servidor los toma de ahí al dar de alta. Estos valores vacíos
+        // solo indican "usar el del perfil" (ivaPorDefecto es null aunque el tipo diga number).
+        // La actividad solo se envía si la persona la indicó o la eligió en Hacienda.
+        ivaPorDefecto: null as unknown as number,
         colorPrimario: compColor,
         colorSidebar: compColor === '#0f766e' ? '#115e59' : compColor,
-        logoUrl: compPerfil === 'Fisioterapia'
-          ? 'https://images.unsplash.com/photo-1629909613654-28e377c37b09?w=120'
-          : compPerfil === 'Nutrición'
-          ? 'https://images.unsplash.com/photo-1490645935967-10de6ba17061?w=120'
-          : compPerfil === 'Spa'
-          ? 'https://images.unsplash.com/photo-1544161515-4ab6ce6db874?w=120'
-          : 'https://images.unsplash.com/photo-1505751172876-fa1923c5c528?w=120',
-        actividadEconomica: compPerfil === 'Fisioterapia' ? '869001 (Fisioterapia)' : compPerfil === 'Nutrición' ? '851201 (Nutrición)' : compPerfil === 'Spa' ? 'Por definir (Spa/Bienestar)' : compPerfil === 'Legal' ? 'Por definir (Servicios jurídicos)' : '869001 (Fisioterapia y Nutrición)',
+        logoUrl: '',
+        actividadEconomica: compActividad.trim(),
         perfilCompania: compPerfil,
         estadoSaas: 'PENDIENTE',
         maxUsuarios: 5,
         montoMensual: null,
         proximoVencimiento: null,
         horarioAtencion: DEFAULT_HORARIO_ATENCION,
-        requiereConfirmacionCitas: compPerfil === 'Spa',
+        requiereConfirmacionCitas: false,
         regimenSimplificado: false,
         provincia: compProvincia,
         canton: compCanton,
@@ -312,7 +312,7 @@ export default function LoginView({
             <CardBody className="sm:p-8">
               {/* En lg+ el h1 vive aquí; en móvil lo lleva la marca compacta */}
               <h1 className="sr-only lg:not-sr-only lg:text-title lg:font-semibold lg:tracking-tight lg:mb-1">
-                {view === 'register' ? 'Registre su clínica' : view === 'olvide' ? 'Restablecer contraseña' : view === 'pendiente' ? 'Registro recibido' : 'Bienvenido de nuevo'}
+                {view === 'register' ? (compPerfil === 'Legal' ? 'Registre su despacho' : 'Registre su clínica') : view === 'olvide' ? 'Restablecer contraseña' : view === 'pendiente' ? 'Registro recibido' : 'Bienvenido de nuevo'}
               </h1>
               <p className="hidden lg:block text-sm text-fg-muted mb-6">
                 {view === 'register'
@@ -527,12 +527,12 @@ export default function LoginView({
                       <fieldset className="space-y-4">
                         <legend className="flex items-center gap-1.5 text-xs font-semibold text-brand-ink uppercase tracking-widest mb-4">
                           <Building className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Información de la clínica / empresa</span>
+                          <span>{compPerfil === 'Legal' ? 'Información del despacho' : 'Información de la clínica / empresa'}</span>
                         </legend>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <Field label="Nombre comercial" required>
-                            {(p) => <Input {...p} type="text" required autoComplete="organization" value={compName} onChange={(e) => setCompName(e.target.value)} placeholder="ej: Clínica FisioMas" />}
+                            {(p) => <Input {...p} type="text" required autoComplete="organization" value={compName} onChange={(e) => setCompName(e.target.value)} placeholder={compPerfil === 'Legal' ? 'ej: Bufete Rojas y Asociados' : 'ej: Clínica FisioMas'} />}
                           </Field>
                           <Field label={compTipoId === '01' ? 'Nombre completo (como en la cédula)' : 'Razón social'} required>
                             {(p) => <Input {...p} type="text" required value={compRazon} onChange={(e) => setCompRazon(e.target.value)} placeholder="ej: Rehab S.A." />}
@@ -556,6 +556,19 @@ export default function LoginView({
                             {(p) => <Input {...p} type="text" required inputMode="numeric" value={compIdent} onChange={(e) => setCompIdent(e.target.value)} onBlur={() => setCompIdentTocada(true)} placeholder={compTipoId === '02' ? 'ej: 3-101-345678' : 'solo números'} />}
                           </Field>
                         </div>
+
+                        <ActividadEmpresaField
+                          id="registro-actividad"
+                          label="Actividad económica (opcional)"
+                          hint="Si la deja vacía se usa la del perfil elegido; puede cambiarla después."
+                          tipoIdentificacion={compTipoId}
+                          identificacion={compIdent}
+                          value={compActividad}
+                          onChange={setCompActividad}
+                          razonSocial={compRazon}
+                          onUsarNombre={setCompRazon}
+                          publico
+                        />
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                           <Field label="Provincia" required>
@@ -586,9 +599,9 @@ export default function LoginView({
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <Field label="Correo emisor de facturas" required>
-                            {(p) => <Input {...p} type="email" required autoComplete="email" value={compCorreo} onChange={(e) => setCompCorreo(e.target.value)} placeholder="ej: facturacion@clinica.com" />}
+                            {(p) => <Input {...p} type="email" required autoComplete="email" value={compCorreo} onChange={(e) => setCompCorreo(e.target.value)} placeholder={compPerfil === 'Legal' ? 'ej: facturacion@despacho.com' : 'ej: facturacion@clinica.com'} />}
                           </Field>
-                          <Field label="Otras señas" hint="Opcional">
+                          <Field label="Otras señas" hint="Hacienda la exige para facturar; puede completarla después.">
                             {(p) => <Input {...p} type="text" maxLength={250} autoComplete="street-address" value={compOtrasSenas} onChange={(e) => setCompOtrasSenas(e.target.value)} placeholder="ej: 200 m norte del parque central" />}
                           </Field>
                         </div>
@@ -618,7 +631,7 @@ export default function LoginView({
                                 <Select {...p} value={compColor} onChange={(e) => setCompColor(e.target.value)} wrapperClassName="flex-1 min-w-0">
                                   <option value="#0f766e">Verde azulado</option>
                                   <option value="#d97706">Ámbar</option>
-                                  <option value="#2563eb">Azul clínico</option>
+                                  <option value="#2563eb">{compPerfil === 'Legal' ? 'Azul' : 'Azul clínico'}</option>
                                   <option value="#9333ea">Púrpura</option>
                                   {!['#0f766e', '#d97706', '#2563eb', '#9333ea'].includes(compColor) && (
                                     <option value={compColor}>Personalizado ({compColor})</option>
@@ -639,10 +652,10 @@ export default function LoginView({
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <Field label="Nombre completo" required>
-                            {(p) => <Input {...p} type="text" required autoComplete="name" value={adminNombre} onChange={(e) => setAdminNombre(e.target.value)} placeholder="ej: Dra. Sofía Blanco" />}
+                            {(p) => <Input {...p} type="text" required autoComplete="name" value={adminNombre} onChange={(e) => setAdminNombre(e.target.value)} placeholder={compPerfil === 'Legal' ? 'ej: Lic. Sofía Blanco' : 'ej: Dra. Sofía Blanco'} />}
                           </Field>
                           <Field label="Correo profesional" required>
-                            {(p) => <Input {...p} type="email" required autoComplete="email" value={adminCorreo} onChange={(e) => setAdminCorreo(e.target.value)} placeholder="ej: s.blanco@clinica.com" />}
+                            {(p) => <Input {...p} type="email" required autoComplete="email" value={adminCorreo} onChange={(e) => setAdminCorreo(e.target.value)} placeholder={compPerfil === 'Legal' ? 'ej: s.blanco@despacho.com' : 'ej: s.blanco@clinica.com'} />}
                           </Field>
                         </div>
 

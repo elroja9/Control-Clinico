@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Patient, Servicio, Factura } from '../data/mockData';
+import { Patient, Servicio, Factura, CasoLegal, Cita } from '../data/mockData';
 import { Receipt, Search, UserPlus, Loader2, Check, AlertCircle, ChevronRight } from 'lucide-react';
 import FacturarModal, { PayloadCrearFactura } from './FacturarModal';
 import { identificacionValidaParaFactura, tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
@@ -37,6 +37,15 @@ interface FacturacionDirectaModalProps {
   onClose: () => void;
   themeColor: string;
   etiquetaPersona?: string;
+  /** Si viene, se salta la búsqueda de cliente (ej: al facturar desde un caso). */
+  clienteInicial?: Patient;
+  /** Caso al que se liga la factura de partida. */
+  casoInicial?: CasoLegal;
+  /** Casos del despacho; aquí se filtran a los abiertos del cliente elegido. */
+  casos?: CasoLegal[];
+  /** Citas y facturas de la empresa: con un caso ligado sirven para preseleccionar el servicio de su cita pendiente. */
+  citas?: Cita[];
+  facturas?: Factura[];
 }
 
 const TIPOS_ID: Array<{ value: TipoIdentificacion; label: string }> = [
@@ -49,6 +58,8 @@ const TIPOS_ID: Array<{ value: TipoIdentificacion; label: string }> = [
 
 // Tope de resultados mostrados: con catálogos grandes se pide afinar la búsqueda en vez de pintar todo.
 const MAX_RESULTADOS = 30;
+
+const etiquetaCampo = 'block text-fg text-xs font-semibold mb-1.5';
 
 const CORREO_VALIDO = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -67,10 +78,18 @@ export default function FacturacionDirectaModal({
   onVerificarEstadoFactura,
   onClose,
   themeColor,
-  etiquetaPersona = 'Cliente'
+  etiquetaPersona = 'Cliente',
+  clienteInicial,
+  casoInicial,
+  casos = [],
+  citas = [],
+  facturas = []
 }: FacturacionDirectaModalProps) {
   const minuscula = etiquetaPersona.toLowerCase();
-  const [elegido, setElegido] = useState<Patient | null>(null);
+  const [elegido, setElegido] = useState<Patient | null>(clienteInicial ?? null);
+  const [idCaso, setIdCaso] = useState<number | null>(casoInicial?.id ?? null);
+  // Con un caso de partida se va directo al formulario; «Cambiar» vuelve al selector.
+  const [casoConfirmado, setCasoConfirmado] = useState(!!casoInicial);
   const [busqueda, setBusqueda] = useState('');
   const [creando, setCreando] = useState(false);
   const [guardando, setGuardando] = useState(false);
@@ -83,11 +102,85 @@ export default function FacturacionDirectaModal({
   const activos = useMemo(() => clientes.filter(c => c.activo !== false), [clientes]);
   const resultados = useMemo(() => buscarPersonas(activos, busqueda), [activos, busqueda]);
 
+  // Casos abiertos del cliente elegido; el caso de partida cuenta aunque el filtro del padre no lo traiga.
+  const casosDelCliente = useMemo(() => {
+    if (!elegido) return [] as CasoLegal[];
+    const lista = casos.filter(c => c.idPaciente === elegido.id && c.estado === 'ABIERTO');
+    if (casoInicial && casoInicial.idPaciente === elegido.id && !lista.some(c => c.id === casoInicial.id)) lista.unshift(casoInicial);
+    return lista;
+  }, [casos, elegido, casoInicial]);
+
+  // Sin cita no hay cantidades de partida: si solo hay un servicio de precio fijo facturable, arranca con cantidad 1
+  // para no mostrar una factura en ₡0.
+  // Con un caso ligado no se adivina: solo se preselecciona el servicio si las citas pendientes de facturar del
+  // caso apuntan a uno solo (dato que ya llega por props).
+  const cantidadesIniciales = useMemo<Record<number, number>>(() => {
+    const fijos = servicios.filter(s => s.activo !== false && !s.precioVariable && !!s.codigoCabys);
+    if (idCaso != null && casosDelCliente.some(c => c.id === idCaso)) {
+      const facturadas = new Set(facturas.filter(f => f.idCita != null && (f.tipoDocumento === '01' || f.tipoDocumento === '04') && f.estado !== 'ANULADA').map(f => f.idCita));
+      const ids = new Set(citas
+        .filter(c => c.idCaso === idCaso && c.estadoCita !== 'CANCELADA' && c.idServicio != null && !facturadas.has(c.id))
+        .map(c => c.idServicio as number));
+      const unico = ids.size === 1 ? fijos.find(s => ids.has(s.id)) : undefined;
+      return unico ? { [unico.id]: 1 } : {};
+    }
+    return fijos.length === 1 ? { [fijos[0].id]: 1 } : {};
+  }, [servicios, idCaso, casosDelCliente, citas, facturas]);
+
+  if (elegido && casosDelCliente.length > 0 && !casoConfirmado) {
+    const casoElegido = casosDelCliente.find(c => c.id === idCaso);
+    return (
+      <ResponsiveModal
+        open
+        onClose={onClose}
+        title="Nueva factura"
+        icon={<Receipt aria-hidden="true" />}
+        accentColor={themeColor}
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" onClick={onClose}>Cancelar</Button>
+            <Button onClick={() => setCasoConfirmado(true)} icon={<ChevronRight className="w-4 h-4" aria-hidden="true" />}>Continuar</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-fg-muted">Factura para <strong className="text-fg">{elegido.nombreCompleto}</strong>.</p>
+          {casoInicial && casoElegido?.id === casoInicial.id && (
+            <p className="text-sm text-fg">Se ligará al caso: <strong>{casoInicial.titulo}</strong></p>
+          )}
+          <div>
+            <label htmlFor="factdir-caso" className={etiquetaCampo}>Caso (opcional)</label>
+            <Select id="factdir-caso" value={idCaso ?? ''} onChange={(e: any) => setIdCaso(e.target.value ? Number(e.target.value) : null)}>
+              <option value="">Sin ligar a un caso</option>
+              {casosDelCliente.map(c => (
+                <option key={c.id} value={c.id}>{c.titulo}{c.numeroExpediente ? ` · ${c.numeroExpediente}` : ''}</option>
+              ))}
+            </Select>
+            <p className="text-xs text-fg-muted mt-1.5">Al ligarla, la factura aparece en el resumen financiero del caso.</p>
+          </div>
+        </div>
+      </ResponsiveModal>
+    );
+  }
+
   if (elegido) {
+    const casoLigado = casosDelCliente.find(c => c.id === idCaso);
     return (
       <FacturarModal
         idCompania={idCompania}
         idPaciente={elegido.id}
+        idCaso={casoLigado ? casoLigado.id : null}
+        encabezadoExtra={(casoLigado || casosDelCliente.length > 0) && (
+          <div className="flex items-center justify-between gap-3 p-3 bg-surface-muted border border-border rounded-control">
+            <p className="text-sm text-fg min-w-0 break-words">
+              {casoLigado
+                ? <>Caso: <strong>{casoLigado.titulo}</strong>{casoLigado.numeroExpediente ? ` · Exp. ${casoLigado.numeroExpediente}` : ''}</>
+                : 'Sin caso ligado'}
+            </p>
+            <Button variant="secondary" size="sm" className="shrink-0 min-h-11" onClick={() => setCasoConfirmado(false)}>Cambiar</Button>
+          </div>
+        )}
         idCita={null}
         nombrePaciente={elegido.nombreCompleto}
         paciente={elegido}
@@ -95,7 +188,7 @@ export default function FacturacionDirectaModal({
         servicios={servicios}
         ivaPorDefecto={ivaPorDefecto}
         plazoCreditoDefecto={plazoCreditoDefecto}
-        cantidadesIniciales={{}}
+        cantidadesIniciales={cantidadesIniciales}
         onCrearFactura={onCrearFactura}
         onVerificarEstadoFactura={onVerificarEstadoFactura}
         onClose={onClose}

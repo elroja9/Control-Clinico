@@ -9,9 +9,11 @@ import { buttonSizes, buttonVariants } from './ui/Button';
 interface MyProfileProps {
   currentUser: User;
   onSaveUser: (user: User) => void;
+  /** Plural de la persona atendida («pacientes» por defecto; «clientes» en Legal). */
+  personas?: string;
 }
 
-export default function MyProfile({ currentUser, onSaveUser }: MyProfileProps) {
+export default function MyProfile({ currentUser, onSaveUser, personas = 'pacientes' }: MyProfileProps) {
   const [ubicacionDireccion, setUbicacionDireccion] = useState(currentUser.ubicacionDireccion || '');
   const [ubicacionLat, setUbicacionLat] = useState<number | null>(currentUser.ubicacionLat);
   const [ubicacionLng, setUbicacionLng] = useState<number | null>(currentUser.ubicacionLng);
@@ -60,7 +62,7 @@ export default function MyProfile({ currentUser, onSaveUser }: MyProfileProps) {
                 Visitas a domicilio
               </span>
             }
-            description="Configura tu ubicación principal para que los pacientes puedan agendar visitas a domicilio contigo."
+            description={`Configura tu ubicación principal para que los ${personas} puedan agendar visitas a domicilio contigo.`}
           />
           <CardBody className="space-y-4">
             <div>

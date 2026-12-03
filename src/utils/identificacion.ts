@@ -22,6 +22,25 @@ export function soloDigitosIdentificacion(identificacion: string | null | undefi
   return String(identificacion ?? '').replace(/\D/g, '');
 }
 
+/**
+ * Forma comparable de una identificación: sin guiones ni espacios y en mayúsculas. Sirve para buscar y
+ * detectar duplicados sin importar cómo se haya digitado (1-0234-0567, 102340567, ab 123).
+ */
+export function normalizarIdentificacion(identificacion: string | null | undefined): string {
+  return String(identificacion ?? '').replace(/[\s-]/g, '').toUpperCase();
+}
+
+/**
+ * Identificación tal como se guarda: con tipo 01-04 y formato válido, solo dígitos; en cualquier otro
+ * caso (tipo EXT/otro o formato inválido, p. ej. registros viejos o reservas públicas) se conserva tal cual
+ * (recortada). Nunca rechaza: la validación estricta es de quien la necesite.
+ */
+export function identificacionParaGuardar(tipo: string | null | undefined, identificacion: string | null | undefined): string {
+  const texto = String(identificacion ?? '').trim();
+  if (texto && esTipoIdentificacion(tipo) && errorIdentificacion(tipo, texto) === null) return soloDigitosIdentificacion(texto);
+  return texto;
+}
+
 /** Mensaje del problema de la identificación, o null si calza con su tipo. */
 export function errorIdentificacion(tipo: string, identificacion: string): string | null {
   if (/[^\d\s-]/.test(identificacion)) return 'La identificación solo lleva números (y guiones opcionales).';

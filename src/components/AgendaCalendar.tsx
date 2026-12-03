@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Patient, User, Cita, CompaniaSmtpConfig, NotificationLog, CalendarBlock, Servicio, Factura } from '../data/mockData';
+import { Patient, User, Cita, CompaniaSmtpConfig, NotificationLog, CalendarBlock, Servicio, Factura, CasoLegal } from '../data/mockData';
 import FacturarModal from './FacturarModal';
 import SelectorPersona from './SelectorPersona';
 import { notify, confirmar } from './ui/Feedback';
 import { Button, Badge, Card, CardBody, EmptyState, Field, Input, PageHeader, ResponsiveModal, SegmentedControl, Select, Textarea } from './ui';
 import { terminoPersona } from '../utils/terminoPersona';
+import { capitalizar, type TerminosEmpresa } from '../utils/terminosEmpresa';
 import { servicioCompatible } from '../utils/modalidad';
 import { formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
 import {
@@ -81,6 +82,14 @@ interface AgendaCalendarProps {
   plazoCreditoDefecto?: number;
   themeColor: string;
   perfilCompania?: string;
+  /** Textos por perfil (empresa / persona) que entrega el servidor. */
+  terminos?: TerminosEmpresa | null;
+  /** Perfil Legal: casos de la empresa, para ligar la cita a un caso abierto del cliente. */
+  casos?: CasoLegal[];
+  /** Si viene, abre el formulario de nueva cita con el cliente (y el caso) preseleccionados. */
+  citaInicial?: { idPaciente: number; idCaso: number | null } | null;
+  /** Se invoca al abrir el formulario prellenado, para que quien lo pidió limpie la solicitud. */
+  onCitaInicialConsumida?: () => void;
 }
 
 export default function AgendaCalendar({
@@ -104,7 +113,11 @@ export default function AgendaCalendar({
   plazoCreditoDefecto,
   onDeleteCalendarBlock,
   themeColor,
-  perfilCompania
+  perfilCompania,
+  terminos,
+  casos = [],
+  citaInicial = null,
+  onCitaInicialConsumida
 }: AgendaCalendarProps) {
   const persona = terminoPersona(perfilCompania);
   const esLegal = perfilCompania === 'Legal';
@@ -129,6 +142,7 @@ export default function AgendaCalendar({
   const [formStatus, setFormStatus] = useState<Cita['estadoCita']>('PROGRAMADA');
   const [formDoctorId, setFormDoctorId] = useState<number>(currentUser.id);
   const [formError, setFormError] = useState<string>('');
+  const [formCasoId, setFormCasoId] = useState<string>('');
 
   // Calendar block form state
   const [isBlockFormOpen, setIsBlockFormOpen] = useState(false);
@@ -175,13 +189,28 @@ export default function AgendaCalendar({
   const tipoVisitaForm: 'CONSULTORIO' | 'DOMICILIO' = selectedCita?.tipoVisita === 'DOMICILIO' ? 'DOMICILIO' : 'CONSULTORIO';
   const serviciosParaForm = companyServicios.filter(s => servicioCompatible(s.modalidad, tipoVisitaForm) || s.id.toString() === formServicioId);
 
+  // Casos abiertos del cliente elegido (más el ya ligado a la cita, aunque esté cerrado, para no perderlo al editar)
+  const casosParaForm = esLegal
+    ? casos.filter(c =>
+        c.idCompania === activeCompanyId &&
+        c.idPaciente === parseInt(formPatientId) &&
+        (c.estado === 'ABIERTO' || c.id.toString() === formCasoId))
+    : [];
+
+  // Si el cliente cambia y el caso elegido ya no le pertenece, se limpia
+  useEffect(() => {
+    if (esLegal && casos.length > 0 && formCasoId && !casos.some(c => c.id.toString() === formCasoId && c.idPaciente === parseInt(formPatientId))) {
+      setFormCasoId('');
+    }
+  }, [formPatientId, formCasoId, casos]);
+
   // Active SMTP Config
   const activeSmtp = smtpConfigs.find(s => s.idCompania === activeCompanyId) || {
     activo: false,
     proveedor: 'OTRO',
     smtpHost: '',
     smtpPort: 587,
-    remitenteNombre: 'Clínica',
+    remitenteNombre: terminos ? capitalizar(terminos.empresa) : 'Clínica',
     remitenteCorreo: '',
     recordatorioHorasAntes: 24
   };
@@ -250,26 +279,38 @@ export default function AgendaCalendar({
   };
 
   // Open creation form
-  const handleOpenNewCita = (date?: string, timeSlot?: string) => {
+  const handleOpenNewCita = (date?: string, timeSlot?: string, prellenado?: { idPaciente: number; idCaso: number | null }) => {
     setSelectedCita(null);
     const firstPatient = patients[0];
-    setFormPatientId(firstPatient?.id.toString() || '');
+    setFormPatientId(prellenado ? prellenado.idPaciente.toString() : firstPatient?.id.toString() || '');
+    setFormCasoId(prellenado?.idCaso != null ? prellenado.idCaso.toString() : '');
     setFormDate(date || formatDateString(currentDate));
     setFormTime(timeSlot || '09:00');
     setFormDuration(30);
     setFormServicioId('');
-    setFormNotes('');
+    // Desde un caso (solo Legal) las notas parten con la referencia del caso; la persona puede editarlas
+    const casoPrellenado = esLegal && prellenado?.idCaso != null ? casos.find(c => c.id === prellenado.idCaso) : undefined;
+    setFormNotes(casoPrellenado ? `Caso: ${casoPrellenado.titulo}${casoPrellenado.numeroExpediente ? ` · Exp. ${casoPrellenado.numeroExpediente}` : ''}` : '');
     setFormStatus('PROGRAMADA');
     setFormDoctorId(currentUser.id);
     setFormError('');
     setIsFormOpen(true);
   };
 
+  // Solicitud externa (desde un caso): abre el formulario con cliente y caso ya elegidos
+  useEffect(() => {
+    if (!citaInicial) return;
+    handleOpenNewCita(undefined, undefined, citaInicial);
+    onCitaInicialConsumida?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [citaInicial]);
+
   // Open edit form
   const handleOpenEditCita = (cita: Cita, e?: { stopPropagation: () => void }) => {
     e?.stopPropagation();
     setSelectedCita(cita);
     setFormPatientId(cita.idPaciente.toString());
+    setFormCasoId(cita.idCaso != null ? cita.idCaso.toString() : '');
 
     const [d, t] = cita.fechaHora.split('T');
     setFormDate(d);
@@ -324,7 +365,8 @@ export default function AgendaCalendar({
       return;
     }
 
-    const nextId = selectedBlock ? selectedBlock.id : Math.max(...calendarBlocks.map(b => b.id), 0) + 1;
+    // Alta: id 0, el servidor asigna el real
+    const nextId = selectedBlock ? selectedBlock.id : 0;
 
     const savedBlock: CalendarBlock = {
       id: nextId,
@@ -407,14 +449,9 @@ export default function AgendaCalendar({
       }
     }
 
-    // `citas` here is pre-filtered to the active company (see AgendaCalendar caller in
-    // App.tsx), but cita IDs are global/auto-increment across all companies in the DB —
-    // Math.max() over this filtered subset previously produced IDs that could already
-    // belong to another company's appointment, causing the server's upsert-by-id logic
-    // (POST /api/citas) to silently overwrite that unrelated appointment instead of
-    // inserting a new one. Date.now() avoids colliding with real sequential DB ids,
-    // matching the same placeholder-id pattern already used for new consultations.
-    const nextId = selectedCita ? selectedCita.id : Date.now();
+    // Los ids de citas son globales en la BD: uno inventado aquí podía coincidir con la cita de otra
+    // empresa y el servidor la sobrescribiría. Una cita nueva va con id 0 y el servidor asigna el real.
+    const nextId = selectedCita ? selectedCita.id : 0;
 
     const savedCita: Cita = {
       id: nextId,
@@ -431,7 +468,10 @@ export default function AgendaCalendar({
       direccionDomicilio: selectedCita?.direccionDomicilio,
       pacienteLat: selectedCita?.pacienteLat,
       pacienteLng: selectedCita?.pacienteLng,
-      tiempoTrasladoMinutos: selectedCita?.tiempoTrasladoMinutos
+      tiempoTrasladoMinutos: selectedCita?.tiempoTrasladoMinutos,
+      // Solo el perfil Legal liga citas a casos (el servidor valida que el caso sea del cliente);
+      // los demás perfiles envían la cita exactamente como antes, sin el campo.
+      ...(esLegal ? { idCaso: formCasoId ? parseInt(formCasoId) : null } : {})
     };
 
     // Se espera el guardado: el servidor valida (solape, fecha pasada, transiciones) y asigna el
@@ -574,7 +614,7 @@ export default function AgendaCalendar({
   const iconoVisita = (cita: Cita, cls: string) =>
     cita.tipoVisita === 'DOMICILIO'
       ? <Home className={cls} aria-label="Visita a domicilio" role="img" />
-      : <Building2 className={cls} aria-label="Consultorio" role="img" />;
+      : <Building2 className={cls} aria-label={esLegal ? 'Oficina' : 'Consultorio'} role="img" />;
 
   // Helper: Month calculations
   const getDaysInMonth = (date: Date) => {
@@ -884,7 +924,7 @@ export default function AgendaCalendar({
                               <span className="text-caption font-semibold uppercase bg-surface/80 px-1.5 py-0.5 rounded-md border border-border text-fg-muted">{cita.estadoCita.replace('_', ' ')}</span>
                               <span className="text-caption font-semibold uppercase bg-surface/80 text-fg-muted px-1.5 py-0.5 rounded-md border border-border flex items-center gap-0.5">
                                 {esDomicilio ? <Home className="w-2.5 h-2.5" aria-hidden="true" /> : <Building2 className="w-2.5 h-2.5" aria-hidden="true" />}
-                                {esDomicilio ? 'Domicilio' : 'Consultorio'}
+                                {esDomicilio ? 'Domicilio' : esLegal ? 'Oficina' : 'Consultorio'}
                               </span>
                             </div>
                             <h4 className="text-base sm:text-sm font-semibold text-fg break-words">{patient?.nombreCompleto || persona.singular}</h4>
@@ -1029,7 +1069,7 @@ export default function AgendaCalendar({
             </Select>
           </div>
 
-          <div title="Se configura en Personalizar Clínica › Correo">
+          <div title={esLegal ? 'Se configura en Personalizar Despacho › Correo' : 'Se configura en Personalizar Clínica › Correo'}>
             <Badge tone={activeSmtp.activo ? 'success' : 'neutral'} className="py-1">
               <Bell className="w-3.5 h-3.5" aria-hidden="true" />
               Avisos por correo: {activeSmtp.activo ? 'activos' : 'apagados'}
@@ -1193,6 +1233,21 @@ export default function AgendaCalendar({
                   plural={persona.plural}
                 />
               </div>
+              {esLegal && (
+                <Field label="Caso (opcional)">
+                  <Select
+                    id="agendacale-caso"
+                    value={formCasoId}
+                    onChange={(e: any) => setFormCasoId(e.target.value)}
+                    disabled={casosParaForm.length === 0}
+                  >
+                    <option value="">{casosParaForm.length === 0 ? '-- Sin casos abiertos para este cliente --' : '-- Sin caso asociado --'}</option>
+                    {casosParaForm.map(c => (
+                      <option key={c.id} value={c.id}>{c.numeroExpediente ? `${c.numeroExpediente} · ` : ''}{c.titulo}{c.estado === 'CERRADO' ? ' (cerrado)' : ''}</option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
               </section>
 
               {/* Sección: fecha, hora y duración */}
@@ -1242,7 +1297,7 @@ export default function AgendaCalendar({
               <h4 id="cita-sec-visita" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">Tipo de visita y servicio</h4>
               <p className="text-sm text-fg flex items-center gap-2">
                 {tipoVisitaForm === 'DOMICILIO' ? <Home className="w-4 h-4 text-brand-ink" aria-hidden="true" /> : <Building2 className="w-4 h-4 text-brand-ink" aria-hidden="true" />}
-                <span className="font-medium">{tipoVisitaForm === 'DOMICILIO' ? 'Visita a domicilio' : 'En consultorio'}</span>
+                <span className="font-medium">{tipoVisitaForm === 'DOMICILIO' ? 'Visita a domicilio' : esLegal ? 'En oficina' : 'En consultorio'}</span>
               </p>
 
               {/* Home-visit location (only for existing DOMICILIO citas — staff can't create these directly) */}
@@ -1285,7 +1340,7 @@ export default function AgendaCalendar({
                   >
                     <option value="">-- Sin servicio específico (duración manual) --</option>
                     {serviciosParaForm.map(s => (
-                      <option key={s.id} value={s.id}>{s.nombre} ({s.duracionMinutos} min) · {formatearColones(precioConIva(s.precio, ivaEfectivo(s, ivaPorDefecto)))} IVA incl.</option>
+                      <option key={s.id} value={s.id}>{s.nombre} ({s.duracionMinutos} min) · {s.precioVariable ? 'precio a convenir' : `${formatearColones(precioConIva(s.precio, ivaEfectivo(s, ivaPorDefecto)))} IVA incl.`}</option>
                     ))}
                   </Select>
                 </Field>

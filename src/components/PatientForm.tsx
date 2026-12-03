@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Patient } from '../data/mockData';
 import { COSTA_RICA_PROVINCIAS } from '../data/costaRicaLocations';
-import { Heart, Dumbbell, MapPin, User, Save, X } from 'lucide-react';
+import { Heart, Dumbbell, MapPin, User, Save, X, AlertCircle } from 'lucide-react';
 import { notify } from './ui/Feedback';
 import { terminoPersona } from '../utils/terminoPersona';
 import { Button } from './ui/Button';
@@ -13,12 +13,14 @@ import { cx } from './ui/cx';
 import { tipoExigeActividad, useCatalogosHacienda } from '../utils/facturacion';
 import ActividadReceptorField from './ActividadReceptorField';
 import { normalizarCodigoActividad } from '../utils/codigoActividad';
+import { errorIdentificacion, normalizarIdentificacion } from '../utils/identificacion';
 
 interface PatientFormProps {
   companyId: number;
   patients: Patient[];
   editingPatient: Patient | null;
-  onSavePatient: (patient: Patient) => void;
+  /** Resuelve { ok: true } si se guardó; si no, trae el mensaje del servidor y el formulario sigue abierto con lo digitado. */
+  onSavePatient: (patient: Patient) => Promise<{ ok: boolean; error?: string; status?: number }>;
   onCancel: () => void;
   themeColor: string;
   perfilCompania?: string;
@@ -70,6 +72,20 @@ export default function PatientForm({
   const [situacion, setSituacion] = useState<'SOLO' | 'ACOMPAÑADO' | 'FAMILIAR'>('ACOMPAÑADO');
   const [tipoId, setTipoId] = useState<'01' | '02' | '03' | '04' | 'EXT'>('01');
   const [identificacion, setIdentificacion] = useState('');
+  const [identTocada, setIdentTocada] = useState(false);
+  const [guardando, setGuardando] = useState(false);
+  const [errorServidor, setErrorServidor] = useState('');
+  // Error 409 del servidor (identificación duplicada), mostrado en el campo hasta que se cambie
+  const [errorIdentServidor, setErrorIdentServidor] = useState('');
+  const identRef = useRef<HTMLDivElement>(null);
+  const enfocarIdentificacion = () => identRef.current?.querySelector('input')?.focus();
+  // Un registro viejo cuya identificación y tipo no se tocaron no se marca ni se bloquea (puede traer datos
+  // antiguos). Se compara normalizada, como el servidor; un tipo guardado vacío cuenta como sin cambio.
+  const identSinCambios = !!editingPatient
+    && (!editingPatient.tipoIdentificacion || editingPatient.tipoIdentificacion === tipoId)
+    && normalizarIdentificacion(editingPatient.identificacion) === normalizarIdentificacion(identificacion);
+  // Los tipos 01-04 tienen largo fijo según Hacienda; el pasaporte/extranjero (EXT) no se valida.
+  const errIdent = tipoId !== 'EXT' && identificacion.trim() && !identSinCambios ? errorIdentificacion(tipoId, identificacion) : null;
   const [telefono, setTelefono] = useState('');
   const [provinciaId, setProvinciaId] = useState(1);
   const [cantonId, setCantonId] = useState(101);
@@ -140,10 +156,16 @@ export default function PatientForm({
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (guardando) return;
     if (!nombre.trim() || !identificacion.trim()) {
       notify.warning(`Complete el nombre y la identificación del ${persona.minuscula}.`);
+      return;
+    }
+    if (errIdent) {
+      setIdentTocada(true);
+      enfocarIdentificacion();
       return;
     }
     if (!esLegal && (!fechaNac || edad == null)) {
@@ -157,7 +179,8 @@ export default function PatientForm({
     }
 
     const patientData: Patient = {
-      id: editingPatient ? editingPatient.id : Math.max(0, ...patients.map(p => p.id)) + 1,
+      // id 0 = alta: el servidor asigna el real (un máx+1 local podía pisar el registro de otro)
+      id: editingPatient ? editingPatient.id : 0,
       idCompania: companyId,
       nombreCompleto: nombre,
       fechaNacimiento: fechaNac,
@@ -186,7 +209,25 @@ export default function PatientForm({
       actividadFisica: actividad
     };
 
-    onSavePatient(patientData);
+    setGuardando(true);
+    setErrorServidor('');
+    setErrorIdentServidor('');
+    try {
+      const resultado = await onSavePatient(patientData);
+      if (!resultado.ok) {
+        const mensaje = resultado.error || 'No se pudo guardar.';
+        if (resultado.status === 409) {
+          // Identificación duplicada: se marca el campo (se limpia al cambiarla) y se enfoca
+          setErrorIdentServidor(mensaje);
+          enfocarIdentificacion();
+        } else {
+          setErrorServidor(mensaje);
+        }
+      }
+    } finally {
+      // Si se guardó, App cierra el formulario; si no, queda habilitado para corregir y reintentar.
+      setGuardando(false);
+    }
   };
 
   // Cascading Provincia -> Cantón -> Distrito lists for Costa Rica
@@ -299,15 +340,18 @@ export default function PatientForm({
                 <option value="EXT">Pasaporte / Extranjero (EXT)</option>
               </Select>
             </Field>
-            <Field label="Número de identificación" required>
-              <Input
-                type="text"
-                value={identificacion}
-                onChange={(e: any) => setIdentificacion(e.target.value)}
-                placeholder="ej: 1-1234-5678"
-                required
-              />
-            </Field>
+            <div ref={identRef} className="min-w-0">
+              <Field label="Número de identificación" required error={errorIdentServidor || (identTocada ? errIdent : null)}>
+                <Input
+                  type="text"
+                  value={identificacion}
+                  onChange={(e: any) => { setIdentificacion(e.target.value); setErrorIdentServidor(''); }}
+                  onBlur={() => setIdentTocada(true)}
+                  placeholder="ej: 1-1234-5678"
+                  required
+                />
+              </Field>
+            </div>
             {pideActividadCliente && (
               <ActividadReceptorField
                 id="pf-actividad-economica"
@@ -469,11 +513,18 @@ export default function PatientForm({
         </>)}
       </div>
 
+      {errorServidor && (
+        <div role="alert" className="mx-4 sm:mx-6 mb-4 p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-sm flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{errorServidor}</span>
+        </div>
+      )}
+
       {/* Barra de acciones */}
       {/* Móvil: acción primaria a ancho completo arriba y Cancelar debajo, sobre la barra de inicio de iOS */}
       <div className="sticky bottom-0 z-10 px-4 sm:px-6 pt-3 sm:pt-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-[max(1rem,env(safe-area-inset-bottom))] bg-surface/95 backdrop-blur-sm border-t border-border flex flex-col-reverse sm:flex-row sm:flex-wrap sm:justify-end gap-2">
         <Button variant="secondary" onClick={onCancel}>Cancelar</Button>
-        <Button type="submit" icon={<Save className="w-4 h-4" aria-hidden="true" />}>
+        <Button type="submit" loading={guardando} icon={<Save className="w-4 h-4" aria-hidden="true" />}>
           {esLegal ? 'Guardar cliente' : 'Guardar expediente'}
         </Button>
       </div>
