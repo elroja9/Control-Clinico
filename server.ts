@@ -73,6 +73,7 @@ import { sendMail, createTransportFromConfig } from "./server/mailer";
 import type { AdjuntoEmail } from "./server/mailer";
 import { adjuntoIcsParaPaciente, eventoDesdeCita, generarCalendarioIcs } from "./server/ics";
 import { generarPdfDesdeHtml } from "./server/pdf";
+import { bloquearArchivosInternos, cabecerasSeguridad, mensajeErrorPublico } from "./server/seguridadHttp";
 import { renderFacturaPdf, renderConsultaPacientePdf } from "./server/pdfTemplates";
 import { renderCitaEmail, renderCitaEmailProfesional, renderConsultaEmail, renderFacturaEmail, renderAccountStatusEmail, renderAvisoSuspensionMoraEmail, renderNuevaEmpresaEmail, renderPasswordResetEmail, renderSolicitudDesbloqueoEmail, renderRecordatorioDocumentosEmail, renderSmtpTestEmail } from "./server/emailTemplates";
 import { crearServicioErp, registrarRutasErp } from "./server/erpServicio";
@@ -359,7 +360,9 @@ async function seedDefaultData() {
   }
 
   const [usersRows] = await pool.query("SELECT COUNT(*) as count FROM usuarios");
-  if ((usersRows as any)[0].count === 0) {
+  if ((usersRows as any)[0].count === 0 && process.env.NODE_ENV === "production") {
+    console.warn("[MySQL] Tabla usuarios vacía en producción: no se siembran los usuarios de demostración (contraseña conocida).");
+  } else if ((usersRows as any)[0].count === 0) {
     console.log("[MySQL] Seeding default users...");
     for (const u of defaultUsers) {
       await pool.query(
@@ -1282,6 +1285,8 @@ const baseDeDatosLista = setupDatabase();
 
 async function startServer() {
   const app = express();
+  app.disable("x-powered-by");
+  app.use(cabecerasSeguridad);
   // Confiar en X-Forwarded-For y X-Forwarded-Proto solo cuando la conexión viene de un proxy en red
   // local o privada, para que req.ip sea la IP real del cliente y req.protocol el del cliente. Un
   // cliente público no puede falsificarlo, porque su IP no es privada.
@@ -1589,6 +1594,11 @@ async function startServer() {
         return res.status(400).json({ error: "Usuario y contraseña son requeridos." });
       }
 
+      // En producción sin BD no se autentica contra los usuarios de demostración locales.
+      if (!(dbConnected && pool) && process.env.NODE_ENV === "production") {
+        return res.status(503).json({ error: "El servicio no está disponible en este momento. Intente de nuevo en unos minutos." });
+      }
+
       let user: any;
       if (dbConnected && pool) {
         const [rows] = await pool.query(
@@ -1634,7 +1644,7 @@ async function startServer() {
 
       res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(user) });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2235,7 +2245,7 @@ async function startServer() {
       try {
         longitud = await longitudContrasenaTemporal(politica);
       } catch (err: any) {
-        if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: err.message });
+        if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: mensajeErrorPublico(err) });
         throw err;
       }
 
@@ -2433,7 +2443,7 @@ async function startServer() {
         res.json(isSaasAdmin(session) ? localCompanies : localCompanies.filter(c => c.id === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2502,7 +2512,7 @@ async function startServer() {
       try {
         horarioDomicilioNormalizado = c.horarioDomicilio === undefined ? undefined : normalizarHorarioDomicilio(c.horarioDomicilio);
       } catch (err: any) {
-        if (err instanceof HorarioDomicilioInvalidoError) return res.status(400).json({ error: err.message });
+        if (err instanceof HorarioDomicilioInvalidoError) return res.status(400).json({ error: mensajeErrorPublico(err) });
         throw err;
       }
 
@@ -2516,7 +2526,7 @@ async function startServer() {
       try {
         whatsappNormalizado = normalizarWhatsapp(c.whatsappReservas);
       } catch (err: any) {
-        if (err instanceof WhatsappInvalidoError) return res.status(400).json({ error: err.message });
+        if (err instanceof WhatsappInvalidoError) return res.status(400).json({ error: mensajeErrorPublico(err) });
         throw err;
       }
       const mensajeWhatsapp = normalizarMensajeWhatsapp(c.mensajeWhatsappReservas);
@@ -2671,7 +2681,7 @@ async function startServer() {
         res.json(c);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2761,8 +2771,8 @@ async function startServer() {
       }
       res.json(await cambiarEstadoSaas(companyId, nuevoEstado));
     } catch (err: any) {
-      if (err instanceof EmpresaNoEncontradaError) return res.status(404).json({ error: err.message });
-      res.status(500).json({ error: err.message });
+      if (err instanceof EmpresaNoEncontradaError) return res.status(404).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2800,7 +2810,7 @@ async function startServer() {
         res.json(localCompanyPayments.filter(p => p.idCompania === companyId).sort((a, b) => b.fecha.localeCompare(a.fecha)));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2839,7 +2849,7 @@ async function startServer() {
 
       res.json(p);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2856,7 +2866,7 @@ async function startServer() {
         res.json((isSaasAdmin(session) ? localUsers : localUsers.filter(u => u.idCompania === session.idCompania)).map(sanitizeUser));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -2885,18 +2895,39 @@ async function startServer() {
         (sessionUsuarios.idCompania === idCompania && sessionUsuarios.rol === "Administrador")
       );
 
+      // En producción sin BD no se opera sobre los datos locales de demostración.
+      if (!(dbConnected && pool) && process.env.NODE_ENV === "production") {
+        return res.status(503).json({ error: "El servicio no está disponible en este momento. Intente de nuevo en unos minutos." });
+      }
+
       let totalUsuariosCompania = 0;
       let maxUsuarios = 5;
+      let empresaExiste = false;
+      let estadoSaasEmpresa: string | undefined;
       if (dbConnected && pool) {
-        const [companyRows] = await pool.query("SELECT maxUsuarios FROM companias WHERE id_compania = ?", [idCompania]);
+        const [companyRows] = await pool.query("SELECT maxUsuarios, estadoSaas FROM companias WHERE id_compania = ?", [idCompania]);
         const companyRow = (companyRows as any[])[0];
-        if (companyRow) maxUsuarios = companyRow.maxUsuarios;
+        if (companyRow) {
+          maxUsuarios = companyRow.maxUsuarios;
+          empresaExiste = true;
+          estadoSaasEmpresa = companyRow.estadoSaas;
+        }
         const [countRows] = await pool.query("SELECT COUNT(*) as count FROM usuarios WHERE idCompania = ?", [idCompania]);
         totalUsuariosCompania = (countRows as any)[0].count;
       } else {
         const company = localCompanies.find(c => c.id === idCompania);
-        if (company) maxUsuarios = company.maxUsuarios;
+        if (company) {
+          maxUsuarios = company.maxUsuarios;
+          empresaExiste = true;
+          estadoSaasEmpresa = company.estadoSaas;
+        }
         totalUsuariosCompania = localUsers.filter(item => item.idCompania === idCompania).length;
+      }
+
+      // Sin sesión solo se permite el alta del administrador fundador de una empresa recién
+      // autorregistrada: debe existir y seguir PENDIENTE (así nace en POST /api/companies).
+      if (!sessionUsuarios && (!empresaExiste || estadoSaasEmpresa !== "PENDIENTE")) {
+        return res.status(403).json({ error: "No autorizado." });
       }
 
       // Editing an existing user, or adding staff to a company that already has at least one
@@ -3075,7 +3106,7 @@ async function startServer() {
         res.json(safeUser);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3100,7 +3131,7 @@ async function startServer() {
         res.json(localPatients.filter(p => p.idCompania === session.idCompania && p.activo !== false));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3229,7 +3260,7 @@ async function startServer() {
         res.json(p);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3259,7 +3290,7 @@ async function startServer() {
         res.json({ success: true });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3288,7 +3319,7 @@ async function startServer() {
         res.json(localConsultations.filter(c => c.idCompania === session.idCompania && c.activo !== false));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3368,7 +3399,7 @@ async function startServer() {
         res.json(con);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3407,7 +3438,7 @@ async function startServer() {
         res.json(localConsultations[idx]);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3433,7 +3464,7 @@ async function startServer() {
         res.json({ success: true });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3448,7 +3479,7 @@ async function startServer() {
         res.json(localCitas.filter(c => c.idCompania === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3746,8 +3777,8 @@ async function startServer() {
       }
       res.json(advertencia ? { ...ct, advertencia } : ct);
     } catch (err: any) {
-      if (err instanceof CitaError) return res.status(err.status).json({ error: err.message });
-      res.status(500).json({ error: err.message });
+      if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3766,7 +3797,7 @@ async function startServer() {
         res.json(localCalendarBlocks.filter(b => b.idCompania === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3805,7 +3836,7 @@ async function startServer() {
         res.json(b);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3821,7 +3852,7 @@ async function startServer() {
         res.json({ success: true });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3835,7 +3866,7 @@ async function startServer() {
         res.json(localPorcentajesDieta.filter(p => p.idCompania === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3879,7 +3910,7 @@ async function startServer() {
         res.json(p);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -3899,7 +3930,7 @@ async function startServer() {
         res.json({ success: true });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4156,7 +4187,7 @@ async function startServer() {
       if (err?.code === "ER_NO_SUCH_TABLE") {
         return res.status(503).json({ error: "Las modalidades de honorarios no están disponibles: falta aplicar la migración docs/sql/2026-12-05-honorarios-y-actividades-iva.sql." });
       }
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4164,7 +4195,7 @@ async function startServer() {
     try {
       res.json(await fetchCasos({ idCompania: sessionOf(req).idCompania }));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4272,7 +4303,7 @@ async function startServer() {
       }
       res.json((await fetchCasos({ idCompania, idCaso }))[0]);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4295,7 +4326,7 @@ async function startServer() {
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4341,7 +4372,7 @@ async function startServer() {
       }
       res.json((await fetchCasos({ idCompania, idCaso }))[0]);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4362,7 +4393,7 @@ async function startServer() {
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4406,7 +4437,7 @@ async function startServer() {
       }
       res.json((await fetchCasos({ idCompania, idCaso }))[0]);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4428,7 +4459,7 @@ async function startServer() {
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4441,9 +4472,9 @@ async function startServer() {
       const log = await enviarRecordatorioCaso(caso);
       res.json({ log, caso: (await fetchCasos({ idCompania, idCaso }))[0] });
     } catch (err: any) {
-      if (err instanceof RecordatorioNoEnviable) return res.status(400).json({ error: err.message });
+      if (err instanceof RecordatorioNoEnviable) return res.status(400).json({ error: mensajeErrorPublico(err) });
       console.error("Error enviando recordatorio de documentos:", err);
-      res.status(500).json({ error: err.message || "No se pudo enviar el recordatorio." });
+      res.status(500).json({ error: mensajeErrorPublico(err) || "No se pudo enviar el recordatorio." });
     }
   });
 
@@ -4457,7 +4488,7 @@ async function startServer() {
         res.json(localPlantillasDieta.filter(p => p.idCompania === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4518,7 +4549,7 @@ async function startServer() {
         res.json(p);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4538,7 +4569,7 @@ async function startServer() {
         res.json({ success: true });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4558,7 +4589,7 @@ async function startServer() {
         res.json(localServicios.filter(s => s.idCompania === session.idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4679,7 +4710,7 @@ async function startServer() {
         responder(s);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4738,7 +4769,7 @@ async function startServer() {
         res.json({ id, stock: nuevoStock });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4755,7 +4786,7 @@ async function startServer() {
         res.json([]);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4819,7 +4850,7 @@ async function startServer() {
 
       res.json({ agregados });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -4892,7 +4923,7 @@ async function startServer() {
       }
       res.json(await vistaConfigHacienda(idCompania));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -5063,7 +5094,7 @@ async function startServer() {
 
       res.json(await vistaConfigHacienda(idCompania));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -5107,7 +5138,7 @@ async function startServer() {
       console.log(`[Hacienda] Numeración de ${n.nombre} ajustada con un número pegado (empresa ${idCompania}, usuario ${session.userId}): mínimo ${desglose.secuencial}.`);
       res.json({ tipoDocumento: desglose.tipoDocumento, nombre: n.nombre, secuencialPegado: desglose.secuencial, config: await vistaConfigHacienda(idCompania) });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -5147,7 +5178,7 @@ async function startServer() {
       const info = verificarLlaveP12(cert.p12Base64, cert.pin);
       res.json(info);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -5177,7 +5208,7 @@ async function startServer() {
       const xmlFirmado = await firmarXadesEpes(xml, cert.p12Base64, cert.pin, (await parametrosFacturacion()).politicaFirma);
       res.json({ xmlFirmado });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -6366,8 +6397,8 @@ async function startServer() {
 
   /** Responde un error de las consultas a Hacienda con el código adecuado y un mensaje legible. */
   function responderErrorHacienda(res: express.Response, err: any, contexto: string) {
-    if (err instanceof HaciendaPublicaError) return res.status(err.status).json({ error: err.message });
-    if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: err.message });
+    if (err instanceof HaciendaPublicaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+    if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: mensajeErrorPublico(err) });
     console.error(`[Hacienda] ${contexto}:`, err?.message || err);
     return res.status(500).json({ error: `No se pudo completar la consulta (${err?.message || err}).` });
   }
@@ -6532,7 +6563,7 @@ async function startServer() {
     try {
       return { credenciales, endpoints: await endpointsHaciendaPara(credenciales.ambiente), idCompania };
     } catch (err: any) {
-      res.status(503).json({ error: err.message, ambiente: credenciales.ambiente });
+      res.status(503).json({ error: mensajeErrorPublico(err), ambiente: credenciales.ambiente });
       return null;
     }
   }
@@ -6682,7 +6713,7 @@ async function startServer() {
         }));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -6731,7 +6762,7 @@ async function startServer() {
       if (!paciente) return res.status(404).json({ error: "Paciente no encontrado." });
       res.json(await receptoresDePaciente(idCompania, paciente.id));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -6745,7 +6776,7 @@ async function startServer() {
       const id = await guardarReceptorDePaciente(null, idCompania, paciente.id, v.tercero);
       res.json((await receptoresDePaciente(idCompania, paciente.id)).find(r => r.id === id) ?? { id, ...v.tercero });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -6764,7 +6795,7 @@ async function startServer() {
       }
       res.json({ ok: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -7126,14 +7157,14 @@ async function startServer() {
           if (["ER_WARN_DATA_OUT_OF_RANGE", "ER_DATA_OUT_OF_RANGE", "ER_DATA_TOO_LONG"].includes(err.code) || [1264, 1406, 1690].includes(err.errno)) {
             return res.status(400).json({ error: "Los montos superan lo que admite el comprobante." });
           }
-          if (err.status) return res.status(err.status).json({ error: err.message });
+          if (err.status) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
           throw err;
         }
       } else {
         try {
           id = await armarYGuardar(null);
         } catch (err: any) {
-          if (err.status) return res.status(err.status).json({ error: err.message });
+          if (err.status) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
           throw err;
         }
       }
@@ -7148,8 +7179,8 @@ async function startServer() {
       res.json(await transmitirYRecargar(id, procesandoHasta as Date));
     } catch (err: any) {
       console.error("[Hacienda] Error generando comprobante:", err?.message || err);
-      if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: err.message });
-      res.status(500).json({ error: err.message });
+      if (err instanceof ParametroFaltanteError) return res.status(503).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   }));
 
@@ -7536,7 +7567,7 @@ async function startServer() {
       res.json({ factura: facturaAnulada, notaCredito });
     } catch (err: any) {
       console.error("[Hacienda] Error anulando factura:", err?.message || err);
-      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: err.message });
+      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: mensajeErrorPublico(err) });
     } finally {
       if (leaseAnulacion) await guardarCambiosEnvio(parseInt(req.params.id), { liberar: true }, leaseAnulacion).catch(() => {});
     }
@@ -7831,7 +7862,7 @@ async function startServer() {
       res.json(r === "EN_COLA" ? { ...notaCredito, aviso: avisoNotaEnCola("Nota de Crédito", notaCredito, "Lo acreditado") } : notaCredito);
     } catch (err: any) {
       console.error("[Hacienda] Error emitiendo Nota de Crédito parcial:", err?.message || err);
-      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: err.message });
+      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: mensajeErrorPublico(err) });
     }
   }));
 
@@ -7917,7 +7948,7 @@ async function startServer() {
       res.json(r === "EN_COLA" ? { ...notaDebito, aviso: avisoNotaEnCola("Nota de Débito", notaDebito, "El cargo") } : notaDebito);
     } catch (err: any) {
       console.error("[Hacienda] Error emitiendo Nota de Débito:", err?.message || err);
-      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: err.message });
+      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: mensajeErrorPublico(err) });
     }
   }));
 
@@ -7978,7 +8009,7 @@ async function startServer() {
       const actualizada = await cargarFacturaPorId(id);
       res.json({ id, estado: actualizada?.estado ?? nuevoEstado, mensajeError: actualizada?.mensajeError ?? mensajeError, estadoHacienda: consulta.estado, factura: documentoParaCliente(actualizada, await lineasDeFactura(actualizada)) });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8023,7 +8054,7 @@ async function startServer() {
       if (!reclamado) return res.status(409).json({ error: MENSAJE_EN_PROCESO });
       res.json(await transmitirYRecargar(id, lease));
     } catch (err: any) {
-      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
     }
   }));
 
@@ -8191,14 +8222,14 @@ async function startServer() {
         if (dbConnected && pool) await enTransaccion(rehacer);
         else await rehacer(null);
       } catch (err: any) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
         throw err;
       }
       console.log(`[Hacienda] Comprobante ${id} reintentado con clave nueva (rechazada: ${doc.clave}) por el usuario ${session.userId}.`);
       res.json(await transmitirYRecargar(id, lease));
     } catch (err: any) {
       console.error("[Hacienda] Error reintentando con clave nueva:", err?.message || err);
-      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: err.message });
+      res.status(err.status || (err instanceof ParametroFaltanteError ? 503 : 500)).json({ error: mensajeErrorPublico(err) });
     }
   }));
 
@@ -8255,7 +8286,7 @@ async function startServer() {
       }
       res.json((doc as any).historialRechazos || []);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8274,7 +8305,7 @@ async function startServer() {
       res.json(await enviarCorreoComprobante(id, false));
     } catch (err: any) {
       console.error("Error reenviando comprobante por correo:", err?.message || err);
-      res.status(err.status || 500).json({ error: err.message || "No se pudo reenviar el comprobante por correo." });
+      res.status(err.status || 500).json({ error: mensajeErrorPublico(err) || "No se pudo reenviar el comprobante por correo." });
     }
   });
 
@@ -8350,7 +8381,7 @@ async function startServer() {
       }
       res.json({ ok, problemas, avisos, certificado, idp, verificadaEn: verificadaEn ? verificadaEn.toISOString() : null });
     } catch (err: any) {
-      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8380,7 +8411,7 @@ async function startServer() {
           }));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8446,7 +8477,7 @@ async function startServer() {
         res.json({ id: idCuentaCobrar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado, pago });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8503,7 +8534,7 @@ async function startServer() {
           })));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8578,7 +8609,7 @@ async function startServer() {
         res.json({ id: idSaldo, saldoDisponible: saldo.saldoDisponible, estado: saldo.estado, cuenta: { id: idCuentaCobrar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado }, pago, movimiento });
       }
     } catch (err: any) {
-      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8640,7 +8671,7 @@ async function startServer() {
         res.json({ id: idSaldo, saldoDisponible: saldo.saldoDisponible, estado: saldo.estado, movimiento });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8656,7 +8687,7 @@ async function startServer() {
         res.json(localProveedores.filter(p => p.idCompania === idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8701,7 +8732,7 @@ async function startServer() {
       if (err.code === "ER_DUP_ENTRY") {
         return res.status(400).json({ error: "Ya existe un proveedor con esa identificación." });
       }
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8736,7 +8767,7 @@ async function startServer() {
           })));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8820,7 +8851,7 @@ async function startServer() {
     try {
       res.json(await leerCategoriasActivo());
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -8902,7 +8933,7 @@ async function startServer() {
       }
       res.json({ ...(await fetchCuentaPagarCompleta(idCompania, idCuentaPagar)), avisos });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9133,7 +9164,7 @@ async function startServer() {
         res.json({ ...(await fetchCuentaPagarCompleta(idCompania, nueva.id)), avisos });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9202,7 +9233,7 @@ async function startServer() {
         res.json({ id: idCuentaPagar, saldoPendiente: cuenta.saldoPendiente, estado: cuenta.estado, pago });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9276,7 +9307,7 @@ async function startServer() {
       }
       res.json({ ...(await fetchCuentaPagarCompleta(session.idCompania, idCuentaPagar)), avisos });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9323,7 +9354,7 @@ async function startServer() {
         res.json({ id: idCuentaPagar, saldoPendiente: cuenta.saldoPendiente, estado: "PENDIENTE", pago });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9351,7 +9382,7 @@ async function startServer() {
       try {
         parsed = parsearFacturaProveedorXML(xmlTexto);
       } catch (err: any) {
-        return res.status(400).json({ error: err.message || "No se pudo leer el archivo XML." });
+        return res.status(400).json({ error: mensajeErrorPublico(err) || "No se pudo leer el archivo XML." });
       }
       const esNotaCredito = parsed.tipoComprobante === "03";
       // Una nota de crédito solo rebaja una cuenta ya registrada: no mueve inventario.
@@ -9725,7 +9756,7 @@ async function startServer() {
 
       res.json({ tipo: "FACTURA", cxp: cxpCreada, proveedor, articulosAfectados: lineasFinal.length, avisoCreditoFiscal, avisosUnidades, avisos });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9861,7 +9892,7 @@ async function startServer() {
       }
       res.json(construirReporteClientesSesiones(desde, hasta, citas, consultas, pacientes));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9874,7 +9905,7 @@ async function startServer() {
       if (!datos) return res.status(404).json({ error: "Empresa no encontrada." });
       res.json(construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, datos.yaCerrado, datos.fechaCierre, datos.catalogoTarifas));
     } catch (err: any) {
-      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: err.message });
+      res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9913,7 +9944,7 @@ async function startServer() {
 
       res.json(reporte);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9950,7 +9981,7 @@ async function startServer() {
       }
       res.json([...localParametrosRenta].sort((a, b) => b.anio - a.anio));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -9981,7 +10012,7 @@ async function startServer() {
       }
       res.json(p);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10124,7 +10155,7 @@ async function startServer() {
       if (!datos) return res.status(404).json({ error: "Empresa no encontrada." });
       res.json(construirReporteD101(anio, datos.company, datos.facturasAnio, datos.notasCreditoAnio, datos.notasDebitoAnio, datos.comprasCxPAnio, datos.gastosManuales, datos.yaCerrado, datos.fechaCierre, datos.parametrosRenta, datos.bienesCapital));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10158,7 +10189,7 @@ async function startServer() {
 
       res.json(gastos);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10197,7 +10228,7 @@ async function startServer() {
 
       res.json(reporte);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10212,7 +10243,7 @@ async function startServer() {
         res.json(localCierresFiscales.filter(c => c.idCompania === idCompania && c.tipo === tipo).sort((a, b) => b.periodo.localeCompare(a.periodo)));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10234,7 +10265,7 @@ async function startServer() {
       }));
       res.json(sanitized);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10310,7 +10341,7 @@ async function startServer() {
         res.json({ ...stored, smtpPasswordCifrado: "", tieneContrasena: !!smtpPasswordCifrado });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10371,7 +10402,7 @@ async function startServer() {
         res.json({ ok: false, error: `El servidor SMTP rechazó el envío: ${detalleError(err)}` });
       }
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err.message });
+      res.status(500).json({ ok: false, error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10414,7 +10445,7 @@ async function startServer() {
       if (!dbConnected || !pool) return sinBdCorreo(res);
       res.json(imapConfigPublica(await cargarImapConfig(sessionOf(req).idCompania)));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10455,7 +10486,7 @@ async function startServer() {
       }
       res.json(imapConfigPublica(await cargarImapConfig(idCompania)));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10471,13 +10502,13 @@ async function startServer() {
         await verificarConexionImap(configImapDe(row));
       } catch (err: any) {
         await pool.query("UPDATE compania_imap_config SET verificadaEn = NULL WHERE idCompania = ?", [idCompania]);
-        return res.status(400).json({ error: err.message || "No se pudo conectar al buzón." });
+        return res.status(400).json({ error: mensajeErrorPublico(err) || "No se pudo conectar al buzón." });
       }
       const verificadaEn = new Date().toISOString();
       await pool.query("UPDATE compania_imap_config SET verificadaEn = ? WHERE idCompania = ?", [verificadaEn, idCompania]);
       res.json({ verificadaEn });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10491,10 +10522,10 @@ async function startServer() {
       try {
         res.json(await listarCarpetas(configImapDe(row)));
       } catch (err: any) {
-        res.status(502).json({ error: err.message || "No se pudieron listar las carpetas del buzón." });
+        res.status(502).json({ error: mensajeErrorPublico(err) || "No se pudieron listar las carpetas del buzón." });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10518,7 +10549,7 @@ async function startServer() {
       );
       res.json((rows as any[]).map(r => ({ ...r, montoTotal: Number(r.montoTotal), tipoCambio: Number(r.tipoCambio) })));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10530,7 +10561,7 @@ async function startServer() {
       if (!fila) return res.status(404).json({ error: "El comprobante no existe en la bandeja." });
       res.json({ xml: fila.xml });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10560,7 +10591,7 @@ async function startServer() {
       }
       res.json({ success: true });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10668,10 +10699,10 @@ async function startServer() {
         res.json(await revisarBuzonEmpresa(idCompania, row));
       } catch (err: any) {
         console.error(`[CORREO PROVEEDORES] Revisión manual fallida para la empresa ${idCompania}:`, err.message || err);
-        res.status(err instanceof ParametroFaltanteError ? 503 : 502).json({ error: err.message || "No se pudo revisar el buzón de correo." });
+        res.status(err instanceof ParametroFaltanteError ? 503 : 502).json({ error: mensajeErrorPublico(err) || "No se pudo revisar el buzón de correo." });
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10728,7 +10759,7 @@ async function startServer() {
         res.json(localLogs.filter(l => l.idCompania === idCompania));
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10749,7 +10780,7 @@ async function startServer() {
         res.json(l);
       }
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -10908,7 +10939,7 @@ async function startServer() {
       res.json(log);
     } catch (err: any) {
       console.error("Error enviando notificación:", err);
-      res.status(500).json({ error: err.message || "No se pudo enviar la notificación." });
+      res.status(500).json({ error: mensajeErrorPublico(err) || "No se pudo enviar la notificación." });
     }
   });
 
@@ -11142,7 +11173,7 @@ async function startServer() {
         mensajeWhatsappReservas: c.mensajeWhatsappReservas || null
       })));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11153,7 +11184,7 @@ async function startServer() {
       const [rows] = await pool.query("SELECT perfil, ivaPorDefecto FROM perfiles_compania ORDER BY perfil");
       res.json((rows as any[]).map(r => ({ perfil: r.perfil, ivaPorDefecto: Number(r.ivaPorDefecto) })));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11176,7 +11207,7 @@ async function startServer() {
         aceptaDomicilio: u.ubicacionLat != null && u.ubicacionLng != null
       })));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11205,7 +11236,7 @@ async function startServer() {
         precioVariable: !!s.precioVariable
       })));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11232,7 +11263,7 @@ async function startServer() {
       if (!patient) return res.status(404).json({ error: "Paciente no encontrado." });
       res.json({ existe: true, nombre: (patient.nombreCompleto || "").trim().split(/\s+/)[0] || "" });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11318,7 +11349,7 @@ async function startServer() {
 
       res.json(libres);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11431,7 +11462,7 @@ async function startServer() {
           });
         } catch (err: any) {
           if (err instanceof TrasladoNoCalculableError) {
-            return res.status(400).json({ error: err.message });
+            return res.status(400).json({ error: mensajeErrorPublico(err) });
           }
           if (err instanceof TrasladoServicioNoDisponibleError) {
             console.error("[reserva pública] Servicio de traslado no disponible:", err.message);
@@ -11740,8 +11771,8 @@ async function startServer() {
 
       res.json(nuevaCita);
     } catch (err: any) {
-      if (err instanceof CitaError) return res.status(err.status).json({ error: err.message });
-      res.status(500).json({ error: err.message });
+      if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
@@ -11754,6 +11785,8 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    // Antes de express.static: dist contiene server.cjs y su mapa, que no deben publicarse.
+    app.use(bloquearArchivosInternos);
     app.use(express.static(distPath));
     app.get('*', (req: express.Request, res: express.Response) => {
       res.sendFile(path.join(distPath, 'index.html'));

@@ -7,6 +7,7 @@
 import fs from "fs";
 import path from "path";
 import { mensajePeriodoCerrado } from "./cxpReglas";
+import { mensajeErrorPublico } from "./seguridadHttp";
 
 /** Lo mínimo que se usa de una conexión de mysql2/promise (permite probarlo sin base de datos). */
 export interface ConexionSql {
@@ -78,7 +79,7 @@ export function mensajeProcedimientosFaltantes(version: string | null): string {
  *  - 'E409P|D104|2026-11'                    →  409 {requiereConfirmacion:'PERIODO_CERRADO'} con el texto del período.
  *  - 'E409P|BIEN|2026'                       →  ídem para un D-101 afectado por un bien de capital.
  *  - procedimiento inexistente (1305)        →  503 con la instrucción de instalar.
- *  - cualquier otro error                    →  500 con su mensaje.
+ *  - cualquier otro error                    →  500 con su mensaje, o uno genérico si es de BD o de sistema.
  */
 export function errorDeProcedimiento(err: any, sustituciones: Sustituciones = {}, versionEsperada: string | null = null): ErrorProcedimiento {
   const texto = String(err?.sqlMessage ?? err?.message ?? err ?? "");
@@ -96,7 +97,8 @@ export function errorDeProcedimiento(err: any, sustituciones: Sustituciones = {}
   if (err?.errno === 1305 || err?.code === "ER_SP_DOES_NOT_EXIST") {
     return { status: 503, error: mensajeProcedimientosFaltantes(versionEsperada), codigo: null };
   }
-  return { status: 500, error: texto || "Error inesperado.", codigo: null };
+  // Otros errores: no se filtra el texto crudo de MySQL ni del sistema (queda en el log del servidor).
+  return { status: 500, error: mensajeErrorPublico(err), codigo: null };
 }
 
 /** Cuerpo JSON de la respuesta de un ErrorProcedimiento (misma forma que ya maneja el frontend). */

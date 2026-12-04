@@ -32,6 +32,7 @@ import { notify, confirmar } from './components/ui/Feedback';
 import { etiquetaZonaDolor } from './components/PainMapSelector';
 import { TIPOS_IDENTIFICACION } from './utils/identificacion';
 import { hayVariasEspecialidades } from './utils/especialidades';
+import { limpiarDatosLocalesSensibles } from './utils/almacenamientoLocal';
 import { SegmentedControl } from './components/ui/SegmentedControl';
 import { Avatar } from './components/ui/Avatar';
 import { Badge } from './components/ui/Badge';
@@ -288,7 +289,7 @@ export default function App() {
       .then(res => {
         // A 401 here means the session cookie expired (or was revoked) while the app was
         // open — bounce back to the login screen instead of silently running on stale data.
-        if (res.status === 401) { setCurrentUser(null); throw new Error("Sesión expirada"); }
+        if (res.status === 401) { limpiarDatosLocalesSensibles(); setCurrentUser(null); throw new Error("Sesión expirada"); }
         if (!res.ok) throw new Error("API error");
         return res.json();
       })
@@ -600,6 +601,7 @@ export default function App() {
 
   const handleLogout = () => {
     fetch('/api/logout', { method: 'POST' }).catch(() => {});
+    limpiarDatosLocalesSensibles();
     setCurrentUser(null);
     setBanderasSesion(SIN_BANDERAS);
   };

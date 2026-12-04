@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   consultarEstadoProcedimientos,
   cuerpoDeError,
@@ -54,6 +54,14 @@ describe("errorDeProcedimiento", () => {
   it("cualquier otro error es un 500 con su mensaje", () => {
     expect(errorDeProcedimiento(new Error("Deadlock found"))).toMatchObject({ status: 500, error: "Deadlock found", codigo: null });
     expect(errorDeProcedimiento(errorSql("sin código")).status).toBe(500);
+  });
+
+  it("un error crudo de MySQL no filtra su texto: 500 con el mensaje genérico", () => {
+    const crudo = Object.assign(new Error("Unknown column 'x' in 'field list'"), { code: "ER_BAD_FIELD_ERROR", errno: 1054, sqlState: "42S22", sqlMessage: "Unknown column 'x' in 'field list'" });
+    const vacio = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(errorDeProcedimiento(crudo)).toEqual({ status: 500, error: "Ocurrió un error interno. Intente de nuevo o contacte al soporte.", codigo: null });
+    expect(vacio).toHaveBeenCalled();
+    vacio.mockRestore();
   });
 });
 
