@@ -8,6 +8,7 @@ import { BuscadorLugar } from './ui/BuscadorLugar';
 import { terminoPersona } from '../utils/terminoPersona';
 import { capitalizar, type TerminosEmpresa } from '../utils/terminosEmpresa';
 import { servicioCompatible } from '../utils/modalidad';
+import { hayVariasEspecialidades, profesionalAtiende, servicioDeEspecialidad } from '../utils/especialidades';
 import { cambioVisibleParaPaciente } from '../utils/citaCambios';
 import { formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
 import {
@@ -86,6 +87,8 @@ interface AgendaCalendarProps {
   perfilCompania?: string;
   /** Textos por perfil (empresa / persona) que entrega el servidor. */
   terminos?: TerminosEmpresa | null;
+  /** Especialidades de la clínica; con varias, la cita pide la especialidad. */
+  especialidades?: string[];
   /** Perfil Legal: casos de la empresa, para ligar la cita a un caso abierto del cliente. */
   casos?: CasoLegal[];
   /** Si viene, abre el formulario de nueva cita con el cliente (y el caso) preseleccionados. */
@@ -117,6 +120,7 @@ export default function AgendaCalendar({
   themeColor,
   perfilCompania,
   terminos,
+  especialidades = [],
   casos = [],
   citaInicial = null,
   onCitaInicialConsumida
@@ -140,6 +144,8 @@ export default function AgendaCalendar({
   const [formTime, setFormTime] = useState<string>('');
   const [formDuration, setFormDuration] = useState<number>(30);
   const [formServicioId, setFormServicioId] = useState<string>('');
+  // Especialidad de la cita ('' = sin elegir); solo se usa si la clínica tiene varias
+  const [formEspecialidad, setFormEspecialidad] = useState<string>('');
   const [formNotes, setFormNotes] = useState<string>('');
   const [formStatus, setFormStatus] = useState<Cita['estadoCita']>('PROGRAMADA');
   const [formDoctorId, setFormDoctorId] = useState<number>(currentUser.id);
@@ -194,7 +200,17 @@ export default function AgendaCalendar({
   const companyServicios = servicios.filter(s => s.idCompania === activeCompanyId && s.activo);
   // El selector solo ofrece servicios compatibles con el tipo de visita elegido en el formulario;
   // se conserva el ya elegido para no dejar el campo en blanco al editar una cita antigua.
-  const serviciosParaForm = companyServicios.filter(s => servicioCompatible(s.modalidad, formTipoVisita) || s.id.toString() === formServicioId);
+  const variasEspecialidades = hayVariasEspecialidades(especialidades);
+  const filtraPorEspecialidad = variasEspecialidades && !!formEspecialidad;
+  const serviciosParaForm = companyServicios.filter(s =>
+    (servicioCompatible(s.modalidad, formTipoVisita) && (!filtraPorEspecialidad || servicioDeEspecialidad(s.especialidad, formEspecialidad)))
+    || s.id.toString() === formServicioId
+  );
+  // Profesionales que pueden atender la especialidad elegida (se conserva el ya asignado al editar)
+  const profesionalesDeEmpresa = users.filter(u => u.idCompania === activeCompanyId && u.rol !== 'Contador');
+  const profesionalesParaForm = profesionalesDeEmpresa.filter(u =>
+    !filtraPorEspecialidad || profesionalAtiende(u.especialidad, formEspecialidad) || u.id === formDoctorId
+  );
 
   // El traslado guardado solo sigue vigente si la cita ya era a domicilio y el punto no cambió.
   const ubicacionSinCambios =
@@ -307,6 +323,8 @@ export default function AgendaCalendar({
     setFormTime(timeSlot || '09:00');
     setFormDuration(30);
     setFormServicioId('');
+    // Cita nueva: parte de la especialidad del usuario actual (que también es el profesional inicial)
+    setFormEspecialidad(currentUser.especialidad || '');
     // Desde un caso (solo Legal) las notas parten con la referencia del caso; la persona puede editarlas
     const casoPrellenado = esLegal && prellenado?.idCaso != null ? casos.find(c => c.id === prellenado.idCaso) : undefined;
     setFormNotes(casoPrellenado ? `Caso: ${casoPrellenado.titulo}${casoPrellenado.numeroExpediente ? ` · Exp. ${casoPrellenado.numeroExpediente}` : ''}` : '');
@@ -326,6 +344,21 @@ export default function AgendaCalendar({
     setFormTipoVisita(nuevo);
     const elegido = companyServicios.find(s => s.id.toString() === formServicioId);
     if (elegido && !servicioCompatible(elegido.modalidad, nuevo)) setFormServicioId('');
+  };
+
+  // Cambia la especialidad; el profesional y el servicio elegidos se limpian si ya no son compatibles
+  const cambiarEspecialidad = (nueva: string) => {
+    setFormEspecialidad(nueva);
+    if (!nueva) return;
+    const servicio = companyServicios.find(s => s.id.toString() === formServicioId);
+    if (servicio && !servicioDeEspecialidad(servicio.especialidad, nueva)) setFormServicioId('');
+    const doctor = profesionalesDeEmpresa.find(u => u.id === formDoctorId);
+    if (doctor && !profesionalAtiende(doctor.especialidad, nueva)) {
+      // Sin profesional compatible el campo queda vacío (0) y se exige elegir uno al guardar
+      const actual = profesionalesDeEmpresa.find(u => u.id === currentUser.id && profesionalAtiende(u.especialidad, nueva));
+      const primero = profesionalesDeEmpresa.find(u => profesionalAtiende(u.especialidad, nueva));
+      setFormDoctorId((actual ?? primero)?.id ?? 0);
+    }
   };
 
   // Solicitud externa (desde un caso): abre el formulario con cliente y caso ya elegidos
@@ -348,6 +381,7 @@ export default function AgendaCalendar({
     setFormTime(t || '09:00');
     setFormDuration(cita.duracionMinutos);
     setFormServicioId(cita.idServicio != null ? cita.idServicio.toString() : '');
+    setFormEspecialidad(cita.especialidad || '');
     setFormNotes(cita.notas);
     setFormStatus(cita.estadoCita);
     setFormDoctorId(cita.idUsuarioNutricionista);
@@ -449,6 +483,18 @@ export default function AgendaCalendar({
     const patient = patients.find(p => p.id === parseInt(formPatientId));
     if (!patient) return;
 
+    // Con varias especialidades la cita debe indicar cuál es (cancelar no la exige)
+    if (variasEspecialidades && !formEspecialidad && estado !== 'CANCELADA') {
+      setFormError('Elija la especialidad de la cita.');
+      setTimeout(() => (document.querySelector('#agendacale-especialidad') as HTMLElement | null)?.focus(), 0);
+      return;
+    }
+    if (!formDoctorId) {
+      setFormError('Elija el profesional que atenderá la cita.');
+      setTimeout(() => (document.querySelector('#agendacale-profesional-asignado') as HTMLElement | null)?.focus(), 0);
+      return;
+    }
+
     // Domicilio: el punto debe estar ubicado en Google y, si es nuevo o cambió, llevar detalles.
     // Solo se exige en alta, al cambiar a domicilio o al cambiar la ubicación: una cita antigua
     // sin cambios en su ubicación puede cambiar de estado o editarse sin re-ubicarla.
@@ -513,6 +559,8 @@ export default function AgendaCalendar({
       idUsuarioNutricionista: formDoctorId,
       idConsulta: selectedCita ? selectedCita.idConsulta : null,
       idServicio: formServicioId ? parseInt(formServicioId) : null,
+      // Sin varias especialidades se conserva lo que ya tenía la cita (el formulario no lo muestra)
+      especialidad: variasEspecialidades ? (formEspecialidad || null) : (selectedCita?.especialidad ?? null),
       fechaHora: fullFechaHora,
       duracionMinutos: formDuration,
       estadoCita: estado,
@@ -1031,6 +1079,9 @@ export default function AgendaCalendar({
                               </span>
                             </div>
                             <h4 className="text-base sm:text-sm font-semibold text-fg break-words">{patient?.nombreCompleto || persona.singular}</h4>
+                            {variasEspecialidades && cita.especialidad && (
+                              <p className="text-xs text-fg-muted">Especialidad: {cita.especialidad}</p>
+                            )}
                             {esDomicilio && (
                               <p className="text-xs text-fg-muted font-medium max-w-sm flex flex-wrap items-center gap-x-1 gap-y-0.5">
                                 <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
@@ -1441,7 +1492,20 @@ export default function AgendaCalendar({
 
               {/* Sección: tipo de visita y servicio */}
               <section aria-labelledby="cita-sec-visita" className="space-y-3">
-              <h4 id="cita-sec-visita" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">Tipo de visita y servicio</h4>
+              <h4 id="cita-sec-visita" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">{variasEspecialidades ? 'Especialidad, tipo de visita y servicio' : 'Tipo de visita y servicio'}</h4>
+              {variasEspecialidades && (
+                <Field label="Especialidad" required hint="Filtra los profesionales y servicios disponibles.">
+                  <Select
+                    id="agendacale-especialidad"
+                    value={formEspecialidad}
+                    onChange={(e: any) => cambiarEspecialidad(e.target.value)}
+                    invalid={formError === 'Elija la especialidad de la cita.'}
+                  >
+                    <option value="">Elija la especialidad</option>
+                    {especialidades.map(esp => <option key={esp} value={esp}>{esp}</option>)}
+                  </Select>
+                </Field>
+              )}
               <div>
                 <span id="cita-tipo-visita-label" className="block text-xs font-semibold text-fg mb-1.5">Tipo de visita</span>
                 <SegmentedControl
@@ -1521,10 +1585,17 @@ export default function AgendaCalendar({
                   <Select
                     id="agendacale-profesional-asignado"
                     value={formDoctorId}
-                    onChange={(e: any) => setFormDoctorId(parseInt(e.target.value))}
+                    onChange={(e: any) => {
+                      const id = parseInt(e.target.value);
+                      setFormDoctorId(id);
+                      // Sin especialidad elegida se toma la del profesional (si tiene una)
+                      const doc = profesionalesDeEmpresa.find(u => u.id === id);
+                      if (variasEspecialidades && !formEspecialidad && doc?.especialidad) setFormEspecialidad(doc.especialidad);
+                    }}
                   >
-                    {users.filter(u => u.idCompania === activeCompanyId && u.rol !== 'Contador').map(doc => (
-                      <option key={doc.id} value={doc.id}>{doc.nombre}</option>
+                    {!formDoctorId && <option value="0">Elija el profesional</option>}
+                    {profesionalesParaForm.map(doc => (
+                      <option key={doc.id} value={doc.id}>{doc.nombre}{variasEspecialidades && doc.especialidad ? ` · ${doc.especialidad}` : ''}</option>
                     ))}
                   </Select>
                 </Field>

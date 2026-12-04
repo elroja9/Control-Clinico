@@ -25,16 +25,18 @@ export interface FieldProps {
 
 export function Field({ label, hint, error, required, labelAction, className, children }: FieldProps) {
   const uid = useId();
-  const id = `${uid}-control`;
+  // Si el control trae su propio id se respeta (para enfocarlo por selector); el label apunta a ese mismo id.
+  const idPropio = typeof children !== 'function' && isValidElement(children) ? (children.props as { id?: string }).id : undefined;
+  const id = idPropio || `${uid}-control`;
   const hintId = hint ? `${uid}-hint` : undefined;
   const errorId = error ? `${uid}-error` : undefined;
   const describedBy = [errorId, hintId].filter(Boolean).join(' ') || undefined;
 
+  // aria-invalid/invalid solo se inyectan cuando el Field tiene error: no pisan los del hijo.
   const controlProps: FieldControlProps = {
     id,
     'aria-describedby': describedBy,
-    'aria-invalid': error ? true : undefined,
-    invalid: error ? true : undefined
+    ...(error ? { 'aria-invalid': true as const, invalid: true } : {})
   };
 
   return (

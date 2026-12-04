@@ -65,6 +65,7 @@ import { normalizarWhatsapp, normalizarMensajeWhatsapp, WhatsappInvalidoError } 
 import { normalizarModalidad, servicioCompatible } from "./src/utils/modalidad";
 import { esReservasEnLinea, normalizarReservasEnLinea, aceptaReservaEnLinea } from "./src/utils/reservasEnLinea";
 import { serviciosDefectoParaPerfil } from "./server/serviciosDefecto";
+import { parsearEspecialidades, hayVariasEspecialidades, normalizarEspecialidad } from "./src/utils/especialidades";
 import { calcularResumenCaso, contarConsultasPorFacturar, type CalculoHonorarios, type ComprobanteCaso, type CuentaCobrarCaso } from "./server/resumenCaso";
 import { parsearFacturaProveedorXML } from "./server/xmlProveedorParser";
 import type { CompaniaSmtpConfig } from "./src/data/mockData";
@@ -78,7 +79,7 @@ import { crearServicioErp, registrarRutasErp } from "./server/erpServicio";
 import { cambiaronDatosSuscriptor } from "./server/erpIntegracion";
 import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError, TrasladoServicioNoDisponibleError, MENSAJE_TRASLADO_NO_DISPONIBLE } from "./server/googleMaps";
 import { tocaRecordatorio } from "./server/recordatoriosCasos";
-import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA, validarDatosDomicilio, type DatosDomicilio } from "./server/citasReglas";
+import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA, validarDatosDomicilio, validarEspecialidadCita, type DatosDomicilio } from "./server/citasReglas";
 import { validarParametrosRenta } from "./server/impuestoRenta";
 import { construirReporteD104, construirReporteD101 } from "./server/reportesFiscales";
 import { calcularBienesCapital, validarClasificacionBienCapital } from "./server/depreciacion";
@@ -1347,6 +1348,59 @@ async function startServer() {
     }
   }
 
+  // --- Especialidades (clínicas con varias, p. ej. perfil 'Ambas'). La lista vive en perfiles_compania.especialidades. ---
+  const VIGENCIA_CACHE_ESPECIALIDADES_MS = 5 * 60 * 1000;
+  const cacheEspecialidades = new Map<string, { lista: string[]; expira: number }>();
+  let avisoEspecialidadesEmitido = false;
+
+  /**
+   * Especialidades que ofrece un perfil (valores de consultas.tipo). Si la columna aún no existe
+   * (migración sin aplicar) o no hay BD devuelve [] y avisa una sola vez: el sistema funciona igual.
+   */
+  async function especialidadesDePerfil(perfil: string | null | undefined): Promise<string[]> {
+    if (!(dbConnected && pool) || !perfil) return [];
+    const guardada = cacheEspecialidades.get(perfil);
+    if (guardada && guardada.expira > Date.now()) return guardada.lista;
+    try {
+      const [rows] = await pool.query("SELECT especialidades FROM perfiles_compania WHERE perfil = ?", [perfil]);
+      const lista = parsearEspecialidades((rows as any[])[0]?.especialidades);
+      cacheEspecialidades.set(perfil, { lista, expira: Date.now() + VIGENCIA_CACHE_ESPECIALIDADES_MS });
+      return lista;
+    } catch (err: any) {
+      if (err?.code === "ER_BAD_FIELD_ERROR" || err?.code === "ER_NO_SUCH_TABLE") {
+        if (!avisoEspecialidadesEmitido) {
+          avisoEspecialidadesEmitido = true;
+          console.warn("[Especialidades] Falta perfiles_compania.especialidades: aplique docs/sql/2026-12-07-especialidades.sql. Se trabaja sin especialidades.");
+        }
+        cacheEspecialidades.set(perfil, { lista: [], expira: Date.now() + VIGENCIA_CACHE_ESPECIALIDADES_MS });
+      } else {
+        console.error("[Especialidades] No se pudo leer la lista del perfil:", err?.message || err);
+      }
+      return [];
+    }
+  }
+
+  // ¿Existe la columna? (para tolerar la migración de especialidades sin aplicar). Un sí se recuerda;
+  // un no se vuelve a consultar al minuto, para que al aplicar la migración no haga falta reiniciar.
+  const cacheColumnas = new Map<string, { existe: boolean; expira: number }>();
+  async function columnaExiste(tabla: string, columna: string): Promise<boolean> {
+    if (!(dbConnected && pool)) return false;
+    const clave = `${tabla}.${columna}`;
+    const guardada = cacheColumnas.get(clave);
+    if (guardada && (guardada.existe || guardada.expira > Date.now())) return guardada.existe;
+    try {
+      const [rows] = await pool.query(
+        "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1",
+        [tabla, columna]
+      );
+      const existe = (rows as any[]).length > 0;
+      cacheColumnas.set(clave, { existe, expira: Date.now() + 60_000 });
+      return existe;
+    } catch {
+      return false;
+    }
+  }
+
   async function fetchCompanyById(id: number): Promise<Company | undefined> {
     if (dbConnected && pool) {
       const [rows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [id]);
@@ -1356,10 +1410,13 @@ async function startServer() {
         company.horarioDomicilio = await fetchHorarioDomicilioCompania(company.id);
         const terminos = await terminosDePerfil(company.perfilCompania);
         if (terminos) company.terminos = terminos; // solo Legal: los demás perfiles no llevan el campo
+        company.especialidades = await especialidadesDePerfil(company.perfilCompania);
       }
       return company;
     }
-    return localCompanies.find(c => c.id === id);
+    const local = localCompanies.find(c => c.id === id);
+    if (local) local.especialidades = []; // sin BD no hay lista de especialidades
+    return local;
   }
 
   // Nombre del servicio de una cita (para el título del .ics); null si no tiene o no existe.
@@ -2369,6 +2426,7 @@ async function startServer() {
           c.horarioDomicilio = await fetchHorarioDomicilioCompania(c.id);
           const terminos = await terminosDePerfil(c.perfilCompania);
           if (terminos) c.terminos = terminos; // solo Legal
+          c.especialidades = await especialidadesDePerfil(c.perfilCompania);
         }));
         res.json(companias);
       } else {
@@ -2521,6 +2579,7 @@ async function startServer() {
               if (antes.estadoSaas !== c.estadoSaas) erpServicio.alCambiarEstadoSaas(idEditada, c.estadoSaas).catch(() => {});
               else if (cambiaronDatosSuscriptor(antes, c)) erpServicio.solicitarSincronizacion(idEditada);
             }
+            c.especialidades = await especialidadesDePerfil(c.perfilCompania);
             return res.json(c);
           }
         }
@@ -2542,14 +2601,15 @@ async function startServer() {
         if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
 
         // Servicios por defecto del perfil, leídos de servicios_defecto_perfil (editable en la BD).
+        const conEspecialidad = await columnaExiste("servicios_defecto_perfil", "especialidad") && await columnaExiste("servicios", "especialidad");
         const [defectoRows] = await pool.query(
-          "SELECT nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, precioVariable FROM servicios_defecto_perfil WHERE perfil = ? AND activo = 1 ORDER BY orden, id",
+          `SELECT nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, precioVariable${conEspecialidad ? ", especialidad" : ""} FROM servicios_defecto_perfil WHERE perfil = ? AND activo = 1 ORDER BY orden, id`,
           [c.perfilCompania]
         );
         for (const s of defectoRows as any[]) {
           await pool.query(
-            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
-            [c.id, s.nombre, s.precioVariable ? 0 : Number(s.precio), s.porcentajeIva != null ? Number(s.porcentajeIva) : null, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.precioVariable ? 1 : 0]
+            `INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable${conEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?${conEspecialidad ? ", ?" : ""})`,
+            [c.id, s.nombre, s.precioVariable ? 0 : Number(s.precio), s.porcentajeIva != null ? Number(s.porcentajeIva) : null, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.precioVariable ? 1 : 0, ...(conEspecialidad ? [normalizarEspecialidad(s.especialidad)] : [])]
           );
         }
 
@@ -2582,6 +2642,7 @@ async function startServer() {
           }
         }
 
+        c.especialidades = await especialidadesDePerfil(c.perfilCompania);
         res.json(c);
       } else {
         if (horarioDomicilioNormalizado !== undefined) c.horarioDomicilio = horarioDomicilioNormalizado;
@@ -2606,6 +2667,7 @@ async function startServer() {
             localServicios.push({ ...s, id: Math.max(0, ...localServicios.map(item => item.id)) + 1, idCompania: c.id });
           }
         }
+        c.especialidades = [];
         res.json(c);
       }
     } catch (err: any) {
@@ -2921,6 +2983,21 @@ async function startServer() {
       delete u.debeCambiarContrasena;
       delete u.sesionVersion;
 
+      // Especialidad del profesional: solo un Administrador la fija o cambia (undefined = conservar la
+      // guardada). Debe ser una de las de la clínica; el Contador no atiende citas, así que no lleva.
+      let especialidadUsuario: string | null | undefined = undefined;
+      if (esAdminDeEmpresa && u.especialidad !== undefined) {
+        const solicitada = normalizarEspecialidad(u.especialidad);
+        if (solicitada) {
+          const listaClinica = (await fetchCompanyById(idCompania))?.especialidades ?? [];
+          if (!listaClinica.includes(solicitada)) {
+            return res.status(400).json({ error: "La especialidad no es válida para esta clínica." });
+          }
+        }
+        especialidadUsuario = solicitada;
+      }
+      const usuarioConEspecialidad = await columnaExiste("usuarios", "especialidad");
+
       if (dbConnected && pool) {
         if (u.id) {
           // Scoped by idCompania too: un id que no es de esta empresa nunca sobrescribe a un usuario ajeno
@@ -2946,20 +3023,25 @@ async function startServer() {
             const contrasenaFinal = u.contrasena && String(u.contrasena).trim()
               ? hashPassword(String(u.contrasena).trim())
               : existingRow.contrasena;
+            const especialidadFinal: string | null = rolFinal === "Contador"
+              ? null
+              : (especialidadUsuario !== undefined ? especialidadUsuario : normalizarEspecialidad(existingRow.especialidad));
             await pool.query(
-              "UPDATE usuarios SET idCompania = ?, nombre = ?, usuario = ?, correo = ?, contrasena = ?, rol = ?, activo = ?, ubicacionDireccion = ?, ubicacionLat = ?, ubicacionLng = ?, maxTiempoTrasladoMinutos = ?, sesionVersion = sesionVersion + ? WHERE id_usuario = ?",
-              [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45, cambiaContrasenaAjena ? 1 : 0, u.id]
+              `UPDATE usuarios SET idCompania = ?, nombre = ?, usuario = ?, correo = ?, contrasena = ?, rol = ?, activo = ?, ubicacionDireccion = ?, ubicacionLat = ?, ubicacionLng = ?, maxTiempoTrasladoMinutos = ?, sesionVersion = sesionVersion + ?${usuarioConEspecialidad ? ", especialidad = ?" : ""} WHERE id_usuario = ?`,
+              [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45, cambiaContrasenaAjena ? 1 : 0, ...(usuarioConEspecialidad ? [especialidadFinal] : []), u.id]
             );
             const { contrasena, ...safeUser } = u;
-            return res.json({ ...safeUser, idCompania: idCompaniaFinal, rol: rolFinal, activo: !!activoFinal, usuario: usuarioFinal });
+            return res.json({ ...safeUser, idCompania: idCompaniaFinal, rol: rolFinal, activo: !!activoFinal, usuario: usuarioFinal, especialidad: especialidadFinal });
           }
         }
         const contrasenaNueva = hashPassword(String(u.contrasena || "").trim());
+        const especialidadNueva: string | null = u.rol === "Contador" ? null : (especialidadUsuario ?? null);
         const [result] = await pool.query(
-          "INSERT INTO usuarios (idCompania, nombre, usuario, correo, contrasena, rol, activo, ubicacionDireccion, ubicacionLat, ubicacionLng, maxTiempoTrasladoMinutos) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, u.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45]
+          `INSERT INTO usuarios (idCompania, nombre, usuario, correo, contrasena, rol, activo, ubicacionDireccion, ubicacionLat, ubicacionLng, maxTiempoTrasladoMinutos${usuarioConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${usuarioConEspecialidad ? ", ?" : ""})`,
+          [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, u.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45, ...(usuarioConEspecialidad ? [especialidadNueva] : [])]
         );
         u.id = (result as any).insertId;
+        u.especialidad = especialidadNueva;
         u.activo = u.activo === false ? false : true;
         const { contrasena, ...safeUser } = u;
         res.json(safeUser);
@@ -2976,6 +3058,7 @@ async function startServer() {
             // Estos dos los fija solo el servidor: se conservan los de `existing`, nunca los del body.
             debeCambiarContrasena: (existing as any).debeCambiarContrasena,
             sesionVersion: (existing as any).sesionVersion,
+            especialidad: especialidadUsuario !== undefined ? especialidadUsuario : (existing.especialidad ?? null),
             contrasena: u.contrasena && String(u.contrasena).trim() ? hashPassword(String(u.contrasena).trim()) : existing?.contrasena
           };
           localUsers = localUsers.map(item => item.id === u.id ? merged : item);
@@ -2983,6 +3066,7 @@ async function startServer() {
           return res.json(safeUser);
         } else {
           u.id = Math.max(0, ...localUsers.map(item => item.id)) + 1;
+          u.especialidad = u.rol === "Contador" ? null : (especialidadUsuario ?? null);
           u.activo = u.activo === false ? false : true;
           u.contrasena = hashPassword(String(u.contrasena || "").trim());
           localUsers.push(u);
@@ -3228,6 +3312,14 @@ async function startServer() {
           return res.status(400).json({ error: "Carbohidratos + proteínas + grasas deben sumar 100% cuando los tres tienen valor." });
         }
       }
+      // La especialidad de la consulta debe ser una de las que ofrece la clínica (sin lista, no se valida).
+      const tipoConsulta = normalizarEspecialidad(con.tipo);
+      if (tipoConsulta) {
+        const listaEspecialidades = (await fetchCompanyById(con.idCompania))?.especialidades ?? [];
+        if (listaEspecialidades.length > 0 && !listaEspecialidades.includes(tipoConsulta)) {
+          return res.status(400).json({ error: "La especialidad de la consulta no es válida para esta clínica." });
+        }
+      }
       if (dbConnected && pool) {
         const connection = await pool.getConnection();
         try {
@@ -3413,16 +3505,20 @@ async function startServer() {
       let pacienteOk = false;
       let servicioOk = true;
       let servicioModalidad: unknown;
+      let servicioEspecialidad: string | null = null;
       let existingPre: any;
+      const citaConEspecialidad = await columnaExiste("citas", "especialidad");
       if (db) {
         const [uRows] = await db.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [idProf, idCompania]);
         profesional = (uRows as any[]).map(r => normalizeRow(r, "id_usuario"))[0];
         const [pRows] = await db.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [idPaciente, idCompania]);
         pacienteOk = (pRows as any[]).length > 0;
         if (idServicio) {
-          const [sRows] = await db.query("SELECT id_servicio, modalidad FROM servicios WHERE id_servicio = ? AND idCompania = ?", [idServicio, idCompania]);
+          const servicioConEspecialidad = await columnaExiste("servicios", "especialidad");
+          const [sRows] = await db.query(`SELECT id_servicio, modalidad${servicioConEspecialidad ? ", especialidad" : ""} FROM servicios WHERE id_servicio = ? AND idCompania = ?`, [idServicio, idCompania]);
           servicioOk = (sRows as any[]).length > 0;
           servicioModalidad = (sRows as any[])[0]?.modalidad;
+          servicioEspecialidad = normalizarEspecialidad((sRows as any[])[0]?.especialidad);
         }
         if (idCitaBody) {
           const [eRows] = await db.query("SELECT * FROM citas WHERE id = ? AND idCompania = ?", [idCitaBody, idCompania]);
@@ -3435,6 +3531,7 @@ async function startServer() {
           const servicioLocal = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania);
           servicioOk = !!servicioLocal;
           servicioModalidad = servicioLocal?.modalidad;
+          servicioEspecialidad = normalizarEspecialidad(servicioLocal?.especialidad);
         }
         if (idCitaBody) existingPre = localCitas.find(c => c.id === idCitaBody && c.idCompania === idCompania);
       }
@@ -3444,6 +3541,32 @@ async function startServer() {
       if (idServicio && !servicioCompatible(servicioModalidad, tipoVisita)) {
         return res.status(400).json({ error: "El servicio seleccionado no se ofrece en esta modalidad de visita." });
       }
+
+      // Especialidad de la cita (clínicas con varias). Solo se valida si la cita es nueva o cambian
+      // profesional, servicio o especialidad, para no bloquear la edición de citas anteriores.
+      // undefined = conservar la guardada.
+      const listaEspecialidades = (await fetchCompanyById(idCompania))?.especialidades ?? [];
+      let especialidadCita: string | null | undefined;
+      if (!hayVariasEspecialidades(listaEspecialidades)) {
+        especialidadCita = null;
+      } else {
+        const elegidaBody = ct.especialidad !== undefined ? ct.especialidad : existingPre?.especialidad;
+        const cambiaEspecialidad = !existingPre
+          || Number(existingPre.idUsuarioNutricionista) !== idProf
+          || Number(existingPre.idServicio ?? 0) !== (idServicio ?? 0)
+          || (ct.especialidad !== undefined && normalizarEspecialidad(ct.especialidad) !== normalizarEspecialidad(existingPre.especialidad));
+        if (cambiaEspecialidad) {
+          const validacionEsp = validarEspecialidadCita({
+            lista: listaEspecialidades,
+            elegida: elegidaBody,
+            especialidadProfesional: profesional.especialidad,
+            especialidadServicio: servicioEspecialidad
+          });
+          if ("error" in validacionEsp) return res.status(400).json({ error: validacionEsp.error });
+          especialidadCita = validacionEsp.especialidad;
+        }
+      }
+      ct.especialidad = especialidadCita !== undefined ? especialidadCita : normalizarEspecialidad(existingPre?.especialidad);
 
       // Datos de la visita a domicilio. Los detalles adicionales se exigen en alta, al pasar de
       // consultorio a domicilio o al cambiar el punto de referencia (no al editar solo el estado de
@@ -3585,15 +3708,15 @@ async function startServer() {
           // ya no se tocan (quedan como estén en la base).
           if (existing) {
             await connection.query(
-              "UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ?, domicilioDetalles = ? WHERE id = ?",
-              [...valores, existing.id]
+              `UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ?, domicilioDetalles = ?${citaConEspecialidad && especialidadCita !== undefined ? ", especialidad = ?" : ""} WHERE id = ?`,
+              [...valores, ...(citaConEspecialidad && especialidadCita !== undefined ? [especialidadCita] : []), existing.id]
             );
             ct.id = existing.id;
             ct.origen = existing.origen ?? "PERSONAL";
           } else {
             const [result] = await connection.query(
-              "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso, domicilioDetalles, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PERSONAL')",
-              valores
+              `INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso, domicilioDetalles${citaConEspecialidad ? ", especialidad" : ""}, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${citaConEspecialidad ? ", ?" : ""}, 'PERSONAL')`,
+              [...valores, ...(citaConEspecialidad ? [especialidadCita ?? null] : [])]
             );
             ct.id = (result as any).insertId;
             ct.origen = "PERSONAL";
@@ -4422,7 +4545,8 @@ async function startServer() {
   // 10. Servicios (catálogo de servicios/tarifas por empresa, con IVA opcional
   // por servicio que cae al ivaPorDefecto de la empresa cuando es NULL)
   // MySQL devuelve TINYINT(1) como 0/1: `precioVariable` se expone siempre como boolean.
-  const servicioParaCliente = (row: any) => ({ ...normalizeRow(row, 'id_servicio'), precioVariable: !!row.precioVariable });
+  // `especialidad`: null = aplica a todas las especialidades de la clínica.
+  const servicioParaCliente = (row: any) => ({ ...normalizeRow(row, 'id_servicio'), precioVariable: !!row.precioVariable, especialidad: normalizarEspecialidad(row.especialidad) });
 
   app.get("/api/servicios", requireAuth, async (req, res) => {
     try {
@@ -4487,6 +4611,19 @@ async function startServer() {
       // El aviso viaja en la respuesta junto al servicio guardado.
       const responder = (servicio: any) => res.json(avisoCabys ? { ...servicio, aviso: avisoCabys } : servicio);
 
+      // Especialidad del servicio: null (aplica a todas) o una de las de la clínica. undefined = conservar la guardada.
+      let especialidadServicio: string | null | undefined = undefined;
+      if (s.especialidad !== undefined) {
+        especialidadServicio = normalizarEspecialidad(s.especialidad);
+        if (especialidadServicio) {
+          const listaClinica = (await fetchCompanyById(s.idCompania))?.especialidades ?? [];
+          if (!listaClinica.includes(especialidadServicio)) {
+            return res.status(400).json({ error: "La especialidad no es válida para esta clínica." });
+          }
+        }
+      }
+      const servicioConEspecialidad = await columnaExiste("servicios", "especialidad");
+
       if (dbConnected && pool) {
         if (idServicio > 0) {
           // Scoped by idCompania too — see comment on the equivalent usuarios check above.
@@ -4495,9 +4632,10 @@ async function startServer() {
           // vez de poder sobreescribirse en silencio desde este formulario genérico.
           const [exists] = await pool.query("SELECT id_servicio FROM servicios WHERE id_servicio = ? AND idCompania = ?", [idServicio, s.idCompania]);
           if ((exists as any).length === 0) return res.status(404).json({ error: "Servicio no encontrado." });
+          const actualizaEspecialidad = servicioConEspecialidad && especialidadServicio !== undefined;
           await pool.query(
-            "UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ? WHERE id_servicio = ? AND idCompania = ?",
-            [s.idCompania, s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, idServicio, s.idCompania]
+            `UPDATE servicios SET idCompania = ?, nombre = ?, precio = ?, porcentajeIva = ?, duracionMinutos = ?, codigoCabys = ?, unidadMedida = ?, activo = ?, tipo = ?, stockMinimo = ?, costoUnitario = ?, codigoBarras = ?, modalidad = ?, precioVariable = ?${actualizaEspecialidad ? ", especialidad = ?" : ""} WHERE id_servicio = ? AND idCompania = ?`,
+            [s.idCompania, s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo ? 1 : 0, tipo, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, ...(actualizaEspecialidad ? [especialidadServicio] : []), idServicio, s.idCompania]
           );
           const [refreshed] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ?", [idServicio]);
           return responder(servicioParaCliente((refreshed as any[])[0]));
@@ -4505,8 +4643,8 @@ async function startServer() {
 
         const stockInicial = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
         const [result] = await pool.query(
-          "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-          [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0]
+          `INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, tipo, stock, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable${servicioConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${servicioConEspecialidad ? ", ?" : ""})`,
+          [parseInt(s.idCompania), s.nombre, precioGuardar, s.porcentajeIva != null ? parseFloat(s.porcentajeIva) : null, parseInt(s.duracionMinutos) || 0, codigoCabys, unidadGuardar, s.activo === false ? 0 : 1, tipo, stockInicial, stockMinimo, costoUnitario, codigoBarras, modalidad, precioVariable ? 1 : 0, ...(servicioConEspecialidad ? [especialidadServicio ?? null] : [])]
         );
         s.id = (result as any).insertId;
 
@@ -4528,11 +4666,13 @@ async function startServer() {
         if (idServicio > 0) {
           const existente = localServicios.find(item => item.id === idServicio && item.idCompania === s.idCompania);
           if (!existente) return res.status(404).json({ error: "Servicio no encontrado." });
+          s.especialidad = especialidadServicio !== undefined ? especialidadServicio : (existente.especialidad ?? null);
           s.id = idServicio;
           s.stock = existente.stock; // igual que en modo MySQL: el stock no se toca aquí
           localServicios = localServicios.map(item => item.id === idServicio ? s : item);
         } else {
           s.id = Math.max(0, ...localServicios.map(item => item.id)) + 1;
+          s.especialidad = especialidadServicio ?? null;
           s.stock = tipo === 'ARTICULO' ? (parseInt(s.stock) || 0) : null;
           localServicios.push(s);
         }
@@ -4662,11 +4802,12 @@ async function startServer() {
       const porAgregar = defecto.filter(s => !nombresExistentes.has(s.nombre));
 
       const agregados: Servicio[] = [];
+      const copiaEspecialidad = await columnaExiste("servicios", "especialidad");
       for (const s of porAgregar) {
         if (dbConnected && pool) {
           const [result] = await pool.query(
-            "INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, s.nombre, s.precio, s.porcentajeIva, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.activo ? 1 : 0, s.precioVariable ? 1 : 0]
+            `INSERT INTO servicios (idCompania, nombre, precio, porcentajeIva, duracionMinutos, codigoCabys, unidadMedida, activo, precioVariable${copiaEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?${copiaEspecialidad ? ", ?" : ""})`,
+            [idCompania, s.nombre, s.precio, s.porcentajeIva, s.duracionMinutos, s.codigoCabys, s.unidadMedida, s.activo ? 1 : 0, s.precioVariable ? 1 : 0, ...(copiaEspecialidad ? [normalizarEspecialidad(s.especialidad)] : [])]
           );
           agregados.push({ ...s, id: (result as any).insertId, idCompania });
         } else {
@@ -10980,9 +11121,14 @@ async function startServer() {
           for (const f of filas as any[]) terminosPorPerfil.set(f.perfil, terminosDeFila(f.perfil, f));
         } catch { /* migración sin aplicar: sin términos */ }
       }
+      const especialidadesPorPerfil = new Map<string, string[]>();
+      for (const perfil of new Set(companies.map(c => c.perfilCompania))) {
+        especialidadesPorPerfil.set(perfil, await especialidadesDePerfil(perfil));
+      }
       res.json(companies.map(c => ({
         id: c.id,
         ...(terminosPorPerfil.get(c.perfilCompania) ? { terminos: terminosPorPerfil.get(c.perfilCompania) } : {}), // solo Legal
+        especialidades: especialidadesPorPerfil.get(c.perfilCompania) ?? [],
         nombreComercial: c.nombreComercial,
         perfilCompania: c.perfilCompania,
         logoUrl: c.logoUrl,
@@ -11026,6 +11172,7 @@ async function startServer() {
         id: u.id,
         nombre: u.nombre,
         rol: u.rol,
+        especialidad: normalizarEspecialidad(u.especialidad),
         aceptaDomicilio: u.ubicacionLat != null && u.ubicacionLng != null
       })));
     } catch (err: any) {
@@ -11054,6 +11201,7 @@ async function startServer() {
         precioConIva: precioConIva(s.precio, ivaEfectivo(s, ivaDefecto)),
         duracionMinutos: s.duracionMinutos,
         modalidad: normalizarModalidad(s.modalidad),
+        especialidad: normalizarEspecialidad(s.especialidad),
         precioVariable: !!s.precioVariable
       })));
     } catch (err: any) {
@@ -11133,6 +11281,7 @@ async function startServer() {
       if (tramos.length === 0) return res.json([]);
 
       let duracionMin = DURACION_POR_TIPO_VISITA[tipoVisita];
+      let especialidadDelServicio: string | null = null;
       if (req.query.idServicio) {
         const idServicio = parseInt(req.query.idServicio as string);
         let servicio: Servicio | undefined;
@@ -11145,8 +11294,17 @@ async function startServer() {
         if (servicio) {
           if (!servicioCompatible(servicio.modalidad, tipoVisita)) return res.status(400).json({ error: ERROR_SERVICIO_INCOMPATIBLE });
           duracionMin = servicio.duracionMinutos;
+          especialidadDelServicio = normalizarEspecialidad(servicio.especialidad);
         }
       }
+      // Clínicas con varias especialidades: el profesional y el servicio deben corresponder a la elegida.
+      const validacionEspecialidad = validarEspecialidadCita({
+        lista: await especialidadesDePerfil(company?.perfilCompania),
+        elegida: req.query.especialidad,
+        especialidadProfesional: user.especialidad,
+        especialidadServicio: especialidadDelServicio
+      });
+      if ("error" in validacionEspecialidad) return res.status(400).json({ error: validacionEspecialidad.error });
       const candidatos = generarSlotsCandidatos(tramos);
       const libres = candidatos.filter(hora => slotLibre({
         candidatoInicioMin: minutosDesdeMedianoche(hora),
@@ -11208,6 +11366,7 @@ async function startServer() {
       // visita de siempre.
       let duracionMinutos = DURACION_POR_TIPO_VISITA[tipoVisita];
       let idServicio: number | null = null;
+      let especialidadDelServicio: string | null = null;
       if (body.idServicio) {
         idServicio = parseInt(body.idServicio);
         let servicio: Servicio | undefined;
@@ -11224,7 +11383,19 @@ async function startServer() {
           return res.status(400).json({ error: ERROR_SERVICIO_INCOMPATIBLE });
         }
         duracionMinutos = servicio.duracionMinutos;
+        especialidadDelServicio = normalizarEspecialidad(servicio.especialidad);
       }
+
+      // Clínicas con varias especialidades: valida la elegida contra profesional y servicio y decide qué se guarda.
+      const validacionEspecialidad = validarEspecialidadCita({
+        lista: await especialidadesDePerfil(company?.perfilCompania),
+        elegida: body.especialidad,
+        especialidadProfesional: user.especialidad,
+        especialidadServicio: especialidadDelServicio
+      });
+      if ("error" in validacionEspecialidad) return res.status(400).json({ error: validacionEspecialidad.error });
+      const especialidadCitaPublica = validacionEspecialidad.especialidad;
+      const citaPublicaConEspecialidad = await columnaExiste("citas", "especialidad");
 
       let tiempoTrasladoMinutos: number | null = null;
       let datosDomicilio: DatosDomicilio | null = null;
@@ -11397,12 +11568,13 @@ async function startServer() {
             pacienteLng: datosDomicilio?.pacienteLng ?? null,
             tiempoTrasladoMinutos,
             domicilioDetalles: datosDomicilio?.domicilioDetalles ?? null,
+            especialidad: especialidadCitaPublica,
             origen: "EN_LINEA"
           };
 
           const [result] = await connection.query(
-            "INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, domicilioDetalles, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [nuevaCita.idCompania, nuevaCita.idPaciente, nuevaCita.idUsuarioNutricionista, nuevaCita.idConsulta, nuevaCita.idServicio, nuevaCita.fechaHora, nuevaCita.duracionMinutos, nuevaCita.estadoCita, nuevaCita.notas, nuevaCita.tipoVisita, nuevaCita.direccionDomicilio, nuevaCita.pacienteLat, nuevaCita.pacienteLng, nuevaCita.tiempoTrasladoMinutos, nuevaCita.domicilioDetalles, nuevaCita.origen]
+            `INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, domicilioDetalles, origen${citaPublicaConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${citaPublicaConEspecialidad ? ", ?" : ""})`,
+            [nuevaCita.idCompania, nuevaCita.idPaciente, nuevaCita.idUsuarioNutricionista, nuevaCita.idConsulta, nuevaCita.idServicio, nuevaCita.fechaHora, nuevaCita.duracionMinutos, nuevaCita.estadoCita, nuevaCita.notas, nuevaCita.tipoVisita, nuevaCita.direccionDomicilio, nuevaCita.pacienteLat, nuevaCita.pacienteLng, nuevaCita.tiempoTrasladoMinutos, nuevaCita.domicilioDetalles, nuevaCita.origen, ...(citaPublicaConEspecialidad ? [nuevaCita.especialidad] : [])]
           );
           nuevaCita.id = (result as any).insertId;
 
@@ -11498,6 +11670,7 @@ async function startServer() {
           pacienteLng: datosDomicilio?.pacienteLng ?? null,
           tiempoTrasladoMinutos,
           domicilioDetalles: datosDomicilio?.domicilioDetalles ?? null,
+          especialidad: especialidadCitaPublica,
           origen: "EN_LINEA"
         };
         nuevaCita.id = Math.max(0, ...localCitas.map(c => c.id)) + 1;

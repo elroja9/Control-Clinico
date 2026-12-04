@@ -52,6 +52,8 @@ export interface Company {
   logoUrl: string;
   actividadEconomica: string;
   perfilCompania: PerfilCompania;
+  /** Especialidades que atiende la clínica (varias en el perfil 'Ambas'). */
+  especialidades?: string[];
   // Términos con que la interfaz nombra a la empresa y a sus clientes según el perfil (perfiles_compania); solo lectura.
   terminos?: { empresa: string | null; persona: string | null; personas: string | null } | null;
   estadoSaas: 'PENDIENTE' | 'ACTIVA' | 'SUSPENDIDA';
@@ -109,6 +111,8 @@ export interface User {
   ubicacionLat: number | null;
   ubicacionLng: number | null;
   maxTiempoTrasladoMinutos: number;
+  /** Especialidad que atiende el profesional; null/undefined = todas. */
+  especialidad?: string | null;
   /** Contraseña temporal: el servidor bloquea la API hasta que el usuario cree una propia. */
   debeCambiarContrasena?: boolean;
 }
@@ -168,6 +172,7 @@ export interface Cita {
   tiempoTrasladoMinutos?: number | null;
   domicilioDetalles?: string | null; // Señas adicionales de la ubicación (≤500)
   origen?: 'PERSONAL' | 'EN_LINEA'; // Solo lectura: lo asigna el servidor
+  especialidad?: string | null; // Clínicas con varias especialidades
 }
 
 // Buzón de correo entrante donde los proveedores envían sus facturas electrónicas (CxP). La
@@ -938,6 +943,7 @@ export interface Servicio {
   unidadMedida: UnidadMedidaServicio;
   activo: boolean;
   modalidad?: 'CONSULTORIO' | 'DOMICILIO' | 'AMBOS'; // tipo de visita en que se ofrece; undefined = 'AMBOS'
+  especialidad?: string | null; // especialidad en que se ofrece; null/undefined = todas
   precioVariable?: boolean; // el monto sin IVA (el sistema suma el IVA) se digita al facturar; solo SERVICIO; undefined = false
   // Solo ARTICULO:
   stock: number | null; // existencias actuales; null para SERVICIO (no aplica)

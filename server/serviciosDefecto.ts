@@ -43,6 +43,12 @@ const SERVICIOS_NUTRICION: ServicioDefecto[] = [
 export function serviciosDefectoParaPerfil(perfilCompania: string): ServicioDefecto[] {
   if (perfilCompania === "Fisioterapia") return SERVICIOS_FISIOTERAPIA;
   if (perfilCompania === "Nutrición") return SERVICIOS_NUTRICION;
-  if (perfilCompania === "Ambas") return [...SERVICIOS_FISIOTERAPIA, ...SERVICIOS_NUTRICION];
+  // En una clínica con varias especialidades cada servicio se asigna a la suya (en BD: columna especialidad).
+  if (perfilCompania === "Ambas") {
+    return [
+      ...SERVICIOS_FISIOTERAPIA.map(s => ({ ...s, especialidad: "Fisioterapia" })),
+      ...SERVICIOS_NUTRICION.map(s => ({ ...s, especialidad: "Nutrición" }))
+    ];
+  }
   return [];
 }

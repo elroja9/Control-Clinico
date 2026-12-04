@@ -2,6 +2,7 @@
 // poder probarlas con vitest.
 import type { CalendarBlock, Cita } from "../src/data/mockData";
 import { fechaHoraCR } from "../src/utils/fechaCR";
+import { hayVariasEspecialidades, normalizarEspecialidad, profesionalAtiende, servicioDeEspecialidad, especialidadDeCita } from "../src/utils/especialidades";
 
 export type EstadoCita = Cita["estadoCita"];
 
@@ -151,6 +152,45 @@ export function validarDatosDomicilio(
     ok: true,
     datos: { direccionDomicilio: direccion, pacienteLat: lat, pacienteLng: lng, domicilioDetalles: detalles || null },
   };
+}
+
+export type ResultadoEspecialidadCita = { ok: true; especialidad: string | null } | { ok: false; error: string };
+
+/**
+ * Valida la especialidad de una cita en una clínica con varias especialidades y devuelve la que debe
+ * guardarse. Con 0 o 1 especialidades en la clínica se ignora todo y la cita queda sin especialidad (null).
+ * `elegida` es la que indicó quien agenda (puede faltar); las del profesional y del servicio son null
+ * cuando atienden/aplican a todas.
+ */
+export function validarEspecialidadCita(params: {
+  lista: string[] | null | undefined;
+  elegida?: unknown;
+  especialidadProfesional?: string | null;
+  especialidadServicio?: string | null;
+}): ResultadoEspecialidadCita {
+  const { lista } = params;
+  if (!hayVariasEspecialidades(lista)) return { ok: true, especialidad: null };
+
+  const elegida = normalizarEspecialidad(params.elegida);
+  const delProfesional = normalizarEspecialidad(params.especialidadProfesional);
+  const delServicio = normalizarEspecialidad(params.especialidadServicio);
+
+  if (elegida) {
+    if (!(lista as string[]).includes(elegida)) {
+      return { ok: false, error: "La especialidad seleccionada no existe en esta clínica." };
+    }
+    if (!profesionalAtiende(delProfesional, elegida)) {
+      return { ok: false, error: `El profesional seleccionado no atiende ${elegida}.` };
+    }
+    if (!servicioDeEspecialidad(delServicio, elegida)) {
+      return { ok: false, error: `El servicio seleccionado no corresponde a ${elegida}.` };
+    }
+  }
+  if (delProfesional && delServicio && delProfesional !== delServicio) {
+    return { ok: false, error: `El profesional seleccionado no atiende ${delServicio}.` };
+  }
+
+  return { ok: true, especialidad: especialidadDeCita({ elegida, servicio: delServicio, profesional: delProfesional }) };
 }
 
 /**

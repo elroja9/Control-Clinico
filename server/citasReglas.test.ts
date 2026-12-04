@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { slotLibre, haySolapeConCitas, validarTransicionEstado, fechaHoraEsPasada, esFechaHoraValida, validarDatosDomicilio } from './citasReglas';
+import { slotLibre, haySolapeConCitas, validarTransicionEstado, fechaHoraEsPasada, esFechaHoraValida, validarDatosDomicilio, validarEspecialidadCita } from './citasReglas';
 
 const tramos = [{ abre: '08:00', cierra: '18:00' }];
 
@@ -118,5 +118,41 @@ describe('fechas', () => {
     expect(esFechaHoraValida('2030-02-31T10:00')).toBe(false);
     expect(esFechaHoraValida('2030-01-15 10:00')).toBe(false);
     expect(esFechaHoraValida(undefined)).toBe(false);
+  });
+});
+
+describe('validarEspecialidadCita', () => {
+  const lista = ['Nutrición', 'Fisioterapia'];
+
+  it('con 0 o 1 especialidades ignora todo y devuelve null', () => {
+    expect(validarEspecialidadCita({ lista: [], elegida: 'Nutrición' })).toEqual({ ok: true, especialidad: null });
+    expect(validarEspecialidadCita({ lista: ['Nutrición'], elegida: 'Otra', especialidadProfesional: 'X' })).toEqual({ ok: true, especialidad: null });
+    expect(validarEspecialidadCita({ lista: undefined })).toEqual({ ok: true, especialidad: null });
+  });
+
+  it('rechaza una especialidad que no existe en la clínica', () => {
+    expect(validarEspecialidadCita({ lista, elegida: 'Podología' })).toEqual({ ok: false, error: 'La especialidad seleccionada no existe en esta clínica.' });
+  });
+
+  it('rechaza profesional que no atiende la especialidad elegida', () => {
+    expect(validarEspecialidadCita({ lista, elegida: 'Nutrición', especialidadProfesional: 'Fisioterapia' }))
+      .toEqual({ ok: false, error: 'El profesional seleccionado no atiende Nutrición.' });
+  });
+
+  it('rechaza servicio de otra especialidad', () => {
+    expect(validarEspecialidadCita({ lista, elegida: 'Nutrición', especialidadServicio: 'Fisioterapia' }))
+      .toEqual({ ok: false, error: 'El servicio seleccionado no corresponde a Nutrición.' });
+  });
+
+  it('sin elegida, profesional y servicio de distinta especialidad es error', () => {
+    expect(validarEspecialidadCita({ lista, especialidadProfesional: 'Nutrición', especialidadServicio: 'Fisioterapia' }))
+      .toEqual({ ok: false, error: 'El profesional seleccionado no atiende Fisioterapia.' });
+  });
+
+  it('devuelve la elegida, o la del servicio, o la del profesional', () => {
+    expect(validarEspecialidadCita({ lista, elegida: 'Nutrición' })).toEqual({ ok: true, especialidad: 'Nutrición' });
+    expect(validarEspecialidadCita({ lista, especialidadServicio: 'Fisioterapia' })).toEqual({ ok: true, especialidad: 'Fisioterapia' });
+    expect(validarEspecialidadCita({ lista, especialidadProfesional: 'Nutrición' })).toEqual({ ok: true, especialidad: 'Nutrición' });
+    expect(validarEspecialidadCita({ lista })).toEqual({ ok: true, especialidad: null });
   });
 });

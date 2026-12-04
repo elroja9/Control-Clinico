@@ -31,6 +31,8 @@ import {
 import { notify, confirmar } from './components/ui/Feedback';
 import { etiquetaZonaDolor } from './components/PainMapSelector';
 import { TIPOS_IDENTIFICACION } from './utils/identificacion';
+import { hayVariasEspecialidades } from './utils/especialidades';
+import { SegmentedControl } from './components/ui/SegmentedControl';
 import { Avatar } from './components/ui/Avatar';
 import { Badge } from './components/ui/Badge';
 import { Skeleton } from './components/ui/Skeleton';
@@ -605,6 +607,8 @@ export default function App() {
   // Search & Filtering Queries
   const [patientSearch, setPatientSearch] = useState('');
   const [consultationSearch, setConsultationSearch] = useState('');
+  // Filtro de expedientes por especialidad; null = aún no elegido (parte de la especialidad del usuario, o "Todas")
+  const [filtroEspecialidad, setFiltroEspecialidad] = useState<string | null>(null);
   const [casosClienteFiltro, setCasosClienteFiltro] = useState<number | null>(null);
   // Caso que se está facturando desde su ficha (abre la facturación directa con cliente y caso)
   const [facturandoCaso, setFacturandoCaso] = useState<CasoLegal | null>(null);
@@ -636,12 +640,32 @@ export default function App() {
 
   // Filter consultations by active company
   const filteredConsultationsByCompany = consultations.filter(c => c.idCompania === selectedCompanyId);
-  const searchedConsultations = filteredConsultationsByCompany.filter(c => {
+  const consultasBuscadas = filteredConsultationsByCompany.filter(c => {
     const pat = patients.find(p => p.id === c.idPaciente);
     const patientName = pat ? pat.nombreCompleto.toLowerCase() : '';
     return patientName.includes(consultationSearch.toLowerCase()) || c.motivo.toLowerCase().includes(consultationSearch.toLowerCase());
   });
 
+  // Especialidades: el filtro del expediente solo existe si la clínica tiene varias ('' = todas)
+  const especialidadesClinica: string[] = activeCompany?.especialidades ?? [];
+  const variasEspecialidades = hayVariasEspecialidades(especialidadesClinica);
+  const filtroEspecialidadEfectivo = (() => {
+    if (!variasEspecialidades) return '';
+    const v = filtroEspecialidad ?? currentUser?.especialidad ?? '';
+    return especialidadesClinica.includes(v) ? v : '';
+  })();
+  const searchedConsultations = filtroEspecialidadEfectivo
+    ? consultasBuscadas.filter(c => c.tipo === filtroEspecialidadEfectivo)
+    : consultasBuscadas;
+
+  // Última consulta de cada paciente por especialidad (tipo)
+  const ultimaConsultaPorPacienteYEspecialidad = new Map<number, Map<string, Consultation>>();
+  filteredConsultationsByCompany.forEach(c => {
+    let porEsp = ultimaConsultaPorPacienteYEspecialidad.get(c.idPaciente);
+    if (!porEsp) { porEsp = new Map(); ultimaConsultaPorPacienteYEspecialidad.set(c.idPaciente, porEsp); }
+    const previa = porEsp.get(c.tipo);
+    if (!previa || c.fecha > previa.fecha) porEsp.set(c.tipo, c);
+  });
   // --- Handlers ---
   // Resuelve { ok: true } si el servidor lo guardó. Si lo rechaza (cédula inválida, duplicado, nombre vacío) o no
   // hay conexión, devuelve el mensaje para mostrarlo dentro del formulario, NO inserta nada en memoria y el
@@ -1851,6 +1875,7 @@ export default function App() {
             perfilCompania={activeCompany.perfilCompania || 'Ambas'}
             porcentajesDieta={porcentajesDieta}
             plantillasDieta={plantillasDieta}
+            especialidadInicial={(citaEnConsulta != null ? citas.find(c => c.id === citaEnConsulta)?.especialidad : null) || currentUser?.especialidad || null}
           />
         </div>
       ) : isAddingPatient || editingPatient ? (
@@ -2201,7 +2226,10 @@ export default function App() {
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {searchedPatients.map((p) => {
-                      const ultimaConsulta = ultimaConsultaPorPaciente.get(p.id);
+                      // "Editar última": la más reciente de la especialidad filtrada (o del usuario); sin filtro, la más reciente
+                      const ultimaConsulta = filtroEspecialidadEfectivo
+                        ? ultimaConsultaPorPacienteYEspecialidad.get(p.id)?.get(filtroEspecialidadEfectivo)
+                        : ultimaConsultaPorPaciente.get(p.id);
                       return (
                         <article key={p.id} className="bg-surface rounded-card border border-border p-4 sm:p-5 shadow-xs hover:border-border-strong hover:shadow-sm transition-[border-color,box-shadow] flex flex-col justify-between gap-4" aria-labelledby={`paciente-${p.id}`}>
                           <div className="flex justify-between items-start gap-2">
@@ -2278,16 +2306,31 @@ export default function App() {
                             </div>
                           </dl>
 
+                          {variasEspecialidades && (
+                            <p className="text-xs text-fg-muted">
+                              <span className="font-medium">Última consulta:</span>{' '}
+                              {especialidadesClinica.map((esp, i) => {
+                                const ultima = ultimaConsultaPorPacienteYEspecialidad.get(p.id)?.get(esp);
+                                return (
+                                  <span key={esp}>
+                                    {i > 0 && ' · '}
+                                    <span className="text-fg">{esp}</span>: {ultima ? fechaCorta(ultima.fecha) : 'sin consultas'}
+                                  </span>
+                                );
+                              })}
+                            </p>
+                          )}
+
                           <div className="flex gap-2">
                             <Button
                               variant="outline"
                               className="flex-1"
                               disabled={!ultimaConsulta}
-                              aria-label={`Editar última consulta de ${p.nombreCompleto}`}
+                              aria-label={`Editar última consulta${filtroEspecialidadEfectivo ? ` de ${filtroEspecialidadEfectivo}` : ''} de ${p.nombreCompleto}`}
                               onClick={() => {
                                 if (ultimaConsulta) { setEditingConsultation(ultimaConsulta); setActiveConsultationPatient(p); }
                               }}
-                              title={ultimaConsulta ? `Editar la consulta del ${ultimaConsulta.fecha}` : 'Este paciente aún no tiene consultas registradas'}
+                              title={ultimaConsulta ? `Editar la consulta del ${ultimaConsulta.fecha}` : filtroEspecialidadEfectivo ? `Este paciente aún no tiene consultas de ${filtroEspecialidadEfectivo}` : 'Este paciente aún no tiene consultas registradas'}
                               icon={<Edit className="w-4 h-4" aria-hidden="true" />}
                             >
                               Editar última
@@ -2315,6 +2358,26 @@ export default function App() {
             {/* ================= 3. CONSULTATIONS TIMELINE ================= */}
             {activeTab === 'consultations' && (
               <div className="space-y-6">
+
+                {/* Filtro por especialidad (solo clínicas con varias): "Todas" siempre disponible para ver ambas */}
+                {variasEspecialidades && (
+                  <div>
+                    <span id="filtro-especialidad-label" className="block text-xs font-semibold text-fg mb-1.5">Ver expedientes de</span>
+                    <SegmentedControl
+                      ariaLabelledBy="filtro-especialidad-label"
+                      size="sm"
+                      value={filtroEspecialidadEfectivo}
+                      onChange={(v: string) => setFiltroEspecialidad(v)}
+                      options={[
+                        { value: '', label: `Todas (${consultasBuscadas.length})` },
+                        ...especialidadesClinica.map(esp => ({
+                          value: esp,
+                          label: `${esp} (${consultasBuscadas.filter(c => c.tipo === esp).length})`
+                        }))
+                      ]}
+                    />
+                  </div>
+                )}
 
                 {/* Search */}
                 <Card className="p-4 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
@@ -2661,6 +2724,7 @@ export default function App() {
                 themeColor={activeCompany.colorPrimario}
                 perfilCompania={activeCompany.perfilCompania}
                 terminos={terminosEmpresa(activeCompany)}
+                especialidades={especialidadesClinica}
                 casos={esLegal ? casosDeLaCompania : undefined}
                 citaInicial={citaDesdeCaso}
                 onCitaInicialConsumida={() => setCitaDesdeCaso(null)}

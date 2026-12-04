@@ -23,9 +23,11 @@ interface ConsultationFormProps {
   perfilCompania: 'Fisioterapia' | 'Nutrición' | 'Ambas';
   porcentajesDieta: PorcentajeDieta[];
   plantillasDieta: PlantillaDieta[];
+  /** Perfil 'Ambas': tipo con el que arranca una consulta nueva (especialidad de la cita o del usuario). */
+  especialidadInicial?: string | null;
 }
 
-export default function ConsultationForm({ patient, editingConsultation, onSave, onCancel, themeColor, perfilCompania, porcentajesDieta, plantillasDieta }: ConsultationFormProps) {
+export default function ConsultationForm({ patient, editingConsultation, onSave, onCancel, themeColor, perfilCompania, porcentajesDieta, plantillasDieta, especialidadInicial }: ConsultationFormProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   // Ref (not state) because two clicks fired in the same tick both read the same
   // stale `isSubmitting` value before React re-renders — only a ref updates synchronously
@@ -50,6 +52,7 @@ export default function ConsultationForm({ patient, editingConsultation, onSave,
   };
   const [tipo, setTipo] = useState<'Nutrición' | 'Fisioterapia'>(() => {
     if (perfilCompania === 'Fisioterapia') return 'Fisioterapia';
+    if (perfilCompania === 'Ambas' && !editingConsultation && (especialidadInicial === 'Nutrición' || especialidadInicial === 'Fisioterapia')) return especialidadInicial;
     return 'Nutrición';
   });
 

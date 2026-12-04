@@ -13,7 +13,8 @@ import type { TipoIdentificacion } from '../utils/identificacion';
 import ActividadEmpresaField from './ActividadEmpresaField';
 import { ChipsSugeridos } from './hacienda/CabysSelector';
 import { useCabysSugeridos } from './hacienda/haciendaCliente';
-import { aceptaReservaEnLinea, normalizarReservasEnLinea } from '../utils/reservasEnLinea';
+import { hayVariasEspecialidades } from '../utils/especialidades';
+import { aceptaReservaEnLinea,normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
@@ -224,6 +225,8 @@ export default function CompanySettings({
   onCambiosSinGuardar
 }: CompanySettingsProps) {
   const currentCompany = companies.find(c => c.id === selectedCompanyId) || companies[0];
+  const especialidadesClinica: string[] = currentCompany.especialidades || [];
+  const variasEspecialidades = hayVariasEspecialidades(especialidadesClinica);
   // Textos propios del perfil Legal; null en los demás perfiles (conservan los textos originales)
   const t = terminosEmpresa(currentCompany);
   const esLegalEmpresa = currentCompany.perfilCompania === 'Legal';
@@ -249,6 +252,10 @@ export default function CompanySettings({
   const [newUserCorreo, setNewUserCorreo] = useState('');
   const [newUserContrasena, setNewUserContrasena] = useState('');
   const [newUserRol, setNewUserRol] = useState<'Administrador' | 'Profesional' | 'Contador'>('Profesional');
+  // Especialidad ('' = todas las especialidades de la clínica)
+  const [newUserEspecialidad, setNewUserEspecialidad] = useState('');
+  const [editUserEspecialidad, setEditUserEspecialidad] = useState('');
+  const [servicioEspecialidad, setServicioEspecialidad] = useState('');
 
   const [horario, setHorario] = useState<HorarioAtencion>(currentCompany.horarioAtencion || DEFAULT_HORARIO_ATENCION);
   const [horarioGuardado, setHorarioGuardado] = useState(false);
@@ -1000,10 +1007,12 @@ export default function CompanySettings({
       ubicacionDireccion: null,
       ubicacionLat: null,
       ubicacionLng: null,
-      maxTiempoTrasladoMinutos: 45
+      maxTiempoTrasladoMinutos: 45,
+      especialidad: variasEspecialidades && newUserRol !== 'Contador' ? (newUserEspecialidad || null) : null
     };
     onSaveUser(newUser);
     setIsAddingUser(false);
+    setNewUserEspecialidad('');
     setNewUserNombre('');
     setNewUserUsuario('');
     setNewUserCorreo('');
@@ -1015,6 +1024,7 @@ export default function CompanySettings({
     setEditUserId(user.id);
     setEditUserNombre(user.nombre);
     setEditUserCorreo(user.correo || '');
+    setEditUserEspecialidad(user.especialidad || '');
   };
 
   const handleEditUser = async (e: React.FormEvent, user: User) => {
@@ -1026,7 +1036,9 @@ export default function CompanySettings({
       return;
     }
     setGuardandoEditUser(true);
-    const ok = await onSaveUser({ ...user, nombre, correo }, { mensajeExito: `Datos de ${nombre} actualizados.` });
+    const datos: User = { ...user, nombre, correo };
+    if (variasEspecialidades) datos.especialidad = user.rol === 'Contador' ? null : (editUserEspecialidad || null);
+    const ok = await onSaveUser(datos, { mensajeExito: `Datos de ${nombre} actualizados.` });
     setGuardandoEditUser(false);
     if (ok) setEditUserId(null);
   };
@@ -1086,6 +1098,7 @@ export default function CompanySettings({
     setServicioCostoUnitario('');
     setServicioCodigoBarras('');
     setServicioModalidad('AMBOS');
+    setServicioEspecialidad('');
     setServicioPrecioVariable(false);
     setCabysResultados([]);
     setIsServicioFormOpen(true);
@@ -1107,6 +1120,7 @@ export default function CompanySettings({
     setServicioCostoUnitario(s.costoUnitario != null ? s.costoUnitario.toString() : '');
     setServicioCodigoBarras(s.codigoBarras || '');
     setServicioModalidad(s.modalidad || 'AMBOS');
+    setServicioEspecialidad(s.especialidad || '');
     setServicioPrecioVariable(!!s.precioVariable);
     setCabysResultados([]);
     setIsServicioFormOpen(true);
@@ -1184,6 +1198,8 @@ export default function CompanySettings({
       unidadMedida: unidadEfectiva,
       activo: servicioExistente ? servicioExistente.activo : true,
       modalidad: esArticulo ? 'AMBOS' : servicioModalidad,
+      // Sin varias especialidades se conserva el valor existente (el formulario no lo muestra).
+      especialidad: esArticulo ? null : variasEspecialidades ? (servicioEspecialidad || null) : (servicioExistente?.especialidad ?? null),
       precioVariable,
       // El servidor ignora `stock` al editar un artículo ya existente (solo Ajustar Stock puede
       // cambiarlo) — se manda de todas formas para que la creación de uno nuevo tenga su
@@ -1898,6 +1914,15 @@ export default function CompanySettings({
                           </div>
                         )}
 
+                        {servicioTipo === 'SERVICIO' && variasEspecialidades && (
+                          <Field label="Especialidad" hint="Los servicios de una especialidad solo se ofrecen al agendar esa especialidad.">
+                            <Select value={servicioEspecialidad} onChange={(e) => setServicioEspecialidad(e.target.value)}>
+                              <option value="">Todas las especialidades</option>
+                              {especialidadesClinica.map(esp => <option key={esp} value={esp}>{esp}</option>)}
+                            </Select>
+                          </Field>
+                        )}
+
                         {servicioTipo === 'ARTICULO' && (
                           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 pt-5 border-t border-border">
                             <Field
@@ -2057,6 +2082,9 @@ export default function CompanySettings({
                                     ) : !esArticulo && (
                                       <Badge tone="neutral">{Lugar} y domicilio</Badge>
                                     )}
+                                    {!esArticulo && variasEspecialidades && (
+                                      <Badge tone={s.especialidad ? 'brand' : 'neutral'}>{s.especialidad || 'Todas las especialidades'}</Badge>
+                                    )}
                                     {!s.codigoCabys && (
                                       <Badge tone="warning">Sin código CABYS — no se puede facturar</Badge>
                                     )}
@@ -2165,6 +2193,14 @@ export default function CompanySettings({
                             <p className="mt-1.5 text-xs text-fg-muted">Solo lectura en facturación, CxP y reportes fiscales; sin acceso a expedientes ni citas.</p>
                           )}
                         </div>
+                        {variasEspecialidades && newUserRol !== 'Contador' && (
+                          <Field label="Especialidad">
+                            <Select value={newUserEspecialidad} onChange={(e) => setNewUserEspecialidad(e.target.value)}>
+                              <option value="">Todas las especialidades</option>
+                              {especialidadesClinica.map(esp => <option key={esp} value={esp}>{esp}</option>)}
+                            </Select>
+                          </Field>
+                        )}
                         {/* Acciones fijas abajo en móvil (sobre la barra de inicio de iOS), como el formulario de servicio. */}
                         <div className="sticky sm:static bottom-0 z-10 -mx-4 sm:mx-0 px-4 sm:px-0 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] sm:pb-0 bg-surface-muted/95 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none border-t border-border sm:border-0 flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
                           <Button variant="outline" onClick={() => setIsAddingUser(false)}>
@@ -2189,7 +2225,15 @@ export default function CompanySettings({
                                 <Input type="email" inputMode="email" autoComplete="off" value={editUserCorreo} onChange={(e) => setEditUserCorreo(e.target.value)} />
                               </Field>
                             </div>
-                            <p className="text-xs text-fg-muted">Usuario: <span className="font-medium text-fg">{u.usuario}</span></p>
+                            {variasEspecialidades && u.rol !== 'Contador' && (
+                              <Field label="Especialidad">
+                                <Select value={editUserEspecialidad} onChange={(e) => setEditUserEspecialidad(e.target.value)}>
+                                  <option value="">Todas las especialidades</option>
+                                  {especialidadesClinica.map(esp => <option key={esp} value={esp}>{esp}</option>)}
+                                </Select>
+                              </Field>
+                            )}
+                            <p className="text-xs text-fg-muted">Usuario:<span className="font-medium text-fg">{u.usuario}</span></p>
                             <div className="flex gap-2 sm:justify-end [&>*]:flex-1 sm:[&>*]:flex-none">
                               <Button variant="outline" onClick={() => setEditUserId(null)} disabled={guardandoEditUser}>
                                 Cancelar
@@ -2208,6 +2252,9 @@ export default function CompanySettings({
                             <span className="text-xs text-fg-muted block truncate" title={u.usuario}>{u.usuario}</span>
                             <span className="mt-1 flex flex-wrap items-center gap-1.5">
                               <Badge tone={u.rol === 'Administrador' ? 'brand' : u.rol === 'Contador' ? 'info' : 'neutral'}>{u.rol}</Badge>
+                              {variasEspecialidades && u.rol !== 'Contador' && (
+                                <Badge tone={u.especialidad ? 'brand' : 'neutral'}>{u.especialidad || 'Todas'}</Badge>
+                              )}
                               <Badge tone={u.activo ? 'success' : 'neutral'}>{u.activo ? 'Activo' : 'Inactivo'}</Badge>
                             </span>
                           </div>
