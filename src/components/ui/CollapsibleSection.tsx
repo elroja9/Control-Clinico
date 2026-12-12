@@ -117,7 +117,7 @@ export function CollapsibleSection({
 
       <div
         className={cx(
-          'grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none',
+          'grid grid-cols-[minmax(0,1fr)] transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none',
           abierta ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
         )}
       >
@@ -126,7 +126,7 @@ export function CollapsibleSection({
           role="region"
           aria-labelledby={idBoton}
           inert={!abierta}
-          className={cx('min-h-0', abierta && sinRecorte ? 'overflow-visible' : 'overflow-hidden')}
+          className={cx('min-h-0 min-w-0', abierta && sinRecorte ? 'overflow-visible' : 'overflow-hidden')}
         >
           <div className="border-t border-border">{children}</div>
         </div>

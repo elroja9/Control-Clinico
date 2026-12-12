@@ -16,6 +16,8 @@ import ActividadEmpresaField from './ActividadEmpresaField';
 export interface BanderasSesion {
   esSaasAdmin: boolean;
   esCompaniaPlataforma: boolean;
+  /** Módulos efectivos del usuario; ausente si el servidor es anterior a los roles por empresa. */
+  modulos?: string[] | null;
 }
 
 interface LoginViewProps {
@@ -139,7 +141,7 @@ export default function LoginView({
         setLoginBloqueado(data.codigo === 'USUARIO_BLOQUEADO');
         return;
       }
-      onLoginSuccess(data.user, data.company, { esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma });
+      onLoginSuccess(data.user, data.company, { esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma, modulos: Array.isArray(data.modulos) ? data.modulos : null });
     } catch (err: any) {
       setLoginError('No se pudo conectar con el servidor. Intente de nuevo.');
     } finally {

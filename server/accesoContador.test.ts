@@ -43,6 +43,14 @@ describe('decidirAccesoContador', () => {
     expect(decidirAccesoContador('GET', '/api/hacienda/contribuyente/1/extra')).toBe('prohibido');
     expect(decidirAccesoContador('POST', '/api/hacienda-config/3')).toBe('prohibido');
   });
+  it('permite los reportes de IVA (y su Excel) solo con GET', () => {
+    for (const ruta of ['/api/reportes/iva-compras', '/api/reportes/iva-compras/excel', '/api/reportes/iva-ventas', '/API/Reportes/Iva-Ventas/Excel/']) {
+      expect(decidirAccesoContador('GET', ruta)).toBe('permitido');
+    }
+    expect(decidirAccesoContador('POST', '/api/reportes/iva-compras')).toBe('prohibido');
+    expect(decidirAccesoContador('GET', '/api/reportes/iva-compras/otro')).toBe('prohibido');
+    expect(decidirAccesoContador('GET', '/api/reportes/d104/excel')).toBe('prohibido');
+  });
   it('permite solicitar el desbloqueo solo con POST', () => {
     expect(decidirAccesoContador('POST', '/api/solicitar-desbloqueo')).toBe('permitido');
     expect(decidirAccesoContador('POST', '/API/Solicitar-Desbloqueo/')).toBe('permitido');

@@ -128,6 +128,8 @@ export interface User {
   especialidad?: string | null;
   /** Contraseña temporal: el servidor bloquea la API hasta que el usuario cree una propia. */
   debeCambiarContrasena?: boolean;
+  /** Rol propio de la empresa (ver src/utils/rolesModulos.ts); null/undefined = rol base sin ajustar. */
+  idRol?: number | null;
 }
 
 export interface Patient {

@@ -18,6 +18,9 @@ import { hayVariasEspecialidades } from '../utils/especialidades';
 import { aceptaReservaEnLinea,normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea } from '../utils/reservasEnLinea';
 import { CAMPOS_CONFIG_RESERVA, RANGOS_CONFIG_RESERVA, configReservaDe, errorConfigReserva, textosConfigReserva, type ConfigReserva, type TextosConfigReserva } from '../utils/reservaConfig';
+import RolesManager from './RolesManager';
+import { useRolesCompania, claveRol } from '../hooks/useRolesCompania';
+import type { RolCompania } from '../utils/rolesModulos';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
 
@@ -99,7 +102,7 @@ function validarHorarioDomicilio(h: HorarioDomicilio): Partial<Record<DiaSemana,
 
 // --- Piezas visuales compartidas (solo presentación) ---
 
-export type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas' | 'fidelidad';
+export type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'roles' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas' | 'fidelidad';
 
 const SECCION_PREFIJO = 'cs-';
 
@@ -209,6 +212,8 @@ interface CompanySettingsProps {
   users: User[];
   currentUser: User;
   onSaveUser: (user: User, opciones?: { mensajeExito?: string }) => Promise<boolean>;
+  /** Se llama al cambiar roles o el rol de un usuario, para que la sesión relea sus módulos. */
+  onRolesCambiados?: () => void;
   servicios: Servicio[];
   /** Devuelve true si se guardó (false = el servidor lo rechazó y el formulario debe seguir abierto). */
   onSaveServicio: (servicio: Servicio) => Promise<boolean> | void;
@@ -245,6 +250,7 @@ export default function CompanySettings({
   users,
   currentUser,
   onSaveUser,
+  onRolesCambiados,
   servicios,
   onSaveServicio,
   onCargarServiciosDefecto,
@@ -286,7 +292,32 @@ export default function CompanySettings({
   const [newUserUsuario, setNewUserUsuario] = useState('');
   const [newUserCorreo, setNewUserCorreo] = useState('');
   const [newUserContrasena, setNewUserContrasena] = useState('');
-  const [newUserRol, setNewUserRol] = useState<'Administrador' | 'Profesional' | 'Contador'>('Profesional');
+  // Rol elegido, como clave de claveRol(): 'base:Profesional' o 'rol:12' (rol propio de la empresa)
+  const [newUserRolClave, setNewUserRolClave] = useState('base:Profesional');
+  const [editUserRolClave, setEditUserRolClave] = useState('');
+  // El formulario de "Roles y accesos" está abierto (bloquea plegar la sección)
+  const [rolesEditando, setRolesEditando] = useState(false);
+
+  // Roles de la empresa (solo los pide el Administrador). Sin respuesta, el selector ofrece los tres roles base.
+  const { roles: rolesEmpresa, cargando: cargandoRoles, error: errorRoles, recargar: recargarRoles } = useRolesCompania(currentUser.rol === 'Administrador');
+  const opcionesRol: RolCompania[] = rolesEmpresa.length > 0
+    ? rolesEmpresa
+    : (['Administrador', 'Profesional', 'Contador'] as const).map(r => ({ id: null, nombre: r, rolBase: r, esSistema: true, editable: r !== 'Administrador', modulos: [], usuarios: 0 }));
+  const rolDeClave = (clave: string): RolCompania | undefined => opcionesRol.find(r => claveRol(r) === clave);
+  // Clave del rol actual de un usuario: su rol propio si lo tiene y existe; si no, su rol base.
+  const claveRolDeUsuario = (u: User): string => {
+    const propio = u.idRol != null ? rolesEmpresa.find(r => !r.esSistema && r.id === u.idRol) : undefined;
+    return propio ? claveRol(propio) : `base:${u.rol}`;
+  };
+  const nombreRolDeUsuario = (u: User): string => {
+    const propio = u.idRol != null ? rolesEmpresa.find(r => !r.esSistema && r.id === u.idRol) : undefined;
+    return propio ? propio.nombre : u.rol;
+  };
+  // Cambió el rol de alguien o los módulos de un rol: se relee la lista (conteos) y la sesión.
+  const alCambiarRoles = () => {
+    void recargarRoles();
+    onRolesCambiados?.();
+  };
   // Especialidad ('' = todas las especialidades de la clínica)
   const [newUserEspecialidad, setNewUserEspecialidad] = useState('');
   const [editUserEspecialidad, setEditUserEspecialidad] = useState('');
@@ -395,7 +426,7 @@ export default function CompanySettings({
     setNewUserUsuario('');
     setNewUserCorreo('');
     setNewUserContrasena('');
-    setNewUserRol('Profesional');
+    setNewUserRolClave('base:Profesional');
     setHorario(currentCompany.horarioAtencion || DEFAULT_HORARIO_ATENCION);
     setDomicilioActivo(DIAS_HORARIO.some(d => (currentCompany.horarioDomicilio?.[d]?.length ?? 0) > 0));
     setHorarioDom(horarioDomicilioDesdeEmpresa(currentCompany.horarioDomicilio));
@@ -1045,7 +1076,7 @@ export default function CompanySettings({
   const activeUserCount = companyUsers.filter(u => u.activo).length;
   const userLimitReached = activeUserCount >= currentCompany.maxUsuarios;
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserNombre.trim() || !newUserUsuario.trim() || !newUserCorreo.trim() || !newUserContrasena.trim()) {
       notify.warning('Complete todos los campos del nuevo colaborador.');
@@ -1055,6 +1086,11 @@ export default function CompanySettings({
       notify.warning(`Alcanzaste el límite de ${currentCompany.maxUsuarios} usuarios de tu plan. Contacta al administrador de la plataforma para ampliarlo.`);
       return;
     }
+    const rolElegido = rolDeClave(newUserRolClave);
+    if (!rolElegido) {
+      notify.warning('Elija el rol del nuevo colaborador.');
+      return;
+    }
     const newUser: User = {
       id: 0, // el servidor asigna el id real
       idCompania: currentCompany.id,
@@ -1062,22 +1098,27 @@ export default function CompanySettings({
       usuario: newUserUsuario,
       correo: newUserCorreo,
       contrasena: newUserContrasena,
-      rol: newUserRol,
+      // Rol propio: se envía su idRol y su rol base; rol base: idRol null.
+      rol: rolElegido.rolBase,
+      idRol: rolElegido.esSistema ? null : rolElegido.id,
       activo: true,
       ubicacionDireccion: null,
       ubicacionLat: null,
       ubicacionLng: null,
       maxTiempoTrasladoMinutos: 45,
-      especialidad: variasEspecialidades && newUserRol !== 'Contador' ? (newUserEspecialidad || null) : null
+      especialidad: variasEspecialidades && rolElegido.rolBase !== 'Contador' ? (newUserEspecialidad || null) : null
     };
-    onSaveUser(newUser);
+    // Si el servidor lo rechaza (el aviso ya se mostró) el formulario sigue abierto para corregirlo.
+    const ok = await onSaveUser(newUser);
+    if (!ok) return;
+    alCambiarRoles();
     setIsAddingUser(false);
     setNewUserEspecialidad('');
     setNewUserNombre('');
     setNewUserUsuario('');
     setNewUserCorreo('');
     setNewUserContrasena('');
-    setNewUserRol('Profesional');
+    setNewUserRolClave('base:Profesional');
   };
 
   const iniciarEdicionUsuario = (user: User) => {
@@ -1085,6 +1126,7 @@ export default function CompanySettings({
     setEditUserNombre(user.nombre);
     setEditUserCorreo(user.correo || '');
     setEditUserEspecialidad(user.especialidad || '');
+    setEditUserRolClave(claveRolDeUsuario(user));
   };
 
   const handleEditUser = async (e: React.FormEvent, user: User) => {
@@ -1095,14 +1137,36 @@ export default function CompanySettings({
       notify.warning('Complete el nombre y el correo del usuario.');
       return;
     }
-    setGuardandoEditUser(true);
+    // `...user` conserva el idRol actual: solo cambia si en el formulario se eligió otro rol.
     const datos: User = { ...user, nombre, correo };
-    if (variasEspecialidades) datos.especialidad = user.rol === 'Contador' ? null : (editUserEspecialidad || null);
+    const rolElegido = rolDeClave(editUserRolClave);
+    const cambiaRol = !!rolElegido && editUserRolClave !== claveRolDeUsuario(user);
+    if (rolElegido && cambiaRol) {
+      // Quitarse a uno mismo el rol de Administrador: se pide confirmación (después ya no podría deshacerlo).
+      if (user.id === currentUser.id && user.rol === 'Administrador' && rolElegido.rolBase !== 'Administrador') {
+        const ok = await confirmar({
+          title: '¿Quitarte el rol de Administrador?',
+          message: 'Dejarás de ver esta configuración y no podrás devolverte el rol: tendrá que hacerlo otro Administrador.',
+          confirmText: 'Cambiar mi rol',
+          tone: 'danger'
+        });
+        if (!ok) return;
+      }
+      datos.rol = rolElegido.rolBase;
+      datos.idRol = rolElegido.esSistema ? null : rolElegido.id;
+    }
+    const rolBaseFinal = datos.rol;
+    setGuardandoEditUser(true);
+    if (variasEspecialidades) datos.especialidad = rolBaseFinal === 'Contador' ? null : (editUserEspecialidad || null);
     const ok = await onSaveUser(datos, { mensajeExito: `Datos de ${nombre} actualizados.` });
     setGuardandoEditUser(false);
-    if (ok) setEditUserId(null);
+    if (ok) {
+      setEditUserId(null);
+      if (cambiaRol) alCambiarRoles();
+    }
   };
 
+  // `...user` conserva el idRol: activar o desactivar no cambia el rol.
   const handleToggleUserActivo = (user: User) => {
     onSaveUser({ ...user, activo: !user.activo });
   };
@@ -1392,7 +1456,8 @@ export default function CompanySettings({
         ...(esAdmin ? [
           { id: 'horarios' as SeccionId, label: 'Horarios' },
           { id: 'servicios' as SeccionId, label: 'Servicios' },
-          { id: 'usuarios' as SeccionId, label: 'Usuarios' }
+          { id: 'usuarios' as SeccionId, label: 'Usuarios' },
+          { id: 'roles' as SeccionId, label: 'Roles y accesos' }
         ] : []),
         { id: 'smtp', label: 'Correo SMTP' },
         { id: 'correo-entrante', label: 'Correo entrante' },
@@ -1438,6 +1503,7 @@ export default function CompanySettings({
     horarios: hayErroresDomicilio || horariosSinGuardar,
     servicios: isServicioFormOpen || ajustandoStockId !== null,
     usuarios: isAddingUser,
+    roles: rolesEditando,
     smtp: smtpSinGuardar,
     hacienda: haciendaSinGuardar || haciendaGuardando || haciendaMensaje?.tipo === 'error',
     dietas: nuevoPorcentaje.trim() !== ''
@@ -2239,25 +2305,18 @@ export default function CompanySettings({
                             <Input type="password" autoComplete="new-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={newUserContrasena} onChange={(e) => setNewUserContrasena(e.target.value)} />
                           </Field>
                         </div>
-                        <div>
-                          <span id="cs-nuevo-rol-label" className="block text-xs font-semibold text-fg mb-1.5">Rol</span>
-                          {/* size sm y "Admin" en móvil: a 360px cada opción mide ~90px y "Administrador" se partía. */}
-                          <SegmentedControl
-                            ariaLabelledBy="cs-nuevo-rol-label"
-                            size="sm"
-                            value={newUserRol}
-                            onChange={(v: 'Administrador' | 'Profesional' | 'Contador') => setNewUserRol(v)}
-                            options={[
-                              { value: 'Profesional', label: 'Profesional' },
-                              { value: 'Administrador', label: textoAdaptable('Admin', 'Administrador') },
-                              { value: 'Contador', label: 'Contador' }
-                            ]}
-                          />
-                          {newUserRol === 'Contador' && (
-                            <p className="mt-1.5 text-xs text-fg-muted">Solo lectura en facturación, CxP y reportes fiscales; sin acceso a expedientes ni citas.</p>
-                          )}
-                        </div>
-                        {variasEspecialidades && newUserRol !== 'Contador' && (
+                        <Field
+                          label="Rol"
+                          required
+                          hint={rolDeClave(newUserRolClave)?.rolBase === 'Contador' ? 'Solo lectura en facturación, CxP y reportes fiscales; sin acceso a expedientes ni citas.' : undefined}
+                        >
+                          <Select value={newUserRolClave} onChange={(e) => setNewUserRolClave(e.target.value)}>
+                            {opcionesRol.map(r => (
+                              <option key={claveRol(r)} value={claveRol(r)}>{r.esSistema ? r.nombre : `${r.nombre} (base ${r.rolBase})`}</option>
+                            ))}
+                          </Select>
+                        </Field>
+                        {variasEspecialidades && rolDeClave(newUserRolClave)?.rolBase !== 'Contador' && (
                           <Field label="Especialidad">
                             <Select value={newUserEspecialidad} onChange={(e) => setNewUserEspecialidad(e.target.value)}>
                               <option value="">Todas las especialidades</option>
@@ -2289,7 +2348,19 @@ export default function CompanySettings({
                                 <Input type="email" inputMode="email" autoComplete="off" value={editUserCorreo} onChange={(e) => setEditUserCorreo(e.target.value)} />
                               </Field>
                             </div>
-                            {variasEspecialidades && u.rol !== 'Contador' && (
+                            <Field
+                              label="Rol"
+                              hint={u.id === currentUser.id ? 'Es tu propio usuario: si te quitas el rol de Administrador, dejarás de ver esta configuración.' : undefined}
+                            >
+                              <Select value={editUserRolClave} onChange={(e) => setEditUserRolClave(e.target.value)} disabled={guardandoEditUser}>
+                                {/* Si el rol actual no está en la lista (p. ej. sin cargar), se conserva como opción. */}
+                                {!rolDeClave(editUserRolClave) && <option value={editUserRolClave}>{nombreRolDeUsuario(u)}</option>}
+                                {opcionesRol.map(r => (
+                                  <option key={claveRol(r)} value={claveRol(r)}>{r.esSistema ? r.nombre : `${r.nombre} (base ${r.rolBase})`}</option>
+                                ))}
+                              </Select>
+                            </Field>
+                            {variasEspecialidades && (rolDeClave(editUserRolClave)?.rolBase ?? u.rol) !== 'Contador' && (
                               <Field label="Especialidad">
                                 <Select value={editUserEspecialidad} onChange={(e) => setEditUserEspecialidad(e.target.value)}>
                                   <option value="">Todas las especialidades</option>
@@ -2315,7 +2386,7 @@ export default function CompanySettings({
                             <span className="font-semibold text-sm text-fg block truncate" title={u.nombre}>{u.nombre}</span>
                             <span className="text-xs text-fg-muted block truncate" title={u.usuario}>{u.usuario}</span>
                             <span className="mt-1 flex flex-wrap items-center gap-1.5">
-                              <Badge tone={u.rol === 'Administrador' ? 'brand' : u.rol === 'Contador' ? 'info' : 'neutral'}>{u.rol}</Badge>
+                              <Badge tone={u.rol === 'Administrador' ? 'brand' : u.rol === 'Contador' ? 'info' : 'neutral'}>{nombreRolDeUsuario(u)}</Badge>
                               {variasEspecialidades && u.rol !== 'Contador' && (
                                 <Badge tone={u.especialidad ? 'brand' : 'neutral'}>{u.especialidad || 'Todas'}</Badge>
                               )}
@@ -2337,6 +2408,21 @@ export default function CompanySettings({
                     </ul>
                   </CardBody>
                 </CollapsibleSection>
+              </Seccion>
+            )}
+
+            {/* Roles y accesos (solo Administrador) */}
+            {esAdmin && (
+              <Seccion id="roles">
+                <RolesManager
+                  seccion={plegable('roles')}
+                  roles={rolesEmpresa}
+                  cargando={cargandoRoles}
+                  error={errorRoles}
+                  perfilCompania={currentCompany.perfilCompania}
+                  onCambio={alCambiarRoles}
+                  onEdicionChange={setRolesEditando}
+                />
               </Seccion>
             )}
 

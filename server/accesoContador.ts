@@ -4,6 +4,8 @@
 export const RUTAS_CONTADOR: Array<{ metodo: string; patron: RegExp }> = [
   { metodo: "GET", patron: /^\/api\/(me|db-status|companies|servicios|facturas|cxc|saldos-favor|cxp|proveedores|parametros-renta|facturas-correo|activos-categorias)$/ },
   { metodo: "GET", patron: /^\/api\/reportes\/(clientes-sesiones|d104|d101|cierres)$/ },
+  // Reportes de IVA por período (compras y ventas) y su exportación a Excel: solo lectura.
+  { metodo: "GET", patron: /^\/api\/reportes\/iva-(compras|ventas)(\/excel)?$/ },
   { metodo: "GET", patron: /^\/api\/hacienda-config\/\d+$/ },
   { metodo: "GET", patron: /^\/api\/facturas-correo\/\d+\/xml$/ },
   // Consultas fiscales a Hacienda (CABYS, contribuyentes, tipo de cambio, exoneraciones y

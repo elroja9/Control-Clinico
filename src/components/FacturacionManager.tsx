@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Factura, Patient, Company, Servicio, NotificationLog, CasoLegal } from '../data/mockData';
-import { Receipt, XCircle, FileMinus, FilePlus, AlertCircle, RefreshCw, Eye, Search, FileText, Clock, RotateCcw, Send, Loader2, Ticket } from 'lucide-react';
+import { Receipt, XCircle, FileMinus, FilePlus, AlertCircle, RefreshCw, Eye, Search, FileText, Clock, RotateCcw, Send, Loader2, Ticket, FileSpreadsheet } from 'lucide-react';
 import { PageHeader } from './ui/PageHeader';
 import { StatCard } from './ui/StatCard';
 import { Card } from './ui/Card';
@@ -9,6 +9,8 @@ import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { EmptyState } from './ui/EmptyState';
+import { CollapsibleSection } from './ui/CollapsibleSection';
+import ReporteIvaPanel from './ReporteIvaPanel';
 import FacturaDetailView from './FacturaDetailView';
 import FacturacionDirectaModal, { type DatosClienteRapido } from './FacturacionDirectaModal';
 import type { PayloadCrearFactura } from './FacturarModal';
@@ -25,6 +27,7 @@ interface FacturacionManagerProps {
   servicios: Servicio[];
   puedeAnular: boolean; // Administrador: anular y Notas de Crédito (el servidor también lo exige)
   soloLectura?: boolean; // Contador: solo ver, imprimir y reenviar por correo (sin anular, notas ni verificar)
+  puedeVerReporteIva?: boolean; // Administrador, Contador y administrador SaaS (el servidor lo vuelve a exigir)
   onAnularFactura: (idFactura: number, motivo: string) => Promise<{ factura: Factura; notaCredito: Factura | null }>;
   onEmitirNotaCredito: (idFactura: number, payload: { motivo: string; lineas: Array<{ idServicio: number; cantidad: number }> }) => Promise<Factura>;
   onEmitirNotaDebito: (idFactura: number, payload: { motivo: string; lineas: Array<{ idServicio: number; cantidad: number }>; medioPago?: string }) => Promise<Factura>;
@@ -119,8 +122,9 @@ function explicacionAnulacion(f: Factura, acreditado: Record<number, number>): s
 // Es solo de la pantalla (la cola real corre en el servidor con su intervalo de parametros_sistema).
 const REFRESCO_PANTALLA_MS = 30_000;
 
-export default function FacturacionManager({ facturas, patients, company, servicios, puedeAnular, soloLectura = false, onAnularFactura, onEmitirNotaCredito, onEmitirNotaDebito, onVerificarEstadoFactura, onReenviarCorreo, onReintentarClaveNueva, onReintentarEnvio, onRecargar, onCrearFactura, onCrearCliente, casos }: FacturacionManagerProps) {
+export default function FacturacionManager({ facturas, patients, company, servicios, puedeAnular, soloLectura = false, puedeVerReporteIva = false, onAnularFactura, onEmitirNotaCredito, onEmitirNotaDebito, onVerificarEstadoFactura, onReenviarCorreo, onReintentarClaveNueva, onReintentarEnvio, onRecargar, onCrearFactura, onCrearCliente, casos }: FacturacionManagerProps) {
   const { catalogos } = useCatalogosHacienda();
+  const [reporteIvaAbierto, setReporteIvaAbierto] = useState(false);
   const [facturandoDirecto, setFacturandoDirecto] = useState(false);
   const persona = terminoPersona(company.perfilCompania);
   const [reintentandoId, setReintentandoId] = useState<number | null>(null);
@@ -305,6 +309,20 @@ export default function FacturacionManager({ facturas, patients, company, servic
           etiquetaPersona={persona.singular}
           casos={casos}
         />
+      )}
+
+      {puedeVerReporteIva && (
+        <CollapsibleSection
+          id="facturacion-reporte-iva"
+          className="mb-5"
+          title="Reporte de IVA por período"
+          description="Ventas emitidas, con filtros y exportación a Excel"
+          icon={<FileSpreadsheet />}
+          open={reporteIvaAbierto}
+          onOpenChange={setReporteIvaAbierto}
+        >
+          <ReporteIvaPanel tipo="ventas" />
+        </CollapsibleSection>
       )}
 
       {/* minmax(0,1fr) + montos que pueden bajar de línea: sin scroll horizontal a 360px */}

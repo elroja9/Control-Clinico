@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CategoriaActivo, CuentaPagar, Proveedor, Servicio } from '../data/mockData';
-import { Landmark, Plus, AlertCircle, DollarSign, Trash2, Upload, Search } from 'lucide-react';
+import { Landmark, Plus, AlertCircle, DollarSign, Trash2, Upload, Search, FileSpreadsheet } from 'lucide-react';
 import { notify } from './ui/Feedback';
 import { fechaCR } from '../utils/fechaCR';
 import { colones, fechaCorta, plazoVencimiento, useCatalogosHacienda } from '../utils/facturacion';
@@ -22,6 +22,8 @@ import { IconButton } from './ui/IconButton';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { EmptyState } from './ui/EmptyState';
+import { CollapsibleSection } from './ui/CollapsibleSection';
+import ReporteIvaPanel from './ReporteIvaPanel';
 
 // El resultado de importar vive junto al modal de importación; se reexporta para quien ya lo importaba de aquí.
 export type { ImportarXmlResultado };
@@ -69,6 +71,7 @@ interface CxPManagerProps {
   /** Avisa que el filtro inicial ya se aplicó, para que no vuelva a aplicarse en la próxima visita. */
   onFiltroProveedorConsumido?: () => void;
   soloLectura?: boolean; // sin permiso de modificar (Contador u otros roles): solo consulta
+  puedeVerReporteIva?: boolean; // Administrador, Contador y administrador SaaS (el servidor lo vuelve a exigir)
 }
 
 // Con la fecha de hoy en Costa Rica: con la fecha UTC, después de las 6 p.m. una cuenta que vence
@@ -121,8 +124,9 @@ const etiquetaMes = (mes: string) => {
   return `${NOMBRES_MES[m - 1] ?? mes} ${a}`;
 };
 
-export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDefecto, onCrearCxp, onClasificarCxp, onRegistrarPago, onImportarXml, onAnularCxp, onAnularPago, idProveedorFiltro = null, onFiltroProveedorConsumido, soloLectura = false }: CxPManagerProps) {
+export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDefecto, onCrearCxp, onClasificarCxp, onRegistrarPago, onImportarXml, onAnularCxp, onAnularPago, idProveedorFiltro = null, onFiltroProveedorConsumido, soloLectura = false, puedeVerReporteIva = false }: CxPManagerProps) {
   const { catalogos } = useCatalogosHacienda();
+  const [reporteIvaAbierto, setReporteIvaAbierto] = useState(false);
   // Categorías de activos depreciables (tabla activos_categorias) para clasificar bienes de capital.
   const [categorias, setCategorias] = useState<CategoriaActivo[]>([]);
   useEffect(() => {
@@ -528,6 +532,20 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
         <StatCard label="De eso, vencido" value={colones(totalVencido)} icon={<AlertCircle />} className={totalVencido > 0 ? 'bg-danger-soft border-danger/25' : undefined} />
         <StatCard label="Pagado (abonos)" value={colones(totalPagado)} icon={<DollarSign />} className="bg-success-soft border-success/25" />
       </div>
+
+      {puedeVerReporteIva && (
+        <CollapsibleSection
+          id="cxp-reporte-iva"
+          className="mb-4"
+          title="Reporte de IVA por período"
+          description="Compras del XML de cada proveedor, con filtros y exportación a Excel"
+          icon={<FileSpreadsheet />}
+          open={reporteIvaAbierto}
+          onOpenChange={setReporteIvaAbierto}
+        >
+          <ReporteIvaPanel tipo="compras" />
+        </CollapsibleSection>
+      )}
 
       {xmlError && (
         <div role="alert" className="p-3 mb-4 rounded-control bg-danger-soft border border-danger/20 text-danger text-xs flex items-center gap-2">

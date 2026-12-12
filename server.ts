@@ -20,6 +20,10 @@ import {
 } from "./server/auth";
 import { idCompaniaPlataforma, establecerIdCompaniaPlataforma, idPlataformaDesdeParametros, esCompaniaPlataforma, CLAVE_ID_COMPANIA_PLATAFORMA, MENSAJE_PLATAFORMA_SIN_COMPROBANTES } from "./server/companiaPlataforma";
 import { crearCacheUsuarios, decidirAccesoContador, sesionDesdeUsuario, type UsuarioVigente } from "./server/accesoContador";
+import { modulosEfectivos, requiereFiltroModulos, decidirAccesoModulo, type UsuarioVigenteConModulos } from "./server/permisosModulos";
+import { registrarRutasRoles, cargarModulosDeUsuario, resolverRolDeUsuario, interpretarIdRol, decidirRolUsuario } from "./server/rolesRutas";
+import { decidirUltimoAdministrador, bloquearAdministradoresActivos, otrosAdministradores } from "./server/ultimoAdministrador";
+import type { ModuloId } from "./src/utils/rolesModulos";
 import { rutaPermitidaConCambioPendiente } from "./server/cambioObligatorio";
 import { decidirCambioEstado, type DecisionCambioEstado } from "./server/estadoUsuario";
 import { politicaDesdeParametros, validarNuevaContrasena, crearLimiteIntentos, generarContrasenaTemporal } from "./server/contrasena";
@@ -88,6 +92,9 @@ import { generarTokenGestion, hashTokenGestion, enlaceGestionRelativo, enlaceGes
 import { configReservaDe, errorConfigReserva, valorConfigReserva, type ConfigReserva } from "./src/utils/reservaConfig";
 import { validarParametrosRenta } from "./server/impuestoRenta";
 import { construirReporteD104, construirReporteD101 } from "./server/reportesFiscales";
+import { avisoComprobantesDescartados, filasCompraDesdeDetalle,filtrarFilasCompra, filasVentaDesde, filtrarFilasVenta, resumenPorTarifa, totalesReporte, validarFiltrosCompras, validarFiltrosVentas, hojasExcelCompras, hojasExcelVentas, normalizarTexto, soloDigitosDeBusqueda, type FacturaVentaDato } from "./server/reportesIva";
+import { generarXlsx } from "./server/xlsx";
+import { RUTAS_REPORTE_IVA, type ReporteIvaCompras, type ReporteIvaVentas, type GastoSinXml } from "./src/utils/reportesIva";
 import { calcularBienesCapital, validarClasificacionBienCapital } from "./server/depreciacion";
 import type { ParametrosRenta } from "./server/impuestoRenta";
 import { recolectarComprobantes, verificarConexionImap, listarCarpetas, carpetasDe, MAX_XML_BYTES } from "./server/correoProveedores";
@@ -1811,19 +1818,37 @@ async function startServer() {
   // caché de 60 s por userId (se invalida al guardar el usuario en POST /api/users).
   const cacheUsuariosVigentes = crearCacheUsuarios(60_000);
 
-  async function cargarUsuarioVigente(id: number): Promise<UsuarioVigente | null> {
-    const enCache = cacheUsuariosVigentes.get(id);
+  // Módulos efectivos de un usuario (rol de la empresa ∩ rol base), siempre como lista: es lo que viaja en el login y en
+  // GET /api/me. Sin base de datos no hay roles propios: rigen los módulos por omisión del rol base.
+  // Si falla la consulta (distinto de "tablas sin migrar") el error se propaga: nunca se asume "sin restricción".
+  async function modulosEfectivosDeUsuario(u: { rol: string; idCompania: number; idRol?: unknown }): Promise<ModuloId[]> {
+    if (!(dbConnected && pool)) return modulosEfectivos(u.rol, null);
+    const idRol = u.idRol == null ? null : Number(u.idRol);
+    const guardados = await cargarModulosDeUsuario(pool, { idCompania: Number(u.idCompania), rol: u.rol, idRol });
+    return modulosEfectivos(u.rol, guardados);
+  }
+
+  async function cargarUsuarioVigente(id: number): Promise<UsuarioVigenteConModulos | null> {
+    const enCache = cacheUsuariosVigentes.get(id) as UsuarioVigenteConModulos | null | undefined;
     if (enCache !== undefined) return enCache;
-    let vigente: UsuarioVigente | null = null;
+    let vigente: UsuarioVigenteConModulos | null = null;
     if (dbConnected && pool) {
       // SELECT * a propósito: si la columna debeCambiarContrasena aún no existe (SQL sin aplicar),
       // la sesión no se cae con 503 y el valor se toma como false.
       const [rows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ?", [id]);
       const r = (rows as any[])[0];
-      if (r) vigente = { id: r.id_usuario, rol: r.rol, idCompania: r.idCompania, activo: !!r.activo, sesionVersion: Number(r.sesionVersion) || 0, debeCambiarContrasena: !!Number(r.debeCambiarContrasena ?? 0) };
+      if (r) {
+        const idRol = r.idRol == null ? null : Number(r.idRol);
+        vigente = { id: r.id_usuario, rol: r.rol, idCompania: r.idCompania, activo: !!r.activo, sesionVersion: Number(r.sesionVersion) || 0, debeCambiarContrasena: !!Number(r.debeCambiarContrasena ?? 0), idRol, modulos: null };
+        // null = sin restricción (Administrador, o conserva todos los módulos de su rol base): la capa se omite.
+        if (vigente.activo) {
+          const efectivos = await modulosEfectivosDeUsuario({ rol: r.rol, idCompania: r.idCompania, idRol });
+          vigente.modulos = requiereFiltroModulos(r.rol, efectivos) ? efectivos : null;
+        }
+      }
     } else {
       const u = localUsers.find(x => x.id === id);
-      if (u) vigente = { id: u.id, rol: u.rol as UsuarioVigente["rol"], idCompania: u.idCompania, activo: u.activo !== false, sesionVersion: Number((u as any).sesionVersion) || 0, debeCambiarContrasena: !!Number((u as any).debeCambiarContrasena ?? 0) };
+      if (u) vigente = { id: u.id, rol: u.rol as UsuarioVigente["rol"], idCompania: u.idCompania, activo: u.activo !== false, sesionVersion: Number((u as any).sesionVersion) || 0, debeCambiarContrasena: !!Number((u as any).debeCambiarContrasena ?? 0), idRol: null, modulos: null };
     }
     cacheUsuariosVigentes.set(id, vigente);
     return vigente;
@@ -1850,6 +1875,8 @@ async function startServer() {
         return next();
       }
       (req as any).session = sesion as SessionPayload;
+      // Módulos a los que entra el usuario (null = sin restricción); los aplica el filtro por módulo de más abajo.
+      (req as any).modulosSesion = vigente?.modulos ?? null;
       // Contraseña temporal pendiente de cambio: solo la lista blanca (cambiar la clave, salir, etc.).
       if (vigente?.debeCambiarContrasena && !rutaPermitidaConCambioPendiente(req.method, req.baseUrl + req.path)) {
         return res.status(403).json({
@@ -1925,6 +1952,23 @@ async function startServer() {
     }
     next();
   });
+
+  // --- Acceso por módulo (roles de la empresa) ---
+  // Capa EXTRA que solo restringe: cada regla por rol de arriba y de los handlers sigue decidiendo qué se puede
+  // hacer dentro de un módulo. Aquí solo se niega entrar a módulos que el rol de la empresa no incluye. Se omite
+  // (modulosSesion = null) para el Administrador, el SaaS admin y quien conserva todos los módulos de su rol base.
+  // Toda ruta /api debe estar en server/permisosModulos.ts; una que falte se NIEGA a un usuario restringido.
+  app.use((req, res, next) => {
+    const session = getSession(req);
+    const modulos = (req as any).modulosSesion as ModuloId[] | null | undefined;
+    if (!session || !modulos || session.rol === "Administrador" || isSaasAdmin(session)) return next();
+    const decision = decidirAccesoModulo(req.method, req.path, modulos);
+    if (decision === "invalida") return res.status(400).json({ error: "Ruta no válida." });
+    if (decision === "prohibido") {
+      return res.status(403).json({ error: "Su rol no tiene acceso a esta sección.", codigo: "MODULO_NO_PERMITIDO" });
+    }
+    next();
+  });
   function sessionOf(req: express.Request): SessionPayload {
     return (req as any).session as SessionPayload;
   }
@@ -1946,6 +1990,8 @@ async function startServer() {
     const { contrasena, calendarioToken, ...safeUser } = u;
     // TINYINT en MySQL: el navegador recibe siempre un booleano (false si la columna no existe).
     safeUser.debeCambiarContrasena = !!Number(safeUser.debeCambiarContrasena ?? 0);
+    // Rol propio de la empresa (null = el rol base tal cual; también si la columna aún no existe).
+    safeUser.idRol = safeUser.idRol == null ? null : Number(safeUser.idRol);
     return safeUser;
   }
 
@@ -2014,7 +2060,7 @@ async function startServer() {
       const token = createSessionToken({ userId: user.id, idCompania: user.idCompania, rol: user.rol, sv: Number(user.sesionVersion) || 0 });
       res.setHeader("Set-Cookie", serializeSessionCookie(token, SESSION_MAX_AGE_SECONDS));
 
-      res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(user) });
+      res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(user), modulos: await modulosEfectivosDeUsuario(user) });
     } catch (err: any) {
       res.status(500).json({ error: mensajeErrorPublico(err) });
     }
@@ -2410,7 +2456,11 @@ async function startServer() {
     if (!user || usuarioInactivo(user)) return res.status(401).json({ error: "No autenticado." });
     const company = await fetchCompanyById(session.idCompania);
 
-    res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(session) });
+    try {
+      res.json({ user: sanitizeUser(user), company, ...banderasPlataforma(session), modulos: await modulosEfectivosDeUsuario(user) });
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
   });
 
   // --- Parámetros del sistema (tabla parametros_sistema; caché de 60 s) ---
@@ -3224,6 +3274,9 @@ async function startServer() {
   // Programa de fidelidad (tarjeta de sellos). Comparte el limitador del calendario público (declarado más abajo;
   // se invoca solo al atender peticiones, cuando ya está inicializado).
   registrarRutasFidelidad(app, { pool: () => pool, requireAuth, excedeLimite: clave => excedeLimiteCalendario(clave) });
+  // Roles por empresa con acceso por módulo (solo Administrador). Al cambiar un rol se descarta la caché de sesión
+  // vigente de sus usuarios para que el cambio rija de inmediato (no a los 60 s).
+  registrarRutasRoles(app, { pool: () => pool, requireAuth, invalidarUsuario: id => cacheUsuariosVigentes.invalidate(id) });
 
   app.get("/api/companies/:id/pagos", requireAuth, requireSaasAdmin, async (req, res) => {
     try {
@@ -3379,7 +3432,9 @@ async function startServer() {
 
       // El rol solo se toma del body al crear o cuando edita un administrador; en la auto-edición
       // de un no administrador se ignora (más abajo), pero cuando se usa debe ser un rol válido.
-      if ((!u.id || esAdminDeEmpresa) && !ROLES_USUARIO.includes(u.rol)) {
+      // Con idRol (rol propio de la empresa) el rol base sale de ese rol y `rol` del body se ignora.
+      const idRolPedido = esAdminDeEmpresa ? interpretarIdRol(u.idRol) : interpretarIdRol(undefined);
+      if ((!u.id || esAdminDeEmpresa) && !(esAdminDeEmpresa && idRolPedido.tipo === "rol") && !ROLES_USUARIO.includes(u.rol)) {
         return res.status(400).json({ error: "Rol no válido." });
       }
       // Un no administrador nunca crea usuarios ni cae al INSERT con un id suyo: evita escalar
@@ -3453,66 +3508,133 @@ async function startServer() {
         especialidadUsuario = solicitada;
       }
       const usuarioConEspecialidad = await columnaExiste("usuarios", "especialidad");
+      // Roles propios (migración 2026-12-12-roles-modulos): sin la columna o sin base de datos solo existe el rol base.
+      const usuarioConIdRol = await columnaExiste("usuarios", "idRol");
+      if (idRolPedido.tipo === "rol" && !(dbConnected && pool && usuarioConIdRol)) {
+        return res.status(503).json({ error: "Los roles propios requieren la base de datos con la migración de roles aplicada." });
+      }
+      const rolSolicitado: string | undefined = typeof u.rol === "string" ? u.rol : undefined;
 
       if (dbConnected && pool) {
-        if (u.id) {
-          // Scoped by idCompania too: un id que no es de esta empresa nunca sobrescribe a un usuario ajeno
-          // ni se convierte en INSERT (el alta manda id 0).
-          const [exists] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [u.id, idCompania]);
-          const existingRow = (exists as any[])[0];
-          if (!existingRow && !esAdminDeEmpresa) {
-            // Auto-edición de un no administrador sin fila vigente: nunca se convierte en INSERT.
-            return res.status(403).json({ error: "No autorizado." });
-          }
-          if (!existingRow) return res.status(404).json({ error: "Usuario no encontrado." });
-          if (existingRow) {
-            // Un no administrador (auto-edición desde Mi perfil) conserva lo que ya tiene en la
-            // base para rol, empresa, estado y usuario de acceso; el body no puede cambiarlos.
-            const rolFinal = esAdminDeEmpresa ? u.rol : existingRow.rol;
-            const activoFinal = esAdminDeEmpresa ? (u.activo ? 1 : 0) : (existingRow.activo ? 1 : 0);
-            const usuarioFinal = esAdminDeEmpresa ? u.usuario : existingRow.usuario;
-            const idCompaniaFinal = esAdminDeEmpresa ? idCompania : existingRow.idCompania;
-            // Un `contrasena` vacío significa "no está cambiando la contraseña" (el cliente ya
-            // no recibe hashes de contraseña en ninguna respuesta, así que un guardado que solo
-            // cambia p.ej. `activo` llega sin este campo) — se conserva el hash existente en ese
-            // caso en vez de sobreescribirlo con un valor vacío.
-            const contrasenaFinal = u.contrasena && String(u.contrasena).trim()
-              ? hashPassword(String(u.contrasena).trim())
-              : existingRow.contrasena;
-            const especialidadFinal: string | null = rolFinal === "Contador"
-              ? null
-              : (especialidadUsuario !== undefined ? especialidadUsuario : normalizarEspecialidad(existingRow.especialidad));
-            const trasladoDefectoEdicion = (await configReservaDeCompania(idCompaniaFinal)).maxTiempoTrasladoDefectoMin;
-            await pool.query(
-              `UPDATE usuarios SET idCompania = ?, nombre = ?, usuario = ?, correo = ?, contrasena = ?, rol = ?, activo = ?, ubicacionDireccion = ?, ubicacionLat = ?, ubicacionLng = ?, maxTiempoTrasladoMinutos = ?, sesionVersion = sesionVersion + ?${usuarioConEspecialidad ? ", especialidad = ?" : ""} WHERE id_usuario = ?`,
-              [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoEdicion, cambiaContrasenaAjena ? 1 : 0, ...(usuarioConEspecialidad ? [especialidadFinal] : []), u.id]
+        // Todo en una transacción: el rol propio se valida con un bloqueo compartido de su fila (DELETE /api/roles/:id
+        // la bloquea, así no se borra entre la validación y la escritura) y los administradores activos se bloquean
+        // para que dos cambios simultáneos no dejen la empresa sin ninguno.
+        const conn = await pool.getConnection();
+        let respuesta: { status: number; body: any } = { status: 500, body: { error: "No se pudo guardar el usuario." } };
+        try {
+          await conn.beginTransaction();
+          respuesta = await (async (): Promise<{ status: number; body: any }> => {
+            if (u.id) {
+              // Primero los administradores activos (siempre en el mismo orden) y luego al usuario: sin ciclos de bloqueo.
+              const idsAdmins = esAdminDeEmpresa ? await bloquearAdministradoresActivos(conn, idCompania) : [];
+              // Scoped by idCompania too: un id que no es de esta empresa nunca sobrescribe a un usuario ajeno
+              // ni se convierte en INSERT (el alta manda id 0).
+              const [exists] = await conn.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [u.id, idCompania]);
+              const existingRow = (exists as any[])[0];
+              if (!existingRow && !esAdminDeEmpresa) {
+                // Auto-edición de un no administrador sin fila vigente: nunca se convierte en INSERT.
+                return { status: 403, body: { error: "No autorizado." } };
+              }
+              if (!existingRow) return { status: 404, body: { error: "Usuario no encontrado." } };
+              // Un no administrador (auto-edición desde Mi perfil) conserva lo que ya tiene en la
+              // base para rol, empresa, estado y usuario de acceso; el body no puede cambiarlos.
+              const idCompaniaFinal = esAdminDeEmpresa ? idCompania : existingRow.idCompania;
+              const rolResuelto = esAdminDeEmpresa && idRolPedido.tipo === "rol"
+                ? await resolverRolDeUsuario(conn, Number(idCompaniaFinal), idRolPedido.id, true)
+                : null;
+              // Rol base e idRol finales: solo un administrador los cambia; sin idRol en el body se conserva el actual
+              // (salvo que el rol base cambie, entonces ya no corresponde y pasa a NULL).
+              const decisionRol = decidirRolUsuario({
+                esAdmin: esAdminDeEmpresa,
+                existente: { rol: existingRow.rol, idRol: existingRow.idRol == null ? null : Number(existingRow.idRol), idCompania: Number(existingRow.idCompania) },
+                idCompaniaFinal: Number(idCompaniaFinal),
+                rolSolicitado, idRol: idRolPedido, rolResuelto
+              });
+              if (decisionRol.ok === false) return { status: 400, body: { error: decisionRol.error } };
+              const rolFinal = decisionRol.rol;
+              const activoFinal = esAdminDeEmpresa ? (u.activo ? 1 : 0) : (existingRow.activo ? 1 : 0);
+              const usuarioFinal = esAdminDeEmpresa ? u.usuario : existingRow.usuario;
+              // Una empresa nunca se queda sin Administrador activo (quitar el rol o desactivar al último).
+              const ultimo = decidirUltimoAdministrador({
+                existente: { rol: existingRow.rol, activo: !usuarioInactivo(existingRow), idCompania: Number(existingRow.idCompania) },
+                nuevo: { rol: rolFinal, activo: !!activoFinal, idCompania: Number(idCompaniaFinal) },
+                otrosAdministradoresActivos: otrosAdministradores(idsAdmins, Number(existingRow.id_usuario))
+              });
+              if (!ultimo.permitido) return { status: 400, body: { error: ultimo.error } };
+              // Un `contrasena` vacío significa "no está cambiando la contraseña" (el cliente ya
+              // no recibe hashes de contraseña en ninguna respuesta, así que un guardado que solo
+              // cambia p.ej. `activo` llega sin este campo) — se conserva el hash existente en ese
+              // caso en vez de sobreescribirlo con un valor vacío.
+              const contrasenaFinal = u.contrasena && String(u.contrasena).trim()
+                ? hashPassword(String(u.contrasena).trim())
+                : existingRow.contrasena;
+              const especialidadFinal: string | null = rolFinal === "Contador"
+                ? null
+                : (especialidadUsuario !== undefined ? especialidadUsuario : normalizarEspecialidad(existingRow.especialidad));
+              const trasladoDefectoEdicion = (await configReservaDeCompania(idCompaniaFinal)).maxTiempoTrasladoDefectoMin;
+              await conn.query(
+                `UPDATE usuarios SET idCompania = ?, nombre = ?, usuario = ?, correo = ?, contrasena = ?, rol = ?, activo = ?, ubicacionDireccion = ?, ubicacionLat = ?, ubicacionLng = ?, maxTiempoTrasladoMinutos = ?, sesionVersion = sesionVersion + ?${usuarioConEspecialidad ? ", especialidad = ?" : ""}${usuarioConIdRol ? ", idRol = ?" : ""} WHERE id_usuario = ?`,
+                [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoEdicion, cambiaContrasenaAjena ? 1 : 0, ...(usuarioConEspecialidad ? [especialidadFinal] : []), ...(usuarioConIdRol ? [decisionRol.idRol] : []), u.id]
+              );
+              const { contrasena, ...safeUser } = u;
+              return { status: 200, body: { ...safeUser, idCompania: idCompaniaFinal, rol: rolFinal, idRol: usuarioConIdRol ? decisionRol.idRol : null, activo: !!activoFinal, usuario: usuarioFinal, especialidad: especialidadFinal } };
+            }
+            // Alta. Quien la hace es un administrador o el registro público de la primera empresa (siempre rol base).
+            const rolResueltoAlta = idRolPedido.tipo === "rol"
+              ? await resolverRolDeUsuario(conn, idCompania, idRolPedido.id, true)
+              : null;
+            const decisionAlta = decidirRolUsuario({
+              esAdmin: true, existente: null, idCompaniaFinal: idCompania, rolSolicitado, idRol: idRolPedido, rolResuelto: rolResueltoAlta
+            });
+            if (decisionAlta.ok === false) return { status: 400, body: { error: decisionAlta.error } };
+            const contrasenaNueva = hashPassword(String(u.contrasena || "").trim());
+            const especialidadNueva: string | null = decisionAlta.rol === "Contador" ? null : (especialidadUsuario ?? null);
+            const trasladoDefectoAlta = (await configReservaDeCompania(parseInt(u.idCompania))).maxTiempoTrasladoDefectoMin;
+            const [result] = await conn.query(
+              `INSERT INTO usuarios (idCompania, nombre, usuario, correo, contrasena, rol, activo, ubicacionDireccion, ubicacionLat, ubicacionLng, maxTiempoTrasladoMinutos${usuarioConEspecialidad ? ", especialidad" : ""}${usuarioConIdRol ? ", idRol" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${usuarioConEspecialidad ? ", ?" : ""}${usuarioConIdRol ? ", ?" : ""})`,
+              [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, decisionAlta.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoAlta, ...(usuarioConEspecialidad ? [especialidadNueva] : []), ...(usuarioConIdRol ? [decisionAlta.idRol] : [])]
             );
+            u.id = (result as any).insertId;
+            u.rol = decisionAlta.rol;
+            u.idRol = usuarioConIdRol ? decisionAlta.idRol : null;
+            u.especialidad = especialidadNueva;
+            u.activo = u.activo === false ? false : true;
             const { contrasena, ...safeUser } = u;
-            return res.json({ ...safeUser, idCompania: idCompaniaFinal, rol: rolFinal, activo: !!activoFinal, usuario: usuarioFinal, especialidad: especialidadFinal });
-          }
+            return { status: 200, body: safeUser };
+          })();
+          if (respuesta.status < 400) await conn.commit();
+          else await conn.rollback();
+        } catch (errTransaccion) {
+          await conn.rollback().catch(() => {});
+          throw errTransaccion;
+        } finally {
+          conn.release();
         }
-        const contrasenaNueva = hashPassword(String(u.contrasena || "").trim());
-        const especialidadNueva: string | null = u.rol === "Contador" ? null : (especialidadUsuario ?? null);
-        const trasladoDefectoAlta = (await configReservaDeCompania(parseInt(u.idCompania))).maxTiempoTrasladoDefectoMin;
-        const [result] = await pool.query(
-          `INSERT INTO usuarios (idCompania, nombre, usuario, correo, contrasena, rol, activo, ubicacionDireccion, ubicacionLat, ubicacionLng, maxTiempoTrasladoMinutos${usuarioConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${usuarioConEspecialidad ? ", ?" : ""})`,
-          [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, u.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoAlta, ...(usuarioConEspecialidad ? [especialidadNueva] : [])]
-        );
-        u.id = (result as any).insertId;
-        u.especialidad = especialidadNueva;
-        u.activo = u.activo === false ? false : true;
-        const { contrasena, ...safeUser } = u;
-        res.json(safeUser);
+        res.status(respuesta.status).json(respuesta.body);
       } else {
         if (u.id) {
           const existing = localUsers.find(item => item.id === u.id && item.idCompania === idCompania);
           if (!existing) {
             return res.status(403).json({ error: "No autorizado." });
           }
+          // Sin base de datos no hay roles propios (idRol siempre null); sí rige no dejar la empresa sin Administrador activo.
+          const decisionRolLocal = decidirRolUsuario({
+            esAdmin: esAdminDeEmpresa, existente: { rol: existing.rol, idRol: null, idCompania: existing.idCompania },
+            idCompaniaFinal: idCompania, rolSolicitado, idRol: idRolPedido, rolResuelto: null
+          });
+          if (decisionRolLocal.ok === false) return res.status(400).json({ error: decisionRolLocal.error });
+          const ultimoLocal = decidirUltimoAdministrador({
+            existente: { rol: existing.rol, activo: !usuarioInactivo(existing), idCompania: existing.idCompania },
+            nuevo: { rol: decisionRolLocal.rol, activo: esAdminDeEmpresa ? !!u.activo : !usuarioInactivo(existing), idCompania: idCompania },
+            otrosAdministradoresActivos: localUsers.filter(x => x.idCompania === idCompania && x.rol === "Administrador" && !usuarioInactivo(x) && x.id !== existing.id).length
+          });
+          if (!ultimoLocal.permitido) return res.status(400).json({ error: ultimoLocal.error });
           const merged = {
             ...u,
             // Misma regla que en MySQL: un no administrador no cambia rol, empresa, estado ni usuario.
             ...(esAdminDeEmpresa ? {} : { rol: existing.rol, idCompania: existing.idCompania, activo: existing.activo, usuario: existing.usuario }),
+            rol: decisionRolLocal.rol,
+            idRol: null,
             // Estos dos los fija solo el servidor: se conservan los de `existing`, nunca los del body.
             debeCambiarContrasena: (existing as any).debeCambiarContrasena,
             sesionVersion: (existing as any).sesionVersion,
@@ -3524,6 +3646,7 @@ async function startServer() {
           return res.json(safeUser);
         } else {
           u.id = Math.max(0, ...localUsers.map(item => item.id)) + 1;
+          u.idRol = null;
           u.especialidad = u.rol === "Contador" ? null : (especialidadUsuario ?? null);
           u.activo = u.activo === false ? false : true;
           u.contrasena = hashPassword(String(u.contrasena || "").trim());
@@ -7360,6 +7483,7 @@ async function startServer() {
         condicionesVenta: de("CONDICION_VENTA"),
         mediosPago: de("MEDIO_PAGO"),
         codigosDescuento: de("CODIGO_DESCUENTO"),
+        tarifasIva: de("CODIGO_TARIFA_IVA"),
         // Unidades de medida; esServicio distingue las de servicio (hacienda_unidades_servicio) de las de bienes.
         unidadesMedida: catalogo.filter(e => e.tipo === "UNIDAD_MEDIDA").map(e => ({ codigo: e.codigo, descripcion: e.descripcion, esServicio: p.unidadesServicio.includes(e.codigo) })),
         unidadMedidaServicio: p.unidadServicio,
@@ -10248,6 +10372,36 @@ async function startServer() {
         );
       };
 
+      // XML cargado a mano (no viene de la bandeja): se guarda para el reporte de IVA, en la MISMA
+      // transacción que la importación. Si esa clave ya existe y sigue PENDIENTE (otro camino la registró)
+      // pasa a IMPORTADA con la cuenta; si ya estaba procesada no se toca. Sin la columna `origen`
+      // (docs/sql/2026-12-12-reportes-iva.sql sin aplicar) se omite: la importación sigue igual.
+      const guardarXmlManual = async (connection: any, idCuentaPagar: number): Promise<void> => {
+        if (idFacturaCorreo != null || !claveComprobante || !/^\d{50}$/.test(claveComprobante)) return;
+        const ahora = new Date().toISOString();
+        const nombreArchivo = typeof req.body.nombreArchivo === "string" ? req.body.nombreArchivo.trim().slice(0, 255) : "";
+        try {
+          // El orden de las asignaciones importa: estado va al final porque las anteriores lo leen.
+          await connection.query(
+            `INSERT INTO facturas_proveedor_correo
+               (idCompania, tipoDocumento, clave, numeroConsecutivo, fechaEmision, emisorNombre, emisorIdentificacion, montoTotal,
+                moneda, tipoCambio, remitente, asunto, fechaCorreo, nombreArchivo, xml, estado, idCuentaPagar, procesadoEn, creadoEn, origen)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, 'IMPORTADA', ?, ?, ?, 'MANUAL')
+             ON DUPLICATE KEY UPDATE
+               idCuentaPagar = IF(estado IN ('PENDIENTE', 'DESCARTADA'), VALUES(idCuentaPagar), idCuentaPagar),
+               procesadoEn = IF(estado IN ('PENDIENTE', 'DESCARTADA'), VALUES(procesadoEn), procesadoEn),
+               motivoDescarte = IF(estado IN ('PENDIENTE', 'DESCARTADA'), NULL, motivoDescarte),
+               estado = IF(estado IN ('PENDIENTE', 'DESCARTADA'), 'IMPORTADA', estado)`,
+            [idCompania, parsed.tipoComprobante, claveComprobante, (parsed.numeroFacturaProv || "").slice(0, 100), String(parsed.fechaEmision || "").slice(0, 50),
+              (parsed.proveedor.nombre || "Proveedor sin nombre").slice(0, 150), String(parsed.proveedor.identificacion || "").slice(0, 30), parsed.montoTotal,
+              String(parsed.moneda || "CRC").slice(0, 3), parsed.tipoCambio, ahora, nombreArchivo, xmlTexto, idCuentaPagar, ahora, ahora]
+          );
+        } catch (err: any) {
+          if (err?.code !== "ER_BAD_FIELD_ERROR") throw err;
+          console.warn("[CxP] No se guardó el XML importado: falta facturas_proveedor_correo.origen (aplique docs/sql/2026-12-12-reportes-iva.sql).");
+        }
+      };
+
       // --- Nota de crédito del proveedor: rebaja una cuenta por pagar ya registrada ---
       if (esNotaCredito) {
         if (!claveComprobante) return res.status(400).json({ error: "La nota de crédito no trae una clave válida de 50 dígitos." });
@@ -10280,6 +10434,7 @@ async function startServer() {
               idCompania, idFacturaCorreo, parsed.proveedor.identificacion, numeroReferencia, consecutivoOriginal, claveComprobante,
               numeroFacturaProveedor, fechaRegistro, montoNota, sumaIvaLineas, confirmaPeriodoCerrado ? 1 : 0, usuarioNc
             ]));
+            await guardarXmlManual(connection, r.idCuentaPagar);
             await connection.commit();
             idCuentaNc = r.idCuentaPagar;
             if (r.periodoCerradoTipo) avisos.push(mensajeDePeriodoCerrado(r.periodoCerradoTipo, r.periodoCerradoPeriodo));
@@ -10467,6 +10622,7 @@ async function startServer() {
             );
           }
           await marcarFacturaCorreoImportada(connection, idCuentaPagar);
+          await guardarXmlManual(connection, idCuentaPagar);
           await connection.commit();
 
           cxpCreada = (await fetchCuentaPagarCompleta(idCompania, idCuentaPagar))!;
@@ -10683,6 +10839,227 @@ async function startServer() {
       res.json(construirReporteD104(periodo, datos.company, datos.facturasMes, datos.notasCreditoMes, datos.notasDebitoMes, datos.creditoFiscal, datos.yaCerrado, datos.fechaCierre, datos.catalogoTarifas));
     } catch (err: any) {
       res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // --- Reportes de IVA por período (compras desde el XML guardado y ventas desde lo emitido) ---
+  // Solo Administrador, Contador o administrador SaaS; siempre acotado a la empresa de la sesión.
+  function exigirLectorReportesIva(req: express.Request, res: express.Response): boolean {
+    const session = sessionOf(req);
+    if (session.rol !== "Administrador" && session.rol !== "Contador" && !isSaasAdmin(session)) {
+      res.status(403).json({ error: "Solo un Administrador o un Contador puede consultar los reportes de IVA." });
+      return false;
+    }
+    if (!dbConnected || !pool) {
+      res.status(503).json({ error: "Los reportes de IVA necesitan la base de datos conectada." });
+      return false;
+    }
+    return true;
+  }
+
+  const descripcionesTarifasIva = async (): Promise<Map<string, string>> =>
+    new Map((await tarifasIvaCatalogo()).map(e => [e.codigo, e.descripcion]));
+
+  async function construirReporteIvaCompras(idCompania: number, filtros: ReporteIvaCompras["filtros"]): Promise<ReporteIvaCompras> {
+    const descripciones = await descripcionesTarifasIva();
+    const avisos: string[] = [];
+    // fechaEmision es el texto ISO del XML: el rango se compara como texto (usa el índice por fecha).
+    const condiciones = ["f.idCompania = ?", "f.fechaEmision >= ?", "f.fechaEmision < ?", "f.tipoDocumento IN ('01', '02', '03', '04')"];
+    const params: any[] = [idCompania, filtros.desde, sumarDiasCR(filtros.hasta, 1)];
+    if (filtros.estado) { condiciones.push("f.estado = ?"); params.push(filtros.estado); }
+    if (filtros.tipoDocumento) { condiciones.push("f.tipoDocumento = ?"); params.push(filtros.tipoDocumento); }
+    const consultar = (columnaCondicion: string) => pool!.query(
+      `SELECT f.id, f.origen, f.estado, f.idCuentaPagar, f.numeroConsecutivo, f.emisorNombre, f.xml, ${columnaCondicion} AS condicionImpuesto
+         FROM facturas_proveedor_correo f
+         LEFT JOIN cuentas_pagar c ON c.id = f.idCuentaPagar AND c.idCompania = f.idCompania
+        WHERE ${condiciones.join(" AND ")}
+        ORDER BY f.fechaEmision, f.id`,
+      params
+    );
+    let rows: any[];
+    try {
+      [rows] = await consultar("c.condicionImpuesto") as any;
+    } catch (err: any) {
+      if (err?.code !== "ER_BAD_FIELD_ERROR") throw err;
+      [rows] = await consultar("NULL") as any; // docs/sql/2026-12-12-cxp-condicion-impuesto.sql sin aplicar
+    }
+
+    let filas: ReporteIvaCompras["filas"] = [];
+    for (const row of rows) {
+      try {
+        const detalle = parsearDetalleComprobante(String(row.xml || ""));
+        filas.push(...filasCompraDesdeDetalle(detalle, {
+          idComprobante: row.id,
+          origen: row.origen === "MANUAL" ? "MANUAL" : "CORREO",
+          estado: row.estado,
+          idCuentaPagar: row.idCuentaPagar ?? null,
+          condicionImpuesto: row.condicionImpuesto ?? null
+        }));
+        for (const adv of detalle.advertencias) {
+          if (/tipo de cambio/i.test(adv)) avisos.push(`Comprobante ${row.numeroConsecutivo || row.id}: ${adv}`);
+        }
+      } catch (err: any) {
+        avisos.push(`No se pudo leer el comprobante ${row.numeroConsecutivo || `#${row.id}`} de ${row.emisorNombre || "proveedor sin nombre"}: ${mensajeErrorPublico(err)}`);
+      }
+    }
+    filas = filtrarFilasCompra(filas, filtros);
+    const avisoDescartados = avisoComprobantesDescartados(filas, filtros);
+    if (avisoDescartados) avisos.push(avisoDescartados);
+
+    // Cuentas por pagar del período sin XML guardado (mismo criterio de fecha y de anuladas que el crédito fiscal del D-104).
+    const consultarGastos = (columnaCondicion: string) => pool!.query(
+      `SELECT c.id, c.fechaRegistro, p.nombre AS proveedorNombre, p.identificacion AS proveedorIdentificacion,
+              c.numeroFacturaProveedor, c.claveComprobante, c.esServicio, c.montoTotal, c.ivaAcreditable, ${columnaCondicion} AS condicionImpuesto
+         FROM cuentas_pagar c
+         LEFT JOIN proveedores p ON p.id = c.idProveedor AND p.idCompania = c.idCompania
+        WHERE c.idCompania = ? AND c.fechaRegistro >= ? AND c.fechaRegistro <= ? AND c.estado != 'ANULADA'
+          AND (c.claveComprobante IS NULL OR c.claveComprobante = ''
+               -- Las dos tablas tienen cotejamientos distintos: se convierte solo el lado de cuentas_pagar para conservar el índice de x.
+               OR NOT EXISTS (SELECT 1 FROM facturas_proveedor_correo x WHERE x.idCompania = c.idCompania AND x.clave = CONVERT(c.claveComprobante USING utf8mb4) COLLATE utf8mb4_general_ci))
+        ORDER BY c.fechaRegistro, c.id`,
+      [idCompania, filtros.desde, filtros.hasta]
+    );
+    let cxpRows: any[];
+    try {
+      [cxpRows] = await consultarGastos("c.condicionImpuesto") as any;
+    } catch (err: any) {
+      if (err?.code !== "ER_BAD_FIELD_ERROR") throw err;
+      [cxpRows] = await consultarGastos("NULL") as any; // docs/sql/2026-12-12-cxp-condicion-impuesto.sql sin aplicar
+    }
+    let gastosSinXml: GastoSinXml[] = cxpRows.map(r => ({
+      idCuentaPagar: r.id,
+      fecha: String(r.fechaRegistro instanceof Date ? r.fechaRegistro.toISOString() : r.fechaRegistro).slice(0, 10),
+      proveedorNombre: r.proveedorNombre ?? null,
+      proveedorIdentificacion: r.proveedorIdentificacion ?? null,
+      numeroFactura: r.numeroFacturaProveedor ?? null,
+      claveComprobante: r.claveComprobante || null,
+      esServicio: !!r.esServicio,
+      condicionImpuesto: r.condicionImpuesto ?? null,
+      montoTotal: Number(r.montoTotal) || 0,
+      ivaAcreditable: Number(r.ivaAcreditable) || 0
+    }));
+    // Un gasto sin XML no tiene tarifa, tipo, estado ni actividad: con esos filtros no aplica; el de proveedor sí.
+    if (filtros.tarifa || filtros.tipoDocumento || filtros.estado || filtros.actividad) {
+      gastosSinXml = [];
+    } else if (filtros.proveedor) {
+      const busqueda = filtros.proveedor;
+      const digitos = soloDigitosDeBusqueda(busqueda);
+      gastosSinXml = gastosSinXml.filter(g => digitos
+        ? String(g.proveedorIdentificacion ?? "").replace(/\D/g, "").includes(digitos)
+        : normalizarTexto(g.proveedorNombre).includes(normalizarTexto(busqueda)));
+    }
+
+    return {
+      filtros, filas,
+      resumenPorTarifa: resumenPorTarifa(filas, descripciones),
+      totales: totalesReporte(filas, f => f.idComprobante),
+      gastosSinXml, avisos
+    };
+  }
+
+  async function construirReporteIvaVentas(idCompania: number, filtros: ReporteIvaVentas["filtros"]): Promise<ReporteIvaVentas> {
+    const descripciones = await descripcionesTarifasIva();
+    const condiciones = ["f.idCompania = ?", "f.ambiente = 'PRODUCCION'", "f.fechaEmision >= ?", "f.fechaEmision < ?", "f.tipoDocumento IN ('01', '02', '03', '04')"];
+    const params: any[] = [idCompania, filtros.desde, sumarDiasCR(filtros.hasta, 1)];
+    if (filtros.tipoDocumento) { condiciones.push("f.tipoDocumento = ?"); params.push(filtros.tipoDocumento); }
+    // Mismo criterio que el D-104: factura/tiquete declarables, y notas de crédito/débito solo si Hacienda las aceptó.
+    if (filtros.alcance !== "todos") {
+      condiciones.push(`((f.tipoDocumento IN ('01', '04') AND ${SQL_FACTURA_DECLARABLE}) OR (f.tipoDocumento IN ('02', '03') AND f.estado = 'ACEPTADA'))`);
+    }
+    const [rows] = await pool!.query(
+      `SELECT f.id_factura, f.tipoDocumento, f.clave, f.consecutivo, f.fechaEmision, f.estado, f.receptor_tipo_id, f.receptor_numero,
+              f.receptor_nombre, f.condicionVenta, f.medioPago, r.clave AS claveReferencia
+         FROM facturas f
+         LEFT JOIN facturas r ON r.id_factura = f.idFacturaReferencia AND r.idCompania = f.idCompania
+        WHERE ${condiciones.join(" AND ")}
+        ORDER BY f.fechaEmision, f.id_factura`,
+      params
+    );
+    const lineasPorFactura = await fetchLineasPorFactura((rows as any[]).map(r => r.id_factura));
+    const facturas: FacturaVentaDato[] = (rows as any[]).map(r => ({
+      idFactura: r.id_factura,
+      tipoDocumento: r.tipoDocumento,
+      clave: r.clave ?? null,
+      consecutivo: r.consecutivo ?? null,
+      fechaEmision: String(r.fechaEmision),
+      estado: r.estado,
+      clienteNombre: r.receptor_nombre ?? null,
+      clienteTipoIdentificacion: r.receptor_tipo_id ?? null,
+      clienteIdentificacion: r.receptor_numero ?? null,
+      condicionVenta: r.condicionVenta ?? null,
+      medioPago: r.medioPago ?? null,
+      referencia: r.claveReferencia ?? null,
+      lineas: (lineasPorFactura.get(r.id_factura) || []).map(l => ({
+        numeroLinea: l.numeroLinea, codigoCabys: l.codigoCabys ?? null, detalle: l.detalle ?? "", unidadMedida: l.unidadMedida ?? null,
+        cantidad: l.cantidad, precioUnitario: l.precioUnitario, porcentajeIva: l.porcentajeIva, codigoTarifaIva: l.codigoTarifaIva ?? null,
+        montoDescuento: l.montoDescuento, subTotal: l.subTotal, montoIva: l.montoIva, montoTotalLinea: l.montoTotalLinea
+      }))
+    }));
+    const filas = filtrarFilasVenta(filasVentaDesde(facturas), filtros);
+    return { filtros, filas, resumenPorTarifa: resumenPorTarifa(filas, descripciones), totales: totalesReporte(filas, f => f.idFactura), avisos: [] };
+  }
+
+  // Valida los filtros del query; responde 400 y devuelve null si no son válidos.
+  async function filtrosReporteIva<T>(req: express.Request, res: express.Response, validar: (q: Record<string, unknown>, maxDias: number) => { ok: true; filtros: T } | { ok: false; error: string }): Promise<T | null> {
+    const resultado = validar(req.query as Record<string, unknown>, await parametroEntero("reporte_iva_rango_max_dias"));
+    if (resultado.ok === false) {
+      res.status(400).json({ error: resultado.error });
+      return null;
+    }
+    return resultado.filtros;
+  }
+
+  const enviarXlsx = (res: express.Response, nombre: string, hojas: ReturnType<typeof hojasExcelCompras>) => {
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${nombre}"`);
+    res.send(generarXlsx(hojas));
+  };
+  const errorReporteIva = (res: express.Response, err: any) =>
+    res.status(err instanceof ParametroFaltanteError ? 503 : 500).json({ error: mensajeErrorPublico(err) });
+
+  app.get(RUTAS_REPORTE_IVA.compras, requireAuth, async (req, res) => {
+    try {
+      if (!exigirLectorReportesIva(req, res)) return;
+      const filtros = await filtrosReporteIva(req, res, validarFiltrosCompras);
+      if (!filtros) return;
+      res.json(await construirReporteIvaCompras(sessionOf(req).idCompania, filtros));
+    } catch (err: any) {
+      errorReporteIva(res, err);
+    }
+  });
+
+  app.get(RUTAS_REPORTE_IVA.comprasExcel, requireAuth, async (req, res) => {
+    try {
+      if (!exigirLectorReportesIva(req, res)) return;
+      const filtros = await filtrosReporteIva(req, res, validarFiltrosCompras);
+      if (!filtros) return;
+      const reporte = await construirReporteIvaCompras(sessionOf(req).idCompania, filtros);
+      enviarXlsx(res, `iva-compras_${filtros.desde}_${filtros.hasta}.xlsx`, hojasExcelCompras(reporte));
+    } catch (err: any) {
+      errorReporteIva(res, err);
+    }
+  });
+
+  app.get(RUTAS_REPORTE_IVA.ventas, requireAuth, async (req, res) => {
+    try {
+      if (!exigirLectorReportesIva(req, res)) return;
+      const filtros = await filtrosReporteIva(req, res, validarFiltrosVentas);
+      if (!filtros) return;
+      res.json(await construirReporteIvaVentas(sessionOf(req).idCompania, filtros));
+    } catch (err: any) {
+      errorReporteIva(res, err);
+    }
+  });
+
+  app.get(RUTAS_REPORTE_IVA.ventasExcel, requireAuth, async (req, res) => {
+    try {
+      if (!exigirLectorReportesIva(req, res)) return;
+      const filtros = await filtrosReporteIva(req, res, validarFiltrosVentas);
+      if (!filtros) return;
+      const reporte = await construirReporteIvaVentas(sessionOf(req).idCompania, filtros);
+      enviarXlsx(res, `iva-ventas_${filtros.desde}_${filtros.hasta}.xlsx`, hojasExcelVentas(reporte));
+    } catch (err: any) {
+      errorReporteIva(res, err);
     }
   });
 
@@ -11334,7 +11711,7 @@ async function startServer() {
       const [rows] = await pool.query(
         `SELECT id, tipoDocumento, clave, numeroConsecutivo, fechaEmision, emisorNombre, emisorIdentificacion, montoTotal,
                 moneda, tipoCambio, remitente, asunto, fechaCorreo, nombreArchivo, estado, idCuentaPagar, motivoDescarte, procesadoEn
-           FROM facturas_proveedor_correo WHERE idCompania = ?${filtro}
+           FROM facturas_proveedor_correo WHERE idCompania = ? AND origen = 'CORREO'${filtro}
           ORDER BY fechaCorreo DESC, id DESC LIMIT 300`,
         params
       );
@@ -11351,7 +11728,7 @@ async function startServer() {
         const sinBd: FacturaCorreoResumen = { pendientes: 0 };
         return res.json(sinBd);
       }
-      const [rows] = await pool.query("SELECT COUNT(*) AS pendientes FROM facturas_proveedor_correo WHERE idCompania = ? AND estado = 'PENDIENTE'", [sessionOf(req).idCompania]);
+      const [rows] = await pool.query("SELECT COUNT(*) AS pendientes FROM facturas_proveedor_correo WHERE idCompania = ? AND origen = 'CORREO' AND estado = 'PENDIENTE'", [sessionOf(req).idCompania]);
       const resumen: FacturaCorreoResumen = { pendientes: Number((rows as any[])[0]?.pendientes) || 0 };
       res.json(resumen);
     } catch (err: any) {
@@ -11389,7 +11766,7 @@ async function startServer() {
       const id = parseInt(req.params.id);
       if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: "El comprobante no existe en la bandeja." });
       const [rows] = await pool.query(
-        "SELECT id, estado, remitente, asunto, fechaCorreo, idCuentaPagar, motivoDescarte, xml FROM facturas_proveedor_correo WHERE id = ? AND idCompania = ?",
+        "SELECT id, estado, remitente, asunto, fechaCorreo, idCuentaPagar, motivoDescarte, xml FROM facturas_proveedor_correo WHERE id = ? AND idCompania = ? AND origen = 'CORREO'",
         [id, idCompania]
       );
       const fila = (rows as any[])[0];

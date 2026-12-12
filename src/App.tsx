@@ -1,4 +1,4 @@
-import { useState, useEffect, Fragment, type CSSProperties } from 'react';
+import { useState, useEffect, useMemo, Fragment, type CSSProperties } from 'react';
 import {
   Users,
   Activity,
@@ -102,6 +102,8 @@ import PatientForm from './components/PatientForm';
 import ConsultationForm from './components/ConsultationForm';
 import ReportView from './components/ReportView';
 import LoginView, { type BanderasSesion } from './components/LoginView';
+import { normalizarModulos, tabDeAterrizaje, tabPermitidaPorModulos } from './utils/accesoModulos';
+import type { ModuloId } from './utils/rolesModulos';
 import AgendaCalendar from './components/AgendaCalendar';
 import FidelidadPacientePanel from './components/FidelidadPacientePanel';
 import { pedirFidelidad, type ConfiguracionFidelidadApi } from './utils/fidelidad';
@@ -149,6 +151,9 @@ type GrupoNavId = `grupo-${string}`;
 const GRUPOS_NAV: Record<GrupoNavId, TabId[]> = {
   'grupo-cxp': ['cxp', 'cxp-recibidas', 'proveedores']
 };
+
+// Orden en que se busca a dónde aterrizar cuando la pestaña pedida no está permitida por los módulos del rol.
+const TABS_ATERRIZAJE: TabId[] = ['dashboard', 'patients', 'casos', 'agenda', 'consultations', 'facturacion', 'cxp', 'cxp-recibidas', 'proveedores', 'reportes-fiscales', 'consultas-hacienda', 'reporteria', 'branding', 'reservas-online'];
 
 const SIN_BANDERAS: BanderasSesion = { esSaasAdmin: false, esCompaniaPlataforma: false };
 
@@ -227,6 +232,13 @@ export default function App() {
   const [banderasSesion, setBanderasSesion] = useState<BanderasSesion>(SIN_BANDERAS);
   const esSaasAdmin = !!currentUser && banderasSesion.esSaasAdmin;
   const esCompaniaPlataforma = !!currentUser && banderasSesion.esCompaniaPlataforma;
+  // Módulos efectivos del rol (login y /api/me). null = el servidor no los informó: no se filtra nada.
+  const haySesion = !!currentUser;
+  const modulos: ModuloId[] | null = useMemo(
+    () => (haySesion ? normalizarModulos(banderasSesion.modulos) : null),
+    [haySesion, banderasSesion.modulos]
+  );
+  const tieneModulo = (id: ModuloId) => modulos === null || modulos.includes(id);
   const [authChecked, setAuthChecked] = useState(false);
 
   const [citas, setCitas] = useState<Cita[]>(() => {
@@ -285,7 +297,7 @@ export default function App() {
         return res.json();
       })
       .then(data => {
-        setBanderasSesion({ esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma });
+        setBanderasSesion({ esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma, modulos: Array.isArray(data.modulos) ? data.modulos : null });
         // El SaaS admin aterriza en Administración SaaS si la URL no trae otra pestaña válida
         // (el listener de hashchange actualiza la pestaña activa).
         if (data.esSaasAdmin && !tabDelHash()) window.location.hash = '/saas-admin';
@@ -308,6 +320,19 @@ export default function App() {
       .catch(() => console.log('No se pudo cargar el resumen de facturas recibidas'));
   };
 
+  // Carga una lista del servidor. Con 403 (el rol ya no tiene ese módulo) se vacía la lista, que además
+  // sobrescribe la copia local, para no dejar datos viejos a la vista. Con error de red o 5xx se conserva
+  // el respaldo local, como siempre.
+  const cargarListaConRespaldo = (url: string, aplicar: (data: any) => void, vaciar: () => void, etiqueta: string) => {
+    fetch(url)
+      .then(async res => {
+        if (res.status === 403) { vaciar(); return; }
+        if (!res.ok) throw new Error("API error");
+        aplicar(await res.json());
+      })
+      .catch(() => console.log(`MySQL offline, using local fallback for ${etiqueta}`));
+  };
+
   // --- Tenant data load: only once there's a logged-in session, since every one of these
   // endpoints now requires auth and is scoped server-side to the current user's company ---
   useEffect(() => {
@@ -327,56 +352,18 @@ export default function App() {
 
     // El Contador no carga nada clínico ni de configuración (el servidor le respondería 403).
     if (!esContador) {
-    fetch('/api/users')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setUsers(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for users"));
-
-    fetch('/api/patients')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setPatients(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for patients"));
-
-    fetch('/api/consultations')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setConsultations(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for consultations"));
-
-    fetch('/api/citas')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setCitas(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for citas"));
-
-    fetch('/api/smtp-configs')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setSmtpConfigs(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for SMTP configs"));
-
-    fetch('/api/notification-logs')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setLogs(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for logs"));
-
-    fetch('/api/calendar-blocks')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setCalendarBlocks(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for calendar blocks"));
-
-    fetch('/api/porcentajes-dieta')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (Array.isArray(data)) setPorcentajesDieta(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for porcentajes de dieta"));
-
-    fetch('/api/plantillas-dieta')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (Array.isArray(data)) setPlantillasDieta(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for plantillas de dieta"));
+    cargarListaConRespaldo('/api/users', data => { if (data && data.length > 0) setUsers(data); }, () => setUsers([]), 'users');
+    cargarListaConRespaldo('/api/patients', data => { if (data && data.length > 0) setPatients(data); }, () => setPatients([]), 'patients');
+    cargarListaConRespaldo('/api/consultations', data => { if (data && data.length > 0) setConsultations(data); }, () => setConsultations([]), 'consultations');
+    cargarListaConRespaldo('/api/citas', data => { if (data && data.length > 0) setCitas(data); }, () => setCitas([]), 'citas');
+    cargarListaConRespaldo('/api/smtp-configs', data => { if (data && data.length > 0) setSmtpConfigs(data); }, () => setSmtpConfigs([]), 'SMTP configs');
+    cargarListaConRespaldo('/api/notification-logs', data => { if (data && data.length > 0) setLogs(data); }, () => setLogs([]), 'logs');
+    cargarListaConRespaldo('/api/calendar-blocks', data => { if (data && data.length > 0) setCalendarBlocks(data); }, () => setCalendarBlocks([]), 'calendar blocks');
+    cargarListaConRespaldo('/api/porcentajes-dieta', data => { if (Array.isArray(data)) setPorcentajesDieta(data); }, () => setPorcentajesDieta([]), 'porcentajes de dieta');
+    cargarListaConRespaldo('/api/plantillas-dieta', data => { if (Array.isArray(data)) setPlantillasDieta(data); }, () => setPlantillasDieta([]), 'plantillas de dieta');
     }
 
-    fetch('/api/servicios')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data && data.length > 0) setServicios(data); })
-      .catch(err => console.log("MySQL offline, using local fallback for servicios"));
+    cargarListaConRespaldo('/api/servicios', data => { if (data && data.length > 0) setServicios(data); }, () => setServicios([]), 'servicios');
 
     fetch('/api/facturas')
       .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
@@ -393,19 +380,23 @@ export default function App() {
       .then(data => { if (data) setSaldosFavor(data); })
       .catch(err => console.log("MySQL offline, no saldos a favor available"));
 
-    fetch('/api/proveedores')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data) setProveedores(data); })
-      .catch(err => console.log("MySQL offline, no proveedores available"));
+    // Cuentas por pagar y proveedores solo se piden si el rol tiene alguno de esos módulos (si no, el
+    // servidor respondería 403; de todos modos un 403 solo se registra y no interrumpe el arranque).
+    if (tieneModulo('cxp') || tieneModulo('cxp-recibidas') || tieneModulo('proveedores')) {
+      fetch('/api/proveedores')
+        .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
+        .then(data => { if (data) setProveedores(data); })
+        .catch(err => console.log("MySQL offline, no proveedores available"));
 
-    fetch('/api/cxp')
-      .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-      .then(data => { if (data) setCxp(data); })
-      .catch(err => console.log("MySQL offline, no CxP history available"));
+      fetch('/api/cxp')
+        .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
+        .then(data => { if (data) setCxp(data); })
+        .catch(err => console.log("MySQL offline, no CxP history available"));
+    }
 
-    recargarFacturasCorreoPendientes();
+    if (tieneModulo('cxp-recibidas')) recargarFacturasCorreoPendientes();
 
-    if (!esContador) {
+    if (!esContador && tieneModulo('casos')) {
       fetch('/api/casos')
         .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
         .then(data => { if (Array.isArray(data)) setCasos(data); })
@@ -421,10 +412,7 @@ export default function App() {
     if (!currentUser || currentUser.debeCambiarContrasena || esContador) return;
 
     const cargarCitas = () => {
-      fetch('/api/citas')
-        .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
-        .then(data => { if (data && data.length > 0) setCitas(data); })
-        .catch(err => console.log("No se pudo refrescar citas"));
+      cargarListaConRespaldo('/api/citas', data => { if (data && data.length > 0) setCitas(data); }, () => setCitas([]), 'citas (refresco)');
     };
 
     const onVisibilityChange = () => { if (document.visibilityState === 'visible') cargarCitas(); };
@@ -510,10 +498,18 @@ export default function App() {
   // El servidor además le niega los datos clínicos (lista blanca por rol), esto es solo la capa visual.
   // Un despacho (Legal) no tiene historial de consultas ni reportería: esos enlaces caen en el resumen.
   const legalSinPestana = !!currentUser && activeCompany?.perfilCompania === 'Legal' && (activeTabState === 'consultations' || activeTabState === 'reporteria');
-  const activeTab: TabId = esContador && !TABS_CONTADOR.includes(activeTabState) ? 'facturacion' : legalSinPestana ? 'dashboard' : activeTabState;
+  const tabSegunPerfil: TabId = esContador && !TABS_CONTADOR.includes(activeTabState) ? 'facturacion' : legalSinPestana ? 'dashboard' : activeTabState;
+  // Encima de lo anterior, los módulos del rol de la empresa: si la pestaña no está permitida se va a la primera
+  // permitida del menú (respetando Contador y perfil Legal) y, si no hay ninguna, a Mi Perfil.
+  const esLegalActivo = activeCompany?.perfilCompania === 'Legal';
+  const candidatasAterrizaje = TABS_ATERRIZAJE.filter(t =>
+    (!esContador || TABS_CONTADOR.includes(t)) &&
+    (esLegalActivo ? t !== 'consultations' && t !== 'reporteria' : t !== 'casos')
+  );
+  const activeTab: TabId = currentUser && modulos !== null ? tabDeAterrizaje<TabId>(tabSegunPerfil, modulos, candidatasAterrizaje) : tabSegunPerfil;
   useEffect(() => {
-    if ((esContador || legalSinPestana) && activeTab !== activeTabState) window.location.hash = `/${activeTab}`;
-  }, [esContador, legalSinPestana, activeTab, activeTabState]);
+    if ((esContador || legalSinPestana || modulos !== null) && activeTab !== activeTabState) window.location.hash = `/${activeTab}`;
+  }, [esContador, legalSinPestana, modulos, activeTab, activeTabState]);
 
   // Programa de fidelidad de la clínica (Contador y plataforma no lo usan). Se relee al cambiar de pestaña para que
   // activarlo o apagarlo en Configuración se refleje en la agenda y en los expedientes sin recargar la página.
@@ -1450,12 +1446,30 @@ export default function App() {
     });
   };
 
+  // Relee la sesión para actualizar los módulos y el rol del usuario actual (tras cambiarle el rol o
+  // ajustar los módulos de un rol). Si falla se deja lo que había: el servidor sigue siendo la barrera.
+  const refrescarSesion = () => {
+    fetch('/api/me')
+      .then(res => { if (!res.ok) throw new Error('No autenticado'); return res.json(); })
+      .then(data => {
+        setBanderasSesion({ esSaasAdmin: !!data.esSaasAdmin, esCompaniaPlataforma: !!data.esCompaniaPlataforma, modulos: Array.isArray(data.modulos) ? data.modulos : null });
+        if (data.user) setCurrentUser(prev => prev && prev.id === data.user.id ? { ...prev, ...data.user } : prev);
+      })
+      .catch(() => console.log('No se pudo refrescar la sesión'));
+  };
+
   // Devuelve true si se guardó. `mensajeExito` permite al llamador personalizar el aviso.
   const handleSaveUser = (user: User, opciones?: { mensajeExito?: string }): Promise<boolean> => {
+    // Siempre se reenvía el rol de empresa (idRol): si el objeto no lo trae (p. ej. el perfil propio), se toma
+    // del colaborador ya cargado, para que ninguna otra edición cambie el rol sin querer.
+    const idRol = user.idRol !== undefined
+      ? user.idRol
+      : (users.find(u => u.id === user.id)?.idRol ?? (currentUser && user.id === currentUser.id ? currentUser.idRol : undefined));
+    const cuerpo = idRol !== undefined ? { ...user, idRol } : user;
     return fetch('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(user)
+      body: JSON.stringify(cuerpo)
     })
     .then(async res => {
       const data = await res.json();
@@ -1469,6 +1483,8 @@ export default function App() {
       });
       // Si se editó a quien tiene la sesión abierta, la app refleja de inmediato su nombre nuevo.
       setCurrentUser(prev => prev && prev.id === data.id ? { ...prev, ...data } : prev);
+      // Si cambió el rol de quien tiene la sesión, sus módulos también cambian.
+      if (currentUser && data.id === currentUser.id) refrescarSesion();
       notify.success(opciones?.mensajeExito || 'Datos del colaborador guardados.');
       return true;
     })
@@ -1723,9 +1739,21 @@ export default function App() {
     const hijos = item.children.filter(h => TABS_CONTADOR.includes(h.id as TabId));
     return hijos.length > 0 ? { ...item, children: hijos } : null;
   };
-  const navGroups = esContador
+  // Los módulos del rol de la empresa filtran por encima (Mi Perfil, Manual y SaaS nunca se filtran).
+  const permitidoPorModulos = (item: NavItem): NavItem | null => {
+    if (!item.children) return tabPermitidaPorModulos(item.id, modulos) ? item : null;
+    const hijos = item.children.filter(h => tabPermitidaPorModulos(h.id, modulos));
+    return hijos.length > 0 ? { ...item, children: hijos } : null;
+  };
+  const navGroups = (esContador || modulos !== null)
     ? navGroupsTodos
-        .map(g => ({ ...g, items: g.items.map(permitidoAlContador).filter((i): i is NavItem => i !== null) }))
+        .map(g => ({
+          ...g,
+          items: g.items
+            .map(i => (esContador ? permitidoAlContador(i) : i))
+            .map(i => (i && modulos !== null ? permitidoPorModulos(i) : i))
+            .filter((i): i is NavItem => i !== null)
+        }))
         .filter(g => g.items.length > 0)
     : navGroupsTodos;
 
@@ -1974,13 +2002,18 @@ export default function App() {
 
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {/* Resumen rápido (oculto en móvil/tablet) */}
-          {!esContador && (
+          {!esContador && (tieneModulo('patients') || tieneModulo(esLegal ? 'casos' : 'consultations')) && (
           <div className="hidden xl:flex items-center gap-4 text-xs font-medium text-fg-muted bg-surface-muted px-3.5 py-2 rounded-control">
+            {tieneModulo('patients') && (
             <div className="flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{filteredPatientsByCompany.length} {esLegal ? (filteredPatientsByCompany.length === 1 ? 'cliente' : 'clientes') : 'expedientes'}</span>
             </div>
-            <div className="w-px h-3.5 bg-border-strong" aria-hidden="true"></div>
+            )}
+            {tieneModulo('patients') && tieneModulo(esLegal ? 'casos' : 'consultations') && (
+              <div className="w-px h-3.5 bg-border-strong" aria-hidden="true"></div>
+            )}
+            {tieneModulo(esLegal ? 'casos' : 'consultations') && (
             <div className="flex items-center gap-1.5">
               {esLegal ? <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" /> : <Activity className="w-3.5 h-3.5" aria-hidden="true" />}
               <span>
@@ -1989,6 +2022,7 @@ export default function App() {
                   : `${filteredConsultationsByCompany.length} consultas`}
               </span>
             </div>
+            )}
           </div>
           )}
 
@@ -2732,6 +2766,7 @@ export default function App() {
                   servicios={servicios}
                   puedeAnular={currentUser.rol === 'Administrador' || esSaasAdmin}
                   soloLectura={esContador}
+                  puedeVerReporteIva={currentUser.rol === 'Administrador' || esContador || esSaasAdmin}
                   onAnularFactura={handleAnularFactura}
                   onEmitirNotaCredito={handleEmitirNotaCredito}
                   onEmitirNotaDebito={handleEmitirNotaDebito}
@@ -2774,6 +2809,7 @@ export default function App() {
                 idProveedorFiltro={idProveedorFiltroCxp}
                 onFiltroProveedorConsumido={() => setIdProveedorFiltroCxp(null)}
                 soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
+                puedeVerReporteIva={currentUser.rol === 'Administrador' || esContador || esSaasAdmin}
               />
             )}
 
@@ -2782,7 +2818,7 @@ export default function App() {
               <FacturasRecibidasManager
                 onImportarXml={handleImportarXmlCxp}
                 onCambioPendientes={recargarFacturasCorreoPendientes}
-                onVerCuentas={() => { navigateTo('cxp'); }}
+                onVerCuentas={tieneModulo('cxp') ? () => { navigateTo('cxp'); } : undefined}
                 onIrConfiguracionCorreo={() => { navigateTo('branding', 'correo-entrante'); }}
                 soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
               />
@@ -2794,7 +2830,7 @@ export default function App() {
                 proveedores={proveedores.filter(p => p.idCompania === selectedCompanyId)}
                 cxp={cxp.filter(c => c.idCompania === selectedCompanyId)}
                 onSaveProveedor={handleSaveProveedor}
-                onVerCuentas={(idProveedor) => { setIdProveedorFiltroCxp(idProveedor); navigateTo('cxp'); }}
+                onVerCuentas={tieneModulo('cxp') ? (idProveedor) => { setIdProveedorFiltroCxp(idProveedor); navigateTo('cxp'); } : undefined}
                 soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
               />
             )}
@@ -2876,6 +2912,7 @@ export default function App() {
                 users={users}
                 currentUser={currentUser}
                 onSaveUser={handleSaveUser}
+                onRolesCambiados={refrescarSesion}
                 servicios={servicios}
                 onSaveServicio={handleSaveServicio}
                 onCargarServiciosDefecto={handleCargarServiciosDefecto}

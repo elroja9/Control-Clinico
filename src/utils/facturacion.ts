@@ -20,6 +20,8 @@ export interface CatalogosHacienda {
   condicionesVenta: EntradaCatalogoHacienda[];
   mediosPago: EntradaCatalogoHacienda[];
   codigosDescuento: EntradaCatalogoHacienda[];
+  /** Tarifas de IVA (CODIGO_TARIFA_IVA); el servidor lo agrega para los filtros de los reportes de IVA. */
+  tarifasIva: EntradaCatalogoHacienda[];
   /** Unidades de medida de Hacienda; `esServicio` marca las de servicio (el resto son de bienes o genéricas). */
   unidadesMedida: Array<EntradaCatalogoHacienda & { esServicio: boolean }>;
   /** Unidad por omisión de un servicio / de un bien (parametros_sistema). */
