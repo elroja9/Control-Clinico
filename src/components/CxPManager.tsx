@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { CategoriaActivo, CuentaPagar, NotaCreditoProveedor, Proveedor, Servicio } from '../data/mockData';
-import { Landmark, Plus, AlertCircle, DollarSign, Trash2, Upload, X, CheckCircle } from 'lucide-react';
-import { notify, confirmar } from './ui/Feedback';
+import { CategoriaActivo, CuentaPagar, Proveedor, Servicio } from '../data/mockData';
+import { Landmark, Plus, AlertCircle, DollarSign, Trash2, Upload, Search } from 'lucide-react';
+import { notify } from './ui/Feedback';
 import { fechaCR } from '../utils/fechaCR';
 import { colones, fechaCorta, plazoVencimiento, useCatalogosHacienda } from '../utils/facturacion';
 import { OperacionCancelada } from '../utils/periodoCerrado';
-import BandejaFacturasCorreo from './BandejaFacturasCorreo';
+import { condicionImpuestoDeCuenta, nombreCondicionImpuesto } from '../utils/comprobanteRecibido';
+import ImportarComprobanteModal, {
+  ResultadoImportacion,
+  type FuenteImportacion,
+  type ImportarXmlPayload,
+  type ImportarXmlResultado
+} from './ImportarComprobanteModal';
 import { StatCard } from './ui/StatCard';
 import { Card } from './ui/Card';
 import { ResponsiveModal } from './ui/ResponsiveModal';
@@ -17,16 +23,8 @@ import { Input } from './ui/Input';
 import { Select } from './ui/Select';
 import { EmptyState } from './ui/EmptyState';
 
-export interface ImportarXmlResultado {
-  tipo?: 'FACTURA' | 'NOTA_CREDITO';
-  cxp: CuentaPagar; // la cuenta creada (factura) o la cuenta original actualizada (nota de crédito)
-  proveedor: Proveedor;
-  notaCredito?: NotaCreditoProveedor;
-  articulosAfectados?: number;
-  avisoCreditoFiscal?: string | null; // por qué la compra no da crédito fiscal (tiquete, otra cédula)
-  avisosUnidades?: string[]; // artículos nuevos cuya unidad del proveedor no está en el catálogo de Hacienda
-  avisos?: string[];
-}
+// El resultado de importar vive junto al modal de importación; se reexporta para quien ya lo importaba de aquí.
+export type { ImportarXmlResultado };
 
 export interface PagoCxpPayload {
   monto: number;
@@ -63,9 +61,13 @@ interface CxPManagerProps {
   }) => Promise<string[]>; // devuelve los avisos del servidor
   onClasificarCxp: (idCuentaPagar: number, clasificacion: ClasificacionCxpPayload) => Promise<string[]>;
   onRegistrarPago: (idCuentaPagar: number, pago: PagoCxpPayload) => Promise<void>;
-  onImportarXml: (xmlTexto: string, alimentaInventario: boolean, idFacturaCorreo?: number) => Promise<ImportarXmlResultado>;
+  onImportarXml: (payload: ImportarXmlPayload) => Promise<ImportarXmlResultado>;
   onAnularCxp: (idCuentaPagar: number, motivo: string) => Promise<string[]>;
   onAnularPago: (idCuentaPagar: number, idPago: number, motivo: string) => Promise<void>;
+  /** Proveedor con el que se abre la lista filtrada (botón "Ver cuentas" de Proveedores). */
+  idProveedorFiltro?: number | null;
+  /** Avisa que el filtro inicial ya se aplicó, para que no vuelva a aplicarse en la próxima visita. */
+  onFiltroProveedorConsumido?: () => void;
   soloLectura?: boolean; // sin permiso de modificar (Contador u otros roles): solo consulta
 }
 
@@ -111,7 +113,15 @@ interface LineaForm {
 
 const mostrarAvisos = (avisos?: string[]) => (avisos ?? []).forEach(a => notify.warning(a));
 
-export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDefecto, onCrearCxp, onClasificarCxp, onRegistrarPago, onImportarXml, onAnularCxp, onAnularPago, soloLectura = false }: CxPManagerProps) {
+/** Mes 'YYYY-MM' de una fecha 'YYYY-MM-DD'. */
+const mesDe = (fecha: string) => fecha.slice(0, 7);
+const NOMBRES_MES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'setiembre', 'octubre', 'noviembre', 'diciembre'];
+const etiquetaMes = (mes: string) => {
+  const [a, m] = mes.split('-').map(Number);
+  return `${NOMBRES_MES[m - 1] ?? mes} ${a}`;
+};
+
+export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDefecto, onCrearCxp, onClasificarCxp, onRegistrarPago, onImportarXml, onAnularCxp, onAnularPago, idProveedorFiltro = null, onFiltroProveedorConsumido, soloLectura = false }: CxPManagerProps) {
   const { catalogos } = useCatalogosHacienda();
   // Categorías de activos depreciables (tabla activos_categorias) para clasificar bienes de capital.
   const [categorias, setCategorias] = useState<CategoriaActivo[]>([]);
@@ -127,12 +137,19 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
   const nombreMedioPago = (codigo: string) => mediosPago.find(m => m.codigo === codigo)?.descripcion ?? codigo;
   const [filtro, setFiltro] = useState<FiltroCxp>('TODAS');
 
-  // idFacturaCorreo: el XML vino de la bandeja de correo; tras importarlo se marca allí como IMPORTADA.
-  const [xmlPendiente, setXmlPendiente] = useState<{ nombreArchivo: string; xmlTexto: string; idFacturaCorreo?: number } | null>(null);
-  const [bandejaVersion, setBandejaVersion] = useState(0);
-  const [xmlAlimentaInventario, setXmlAlimentaInventario] = useState(true);
+  // Búsqueda y filtros por mes y proveedor (el proveedor puede venir de la pantalla Proveedores).
+  const [busqueda, setBusqueda] = useState('');
+  const [filtroMes, setFiltroMes] = useState('');
+  const [filtroProveedor, setFiltroProveedor] = useState(idProveedorFiltro != null ? String(idProveedorFiltro) : '');
+  useEffect(() => {
+    if (idProveedorFiltro != null) onFiltroProveedorConsumido?.();
+    // solo al abrir la pantalla
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // "Cargar Factura XML": el archivo se lee aquí y el modal compartido muestra el detalle y clasifica.
+  const [fuenteImportar, setFuenteImportar] = useState<FuenteImportacion | null>(null);
   const [xmlError, setXmlError] = useState('');
-  const [xmlImportando, setXmlImportando] = useState(false);
   const [xmlResultado, setXmlResultado] = useState<ImportarXmlResultado | null>(null);
 
   const [formAbierto, setFormAbierto] = useState(false);
@@ -188,7 +205,15 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
   // Las vencidas primero (por fecha de vencimiento): es lo que tesorería tiene que pagar ya.
   const ordenadas = [...cxp].sort((a, b) =>
     Number(estadoEfectivo(b) === 'VENCIDA') - Number(estadoEfectivo(a) === 'VENCIDA') || a.fechaVencimiento.localeCompare(b.fechaVencimiento));
-  const visibles = ordenadas.filter(c => filtro === 'TODAS' || estadoEfectivo(c) === filtro);
+  // Meses disponibles según la fecha de registro de las cuentas (más reciente primero).
+  const mesesDisponibles = [...new Set(cxp.map(c => mesDe(c.fechaRegistro)))].sort().reverse();
+  const texto = busqueda.trim().toLowerCase();
+  const visibles = ordenadas.filter(c =>
+    (filtro === 'TODAS' || estadoEfectivo(c) === filtro)
+    && (!filtroMes || mesDe(c.fechaRegistro) === filtroMes)
+    && (!filtroProveedor || c.idProveedor === Number(filtroProveedor))
+    && (!texto || nombreProveedor(c.idProveedor).toLowerCase().includes(texto) || (c.numeroFacturaProveedor ?? '').toLowerCase().includes(texto))
+  );
 
   // Las cuentas anuladas y los abonos revertidos no cuentan en ningún total.
   const vigentes = cxp.filter(c => c.estado !== 'ANULADA');
@@ -263,38 +288,12 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result !== 'string') return;
-      setXmlPendiente({ nombreArchivo: file.name, xmlTexto: reader.result });
-      setXmlAlimentaInventario(true);
+      setFuenteImportar({ tipo: 'xml', nombreArchivo: file.name, xmlTexto: reader.result });
       setFormAbierto(false);
     };
     reader.onerror = () => setXmlError('No se pudo leer el archivo.');
     reader.readAsText(file);
     e.target.value = '';
-  };
-
-  const handleConfirmarImportacionXml = async () => {
-    if (!xmlPendiente) return;
-    const ok = await confirmar({
-      title: '¿Importar esta factura de proveedor?',
-      message: `Se registrará "${xmlPendiente.nombreArchivo}" como cuenta por pagar${xmlAlimentaInventario ? ' y se incrementará el inventario' : ''}. Si se equivoca, puede anularla después desde la lista.`,
-      confirmText: 'Importar',
-      tone: 'warning'
-    });
-    if (!ok) return;
-    setXmlImportando(true);
-    setXmlError('');
-    try {
-      // Desde la bandeja, el servidor marca la fila como IMPORTADA en la misma transacción.
-      const resultado = await onImportarXml(xmlPendiente.xmlTexto, xmlAlimentaInventario, xmlPendiente.idFacturaCorreo);
-      setXmlResultado(resultado);
-      setXmlPendiente(null);
-      if (xmlPendiente.idFacturaCorreo) setBandejaVersion(v => v + 1);
-      mostrarAvisos(resultado.avisos);
-    } catch (err: any) {
-      if (!(err instanceof OperacionCancelada)) setXmlError(err.message || 'No se pudo importar el archivo XML.');
-    } finally {
-      setXmlImportando(false);
-    }
   };
 
   const actualizarLinea = (idx: number, campo: keyof LineaForm, valor: string) => {
@@ -530,18 +529,6 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
         <StatCard label="Pagado (abonos)" value={colones(totalPagado)} icon={<DollarSign />} className="bg-success-soft border-success/25" />
       </div>
 
-      <BandejaFacturasCorreo
-        version={bandejaVersion}
-        soloLectura={soloLectura}
-        onImportar={(f, xml) => {
-          setXmlError('');
-          setXmlResultado(null);
-          setXmlPendiente({ nombreArchivo: `${f.emisorNombre} · ${f.numeroConsecutivo} (correo)`, xmlTexto: xml, idFacturaCorreo: f.id });
-          setXmlAlimentaInventario(true);
-          setFormAbierto(false);
-        }}
-      />
-
       {xmlError && (
         <div role="alert" className="p-3 mb-4 rounded-control bg-danger-soft border border-danger/20 text-danger text-xs flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -549,64 +536,17 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
         </div>
       )}
 
-      {xmlResultado && (
-        <div className="p-4 mb-4 rounded-card bg-success-soft border border-success/20 text-success text-xs flex items-start gap-2">
-          <CheckCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            {xmlResultado.tipo === 'NOTA_CREDITO' && xmlResultado.notaCredito ? (
-              <>
-                <p className="font-semibold tabular-nums">
-                  Nota de crédito aplicada a la factura {xmlResultado.cxp.numeroFacturaProveedor || `#${xmlResultado.cxp.id}`}: rebajó {colones(xmlResultado.notaCredito.montoAplicado)}
-                  {xmlResultado.notaCredito.saldoAFavor > 0 ? `; saldo a favor ${colones(xmlResultado.notaCredito.saldoAFavor)}` : ''}.
-                </p>
-                <p className="tabular-nums">Proveedor: {xmlResultado.proveedor.nombre} &middot; Total de la nota {colones(xmlResultado.notaCredito.montoTotal)} &middot; IVA {colones(xmlResultado.notaCredito.ivaAcreditable)}</p>
-              </>
-            ) : (
-              <>
-                <p className="font-semibold">Factura importada correctamente.</p>
-                <p className="tabular-nums">Proveedor: {xmlResultado.proveedor.nombre} &middot; Total {colones(xmlResultado.cxp.montoTotal)} &middot; IVA acreditable {colones(xmlResultado.cxp.ivaAcreditable)} &middot; {xmlResultado.articulosAfectados ?? 0} artículo(s) afectado(s) en inventario.</p>
-              </>
-            )}
-            {xmlResultado.avisoCreditoFiscal && <p className="mt-1 font-semibold text-warning">{xmlResultado.avisoCreditoFiscal}</p>}
-            {(xmlResultado.avisosUnidades ?? []).map((aviso, i) => <p key={i} className="mt-1 font-semibold text-warning">{aviso}</p>)}
-          </div>
-          <button type="button" onClick={() => setXmlResultado(null)} className="ml-auto shrink-0 w-10 h-10 -m-2 flex items-center justify-center rounded-control text-success hover:bg-success/10 transition-colors" aria-label="Cerrar aviso"><X className="w-4 h-4" aria-hidden="true" /></button>
-        </div>
-      )}
+      {xmlResultado && <ResultadoImportacion resultado={xmlResultado} onCerrar={() => setXmlResultado(null)} />}
 
-      {xmlPendiente && (
-        <Card className="p-4 mb-4 space-y-3 border-brand/30">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-brand-ink flex items-center gap-1.5 min-w-0">
-              <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span className="truncate">Archivo: {xmlPendiente.nombreArchivo}</span>
-            </span>
-            <IconButton label="Descartar archivo" icon={<X className="w-4 h-4" aria-hidden="true" />} onClick={() => setXmlPendiente(null)} />
-          </div>
-          <label className="flex items-start gap-3 p-3 bg-surface-muted rounded-control border border-border cursor-pointer min-h-11">
-            <input
-              type="checkbox"
-              checked={xmlAlimentaInventario}
-              onChange={(e) => setXmlAlimentaInventario(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0"
-            />
-            <span>
-              <span className="block text-xs font-semibold text-fg">Esta compra alimenta el inventario</span>
-              <span className="block text-xs text-fg-muted mt-0.5">
-                Desactive si es una factura de <b>servicios</b> (alquiler, honorarios, servicios públicos, etc.) — se registrará la cuenta por pagar sin crear ni actualizar artículos.
-              </span>
-            </span>
-          </label>
-          <Button
-            fullWidth
-            onClick={handleConfirmarImportacionXml}
-            disabled={xmlImportando}
-            icon={<CheckCircle className="w-4 h-4" aria-hidden="true" />}
-          >
-            {xmlImportando ? 'Importando...' : 'Confirmar e Importar'}
-          </Button>
-        </Card>
-      )}
+      <ImportarComprobanteModal
+        fuente={fuenteImportar}
+        onClose={() => setFuenteImportar(null)}
+        onImportarXml={onImportarXml}
+        onImportado={(r) => {
+          setFuenteImportar(null);
+          setXmlResultado(r);
+        }}
+      />
 
       <ResponsiveModal
         open={formAbierto}
@@ -786,7 +726,7 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
       </ResponsiveModal>
 
       <Card>
-        <div className="p-3 sm:p-4 border-b border-border">
+        <div className="p-3 sm:p-4 border-b border-border space-y-3">
           <SegmentedControl
             ariaLabel="Filtrar cuentas por pagar"
             size="sm"
@@ -795,6 +735,26 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
             options={FILTROS.map(([f, etiqueta]) => ({ value: f, label: etiqueta }))}
             className="sm:w-auto sm:inline-flex max-w-full overflow-x-auto [&>button]:shrink-0 [&>button]:min-w-max [&>button]:min-h-11 [&>button]:whitespace-nowrap"
           />
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label htmlFor="cxp-buscar" className={labelCls}>Buscar</label>
+              <Input id="cxp-buscar" type="search" leadingIcon={<Search />} value={busqueda} onChange={(e: any) => setBusqueda(e.target.value)} placeholder="Proveedor o número de factura" />
+            </div>
+            <div>
+              <label htmlFor="cxp-filtro-mes" className={labelCls}>Mes</label>
+              <Select id="cxp-filtro-mes" value={filtroMes} onChange={(e: any) => setFiltroMes(e.target.value)}>
+                <option value="">Todos los meses</option>
+                {mesesDisponibles.map(m => <option key={m} value={m}>{etiquetaMes(m)}</option>)}
+              </Select>
+            </div>
+            <div>
+              <label htmlFor="cxp-filtro-proveedor" className={labelCls}>Proveedor</label>
+              <Select id="cxp-filtro-proveedor" value={filtroProveedor} onChange={(e: any) => setFiltroProveedor(e.target.value)}>
+                <option value="">Todos los proveedores</option>
+                {proveedores.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
+              </Select>
+            </div>
+          </div>
         </div>
 
         {visibles.length === 0 && (
@@ -820,6 +780,7 @@ export default function CxPManager({ cxp, proveedores, articulos, plazoCreditoDe
                     {plazo && <span className={`font-semibold ${plazo.vencida ? 'text-danger' : 'text-fg'}`}> ({plazo.texto})</span>}
                   </span>
                   {c.ivaAcreditable > 0 && <span className="text-xs text-fg-muted block tabular-nums">IVA acreditable {colones(c.ivaAcreditable)}</span>}
+                  <span className="mt-1 inline-block mr-1"><Badge tone="neutral">{nombreCondicionImpuesto(condicionImpuestoDeCuenta(c))}</Badge></span>
                   {c.esBienCapital && (
                     <span className="mt-1 inline-block"><Badge tone="info">Bien de capital · {nombreCategoria(c.idCategoriaActivo)}</Badge></span>
                   )}

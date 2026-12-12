@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import PlantillaDietaManager from './PlantillaDietaManager';
 import { Company, CompaniaSmtpConfig, SmtpConfigInput, HaciendaConfig, HaciendaConfigInput, User, HorarioAtencion, HorarioDomicilio, DiaSemana, DEFAULT_HORARIO_ATENCION, Servicio, PorcentajeDieta, PlantillaDieta, PerfilCompania } from '../data/mockData';
 import CorreoEntranteSettings from './CorreoEntranteSettings';
+import FidelidadProgramasManager from './FidelidadProgramasManager';
 import { COSTA_RICA_PROVINCIAS } from '../data/costaRicaLocations';
-import { Plus, Check, Settings, Sparkles, Building, Mail, ShieldCheck, Upload, AlertCircle, Users as UsersIcon, UserPlus, Power, Clock, Receipt, Edit, X, Palette, CalendarCheck } from 'lucide-react';
+import { Plus, Check, Settings, Sparkles, Building, Mail, ShieldCheck, Upload, AlertCircle, Users as UsersIcon, UserPlus, Power, Clock, Receipt, Edit, X, Palette, CalendarCheck, Gift } from 'lucide-react';
 import { notify, confirmar } from './ui/Feedback';
 import { terminosEmpresa } from '../utils/terminosEmpresa';
 import { baseDesdePrecioConIva, formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
@@ -16,6 +17,7 @@ import { useCabysSugeridos } from './hacienda/haciendaCliente';
 import { hayVariasEspecialidades } from '../utils/especialidades';
 import { aceptaReservaEnLinea,normalizarReservasEnLinea } from '../utils/reservasEnLinea';
 import type { ReservasEnLinea } from '../utils/reservasEnLinea';
+import { CAMPOS_CONFIG_RESERVA, RANGOS_CONFIG_RESERVA, configReservaDe, errorConfigReserva, textosConfigReserva, type ConfigReserva, type TextosConfigReserva } from '../utils/reservaConfig';
 import { Avatar, Badge, Button, Card, CardBody, CardFooter, CardHeader, CollapsibleSection, EmptyState, Field, IconButton, Input, SegmentedControl, Select, Textarea, cx } from './ui';
 import { buttonSizes, buttonVariants } from './ui/Button';
 
@@ -97,9 +99,42 @@ function validarHorarioDomicilio(h: HorarioDomicilio): Partial<Record<DiaSemana,
 
 // --- Piezas visuales compartidas (solo presentación) ---
 
-export type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas';
+export type SeccionId = 'empresa' | 'marca' | 'horarios' | 'servicios' | 'usuarios' | 'smtp' | 'correo-entrante' | 'hacienda' | 'reservas' | 'dietas' | 'fidelidad';
 
 const SECCION_PREFIJO = 'cs-';
+
+// Campos del formulario de agenda y reserva en línea (rangos y valores por defecto: src/utils/reservaConfig.ts).
+const UNIDAD_CONFIG_RESERVA: Record<keyof ConfigReserva, string> = {
+  pasoMinutos: 'min',
+  duracionConsultorioMin: 'min',
+  duracionDomicilioMin: 'min',
+  anticipacionMinMinutos: 'min',
+  diasMaxAdelanto: 'días',
+  maxTiempoTrasladoDefectoMin: 'min',
+  permiteCancelarPaciente: '1 = sí, 0 = no',
+  permiteReprogramarPaciente: '1 = sí, 0 = no',
+  cancelacionMinHoras: 'horas',
+  reprogramacionMinHoras: 'horas',
+  maxReprogramaciones: 'veces',
+};
+const CAMPOS_FORMULARIO_RESERVA: Array<{ clave: keyof ConfigReserva; hint: string }> = [
+  { clave: 'pasoMinutos', hint: 'Cada cuántos minutos se ofrece un horario de inicio.' },
+  { clave: 'duracionConsultorioMin', hint: 'Cuando la cita en consultorio no tiene servicio.' },
+  { clave: 'duracionDomicilioMin', hint: 'Cuando la cita a domicilio no tiene servicio.' },
+  { clave: 'anticipacionMinMinutos', hint: 'Tiempo mínimo antes de la cita para poder reservar en línea.' },
+  { clave: 'diasMaxAdelanto', hint: 'Hasta cuántos días adelante se puede reservar en línea.' },
+  { clave: 'maxTiempoTrasladoDefectoMin', hint: 'Traslado máximo que se asigna a los profesionales nuevos.' },
+];
+// Autogestión de la cita por el paciente: dos interruptores (se guardan como 1 / 0) y tres cantidades.
+const INTERRUPTORES_AUTOGESTION: Array<{ clave: keyof ConfigReserva; etiqueta: string }> = [
+  { clave: 'permiteCancelarPaciente', etiqueta: 'El paciente puede cancelar su cita desde el enlace del correo' },
+  { clave: 'permiteReprogramarPaciente', etiqueta: 'El paciente puede reprogramar su cita desde el enlace del correo' },
+];
+const CAMPOS_FORMULARIO_AUTOGESTION: Array<{ clave: keyof ConfigReserva; hint: string }> = [
+  { clave: 'cancelacionMinHoras', hint: 'Horas mínimas antes de la cita para que el paciente la cancele.' },
+  { clave: 'reprogramacionMinHoras', hint: 'Horas mínimas antes de la cita para que el paciente la reprograme.' },
+  { clave: 'maxReprogramaciones', hint: 'Cuántas veces puede el paciente reprogramar la misma cita.' },
+];
 
 /** Ancla de una sección del índice lateral. En móvil el título queda bajo el header de la app
  *  (4rem + zona segura superior) y bajo el selector sticky "Ir a la sección" (~3.75rem). */
@@ -394,6 +429,9 @@ export default function CompanySettings({
   const [editMensajeWhatsapp, setEditMensajeWhatsapp] = useState(currentCompany.mensajeWhatsappReservas || '');
   const [editPlazoClientes, setEditPlazoClientes] = useState(String(currentCompany.plazoCreditoClientesDias ?? ''));
   const [editPlazoProveedores, setEditPlazoProveedores] = useState(String(currentCompany.plazoCreditoProveedoresDias ?? ''));
+  // Parámetros de agenda y reserva en línea (como texto mientras se edita; se validan al guardar).
+  const [editConfigReserva, setEditConfigReserva] = useState<TextosConfigReserva>(textosConfigReserva(currentCompany));
+  const configReservaGuardada = configReservaDe(currentCompany);
   const [editProvincia, setEditProvincia] = useState(currentCompany.provincia || '');
   const [editCanton, setEditCanton] = useState(currentCompany.canton || '');
   const [editDistrito, setEditDistrito] = useState(currentCompany.distrito || '');
@@ -744,6 +782,7 @@ export default function CompanySettings({
     setEditMensajeWhatsapp(comp.mensajeWhatsappReservas || '');
     setEditPlazoClientes(String(comp.plazoCreditoClientesDias ?? ''));
     setEditPlazoProveedores(String(comp.plazoCreditoProveedoresDias ?? ''));
+    setEditConfigReserva(textosConfigReserva(comp));
     setEditProvincia(comp.provincia || '');
     setEditCanton(comp.canton || '');
     setEditDistrito(comp.distrito || '');
@@ -794,6 +833,7 @@ export default function CompanySettings({
     igual(editMensajeWhatsapp, currentCompany.mensajeWhatsappReservas) &&
     igual(editPlazoClientes, currentCompany.plazoCreditoClientesDias) &&
     igual(editPlazoProveedores, currentCompany.plazoCreditoProveedoresDias) &&
+    (Object.keys(CAMPOS_CONFIG_RESERVA) as Array<keyof ConfigReserva>).every(k => igual(editConfigReserva[k], configReservaGuardada[k])) &&
     igual(editProvincia, currentCompany.provincia) &&
     igual(editCanton, currentCompany.canton) &&
     igual(editDistrito, currentCompany.distrito) &&
@@ -871,6 +911,15 @@ export default function CompanySettings({
       notify.error('El número de WhatsApp debe tener entre 8 y 15 dígitos.');
       return;
     }
+    // Parámetros de agenda y reserva en línea: mismos rangos que valida el servidor. Un campo vacío no es válido.
+    const entradaReserva: Record<string, string> = {};
+    for (const k of Object.keys(CAMPOS_CONFIG_RESERVA) as Array<keyof ConfigReserva>) entradaReserva[CAMPOS_CONFIG_RESERVA[k]] = editConfigReserva[k].trim();
+    const algunVacio = Object.values(entradaReserva).some(v => v === '');
+    const errorReserva = algunVacio ? 'Complete todos los parámetros de agenda y reservas en línea.' : errorConfigReserva(entradaReserva);
+    if (errorReserva) {
+      notify.error(errorReserva);
+      return;
+    }
     if (!identSinCambios) {
       const ok = await confirmar({
         title: '¿Cambiar la identificación?',
@@ -903,6 +952,17 @@ export default function CompanySettings({
       regimenSimplificado: editRegimenSimplificado,
       plazoCreditoClientesDias: plazoClientes,
       plazoCreditoProveedoresDias: plazoProveedores,
+      reservaPasoMinutos: Number(entradaReserva.reservaPasoMinutos),
+      reservaDuracionConsultorioMin: Number(entradaReserva.reservaDuracionConsultorioMin),
+      reservaDuracionDomicilioMin: Number(entradaReserva.reservaDuracionDomicilioMin),
+      reservaAnticipacionMinMinutos: Number(entradaReserva.reservaAnticipacionMinMinutos),
+      reservaDiasMaxAdelanto: Number(entradaReserva.reservaDiasMaxAdelanto),
+      maxTiempoTrasladoDefectoMin: Number(entradaReserva.maxTiempoTrasladoDefectoMin),
+      reservaPermiteCancelarPaciente: Number(entradaReserva.reservaPermiteCancelarPaciente),
+      reservaPermiteReprogramarPaciente: Number(entradaReserva.reservaPermiteReprogramarPaciente),
+      reservaCancelacionMinHoras: Number(entradaReserva.reservaCancelacionMinHoras),
+      reservaReprogramacionMinHoras: Number(entradaReserva.reservaReprogramacionMinHoras),
+      reservaMaxReprogramaciones: Number(entradaReserva.reservaMaxReprogramaciones),
       provincia: editProvincia,
       canton: editCanton,
       distrito: editDistrito,
@@ -1321,6 +1381,9 @@ export default function CompanySettings({
   // Fisioterapia, Spa o Legal (mismo criterio que muestraNutricion en App.tsx).
   const muestraDietas = (currentCompany.perfilCompania || 'Ambas') === 'Nutrición' || (currentCompany.perfilCompania || 'Ambas') === 'Ambas';
   const enVista = !isEditing && !isAdding;
+  // Fidelidad: todos los perfiles de clínica, menos Contador. Las rutas del servidor usan la empresa de la sesión,
+  // así que solo se muestra al ver la empresa propia (no al administrar otra desde la plataforma).
+  const muestraFidelidad = currentUser.rol !== 'Contador' && !esCompaniaPlataforma && currentCompany.id === currentUser.idCompania;
 
   const seccionesNav: Array<{ id: SeccionId; label: string }> = enVista
     ? [
@@ -1335,7 +1398,8 @@ export default function CompanySettings({
         { id: 'correo-entrante', label: 'Correo entrante' },
         { id: 'hacienda', label: 'Hacienda' },
         { id: 'reservas', label: 'Reservas en línea' },
-        ...(esAdmin && muestraDietas ? [{ id: 'dietas' as SeccionId, label: 'Dietas' }] : [])
+        ...(esAdmin && muestraDietas ? [{ id: 'dietas' as SeccionId, label: 'Dietas' }] : []),
+        ...(muestraFidelidad ? [{ id: 'fidelidad' as SeccionId, label: 'Fidelidad' }] : [])
       ]
     : [
         { id: 'empresa', label: 'Empresa' },
@@ -2685,6 +2749,13 @@ export default function CompanySettings({
                       )
                     ))}
                     {renderDato('WhatsApp para solicitudes', currentCompany.whatsappReservas || 'No configurado')}
+                    {renderDato('Intervalo entre horarios', `${configReservaGuardada.pasoMinutos} min`)}
+                    {renderDato(`Duración sin servicio (${lugar} / domicilio)`, `${configReservaGuardada.duracionConsultorioMin} min / ${configReservaGuardada.duracionDomicilioMin} min`)}
+                    {renderDato('Anticipación mínima', `${configReservaGuardada.anticipacionMinMinutos} min`)}
+                    {renderDato('Días máximos de adelanto', `${configReservaGuardada.diasMaxAdelanto} días`)}
+                    {renderDato('Traslado máximo por defecto', `${configReservaGuardada.maxTiempoTrasladoDefectoMin} min`)}
+                    {renderDato('Cancelación por el paciente', configReservaGuardada.permiteCancelarPaciente === 1 ? `Hasta ${configReservaGuardada.cancelacionMinHoras} h antes de la cita` : 'No permitida')}
+                    {renderDato('Reprogramación por el paciente', configReservaGuardada.permiteReprogramarPaciente === 1 ? `Hasta ${configReservaGuardada.reprogramacionMinHoras} h antes, máximo ${configReservaGuardada.maxReprogramaciones} veces` : 'No permitida')}
                   </dl>
                 </CardBody>
               </CollapsibleSection>
@@ -2751,6 +2822,22 @@ export default function CompanySettings({
                     themeColor={currentCompany.colorPrimario}
                   />
                 </div>
+                </CollapsibleSection>
+              </Seccion>
+            )}
+
+            {/* Programa de fidelidad (tarjeta de sellos): todos los perfiles; solo el Administrador lo configura */}
+            {muestraFidelidad && (
+              <Seccion id="fidelidad">
+                <CollapsibleSection
+                  {...plegable('fidelidad')}
+                  icon={<Gift />}
+                  title="Programa de fidelidad"
+                  description={`Tarjeta de sellos para los ${t ? t.personas : 'pacientes'}: al completarla reciben una sesión gratis.`}
+                >
+                  <div className="p-3 sm:p-6 bg-surface-muted/40 rounded-b-card">
+                    <FidelidadProgramasManager servicios={companyServicios} soloLectura={!esAdmin} />
+                  </div>
                 </CollapsibleSection>
               </Seccion>
             )}
@@ -3003,6 +3090,64 @@ export default function CompanySettings({
                       <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <span className="min-w-0">Hay una reserva automática apagada y no hay número de WhatsApp: los {t ? t.personas : 'pacientes'} verán solo "Comuníquese con {t ? currentCompany.nombreComercial : 'la clínica'} para agendar".</span>
                     </p>
+                  )}
+
+                  {/* Parámetros de agenda y reserva en línea (solo al editar una empresa existente). */}
+                  {!isAdding && (
+                    <div className="space-y-3">
+                      <p className="text-sm font-medium text-fg">Agenda y horarios de reserva</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                        {CAMPOS_FORMULARIO_RESERVA.map(({ clave, hint }) => (
+                          <Field key={clave} label={`${RANGOS_CONFIG_RESERVA[clave].etiqueta} (${UNIDAD_CONFIG_RESERVA[clave]})`} hint={`${hint} Entre ${RANGOS_CONFIG_RESERVA[clave].min} y ${RANGOS_CONFIG_RESERVA[clave].max}.`}>
+                            <Input
+                              type="number"
+                              inputMode="numeric"
+                              min={RANGOS_CONFIG_RESERVA[clave].min}
+                              max={RANGOS_CONFIG_RESERVA[clave].max}
+                              step={1}
+                              value={editConfigReserva[clave]}
+                              onChange={(e) => setEditConfigReserva(prev => ({ ...prev, [clave]: e.target.value }))}
+                            />
+                          </Field>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Autogestión de la cita por el paciente (cancelar y reprogramar desde el enlace del correo). */}
+                  {!isAdding && (
+                    <div className="space-y-3">
+                      <p className="text-sm font-medium text-fg">Cancelar y reprogramar desde el enlace</p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {INTERRUPTORES_AUTOGESTION.map(({ clave, etiqueta }) => (
+                          <label key={clave} className={filaCheck}>
+                            <input
+                              type="checkbox"
+                              role="switch"
+                              checked={editConfigReserva[clave] === '1'}
+                              onChange={(e) => setEditConfigReserva(prev => ({ ...prev, [clave]: e.target.checked ? '1' : '0' }))}
+                              className={cajaCheck}
+                            />
+                            <span>{etiqueta}</span>
+                          </label>
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                        {CAMPOS_FORMULARIO_AUTOGESTION.map(({ clave, hint }) => (
+                          <Field key={clave} label={`${RANGOS_CONFIG_RESERVA[clave].etiqueta} (${UNIDAD_CONFIG_RESERVA[clave]})`} hint={`${hint} Entre ${RANGOS_CONFIG_RESERVA[clave].min} y ${RANGOS_CONFIG_RESERVA[clave].max}.`}>
+                            <Input
+                              type="number"
+                              inputMode="numeric"
+                              min={RANGOS_CONFIG_RESERVA[clave].min}
+                              max={RANGOS_CONFIG_RESERVA[clave].max}
+                              step={1}
+                              value={editConfigReserva[clave]}
+                              onChange={(e) => setEditConfigReserva(prev => ({ ...prev, [clave]: e.target.value }))}
+                            />
+                          </Field>
+                        ))}
+                      </div>
+                    </div>
                   )}
                 </CardBody>
               </Card>

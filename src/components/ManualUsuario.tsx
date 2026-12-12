@@ -112,7 +112,7 @@ const secciones = (perfil: string): Seccion[] => {
           sub: 'Correo entrante (facturas de proveedores)',
           pasos: [
             'Configure el buzón al que sus proveedores envían las facturas electrónicas y pulse "Guardar correo entrante".',
-            'El sistema revisa ese buzón cada 5 minutos, en solo lectura (no marca, mueve ni borra correos), y deja las facturas en la bandeja de Cuentas por Pagar.'
+            'El sistema revisa ese buzón cada 5 minutos, en solo lectura (no marca, mueve ni borra correos), y deja las facturas en la pantalla "Recibidas" de Cuentas por Pagar.'
           ]
         },
         {
@@ -121,6 +121,13 @@ const secciones = (perfil: string): Seccion[] => {
             'Pulse "Nuevo Colaborador", indique nombre, usuario, correo, contraseña y rol (Administrador, Profesional o Contador), y pulse "Guardar Colaborador".',
             'Contador: acceso de solo lectura a facturación, cuentas por pagar y reportes fiscales; sin acceso a expedientes ni citas.',
             'Un colaborador inactivo ya no puede ingresar. La cantidad de usuarios depende de su plan.'
+          ]
+        },
+        {
+          sub: 'Reservas en línea y fidelidad',
+          pasos: [
+            'En "Reservas en línea" defina qué citas se reservan desde la página pública, los tiempos de la agenda y si el ' + pac + ' puede cancelar o reprogramar. Se explica en la sección Reservas en línea.',
+            'En "Fidelidad" (solo el Administrador la modifica) active el programa y cree las tarjetas de sellos. Se explica en la sección Tarjeta de fidelidad.'
           ]
         },
         ...(esLegal ? [] : [{
@@ -198,7 +205,11 @@ const secciones = (perfil: string): Seccion[] => {
           pasos: [
             ...(esLegal ? [] : ['"Iniciar consulta" abre el formulario clínico con el paciente ya cargado.']),
             '"Facturar" emite la factura electrónica del servicio de la cita.',
-            '"Cancelar cita" la anula (pide confirmación). Cancelar una cita ya facturada NO anula su factura: hágalo aparte desde Facturación.'
+            '"Cancelar cita" abre una ventana que pide el "Motivo de la cancelación" (obligatorio, hasta 500 caracteres). La cita no se elimina: queda en el historial como cancelada y, si el correo está activo, se avisa al ' + pac + '. Cancelar una cita ya facturada NO anula su factura: hágalo aparte desde Facturación.',
+            'Para mover una cita activa a otra fecha, hora o profesional, ábrala, cambie esos datos y guarde. El sistema revisa que no choque con otra cita ni con un bloqueo, y lo anota en el historial como reprogramación.',
+            'Una cita Cancelada o que No asistió se puede reprogramar una sola vez: abra la cita y pulse "Reprogramar". Elija profesional, fecha y hora y pulse "Crear cita nueva". La cita original no cambia: se crea una cita nueva enlazada a ella, con el mismo ' + pac + ', servicio y tipo de visita. Cada una muestra el aviso "Reprogramada desde la cita del…" o "Reprogramada hacia la cita del…".',
+            'En "Historial de la cita" se ve cada cambio: quién canceló o reprogramó (' + pac + ', clínica o sistema), cuándo, el motivo, y las fechas o profesionales anteriores y nuevos.',
+            'Si la cita era un canje de "Sesión gratis (fidelidad)", cancelarla (o marcarla como No asistió) devuelve el premio a la tarjeta del ' + pac + '.'
           ]
         },
         {
@@ -206,7 +217,8 @@ const secciones = (perfil: string): Seccion[] => {
           pasos: [
             'Pulse "Bloquear horario" para reservar un espacio sin citas (capacitación, asunto personal).',
             'Marque "Todo el día" o "Bloquear varios días" para vacaciones, con fecha de inicio y fin.',
-            'Los bloqueos tampoco se ofrecen en las reservas en línea.'
+            'Los bloqueos tampoco se ofrecen en las reservas en línea.',
+            'La agenda no permite crear ni mover una cita a un horario que choque con un bloqueo.'
           ]
         }
       ]
@@ -295,7 +307,8 @@ const secciones = (perfil: string): Seccion[] => {
             'Revise las líneas y el subtotal y elija la condición de venta: Contado o Crédito.',
             'De contado: elija el medio de pago (efectivo, tarjeta, cheque, transferencia o SINPE Móvil); con efectivo puede anotar el monto recibido para calcular el vuelto.',
             'A crédito: confirme el plazo en días (viene el de la empresa). Se crea automáticamente la cuenta por cobrar.',
-            'Pulse "Emitir Factura". La opción "Modo prueba" genera el comprobante sin enviarlo a Hacienda.'
+            'Pulse "Emitir Factura". La opción "Modo prueba" genera el comprobante sin enviarlo a Hacienda.',
+            'Si la clínica usa el programa de fidelidad, al emitir la factura o el tiquete de un servicio del programa se suma un sello al ' + pac + '. Si la factura se anula, el sello se revierte. Una cita canjeada como sesión gratis no se factura.'
           ]
         },
         {
@@ -325,27 +338,57 @@ const secciones = (perfil: string): Seccion[] => {
     {
       id: 'cxp',
       titulo: 'Cuentas por pagar y proveedores',
-      intro: 'Registro de compras y gastos y de lo que se debe a cada proveedor.',
+      intro: 'Registro de compras y gastos y de lo que se debe a cada proveedor. En el menú Finanzas, "Cuentas por Pagar" se despliega en tres pantallas: "Por pagar", "Recibidas" y "Proveedores".',
       bloques: [
         {
           sub: 'Proveedores',
-          pasos: ['Registre y edite los proveedores antes de cargar sus facturas.']
+          pasos: [
+            'Abra la pantalla "Proveedores" para ver el directorio. Use el buscador para encontrar un proveedor por nombre, identificación o correo.',
+            'Cada proveedor muestra su saldo pendiente, sus cuentas pendientes y el total comprado. Las cuentas anuladas no cuentan.',
+            'Pulse "Ver cuentas" para abrir "Por pagar" ya filtrada por ese proveedor.',
+            'Solo el Administrador crea o edita proveedores. Los demás perfiles consultan.',
+            'Registre los proveedores antes de cargar sus facturas manuales.'
+          ]
         },
         {
           sub: 'Registrar una compra',
           img: f('cxp'),
           pasos: [
-            'Pulse "Registrar Compra" y elija el tipo: "Gasto (sin inventario)" o "Compra de Artículos" (suma existencias al inventario).',
+            'En "Por pagar", pulse "Registrar Compra" y elija el tipo: "Gasto (sin inventario)" o "Compra de Artículos" (suma existencias al inventario).',
             'Indique proveedor, monto total con IVA, referencia y plazo de crédito en días (0 si es de contado).',
             'La identificación del proveedor debe calzar con su tipo (física 9 dígitos, jurídica 10, DIMEX 11-12, NITE 10); si no, sus facturas no dan crédito fiscal.',
-            'También puede usar "Cargar Factura XML" para importar la compra directamente desde el XML de la factura electrónica del proveedor; revise los datos y pulse "Confirmar e Importar".'
+            'También puede usar "Cargar Factura XML" para importar la compra desde el XML de la factura electrónica del proveedor. Se abre la misma ventana de clasificación que en "Recibidas".'
+          ]
+        },
+        {
+          sub: 'La lista de Por pagar',
+          pasos: [
+            'Use el buscador para encontrar una cuenta por proveedor o por número de factura.',
+            'Filtre por mes y por proveedor. Los filtros se combinan con el estado (Todas, Al día, Vencidas, Pagadas, Anuladas).',
+            'Cada cuenta muestra una etiqueta con la condición del impuesto de la compra.'
           ]
         },
         {
           sub: 'Facturas recibidas por correo',
           pasos: [
-            'Si configuró el correo entrante, las facturas de proveedores aparecen en la bandeja como Pendientes.',
-            'Pulse "Importar" para convertirla en cuenta por pagar o "Descartar" si no corresponde. "Revisar correo ahora" fuerza una revisión inmediata.'
+            'Si configuró el correo entrante, las facturas de sus proveedores llegan a la pantalla "Recibidas" como Pendientes. Pulse "Revisar correo ahora" para forzar una revisión inmediata.',
+            'Arriba verá el resumen: cuántos comprobantes hay en el filtro, el monto total y cuántos están pendientes.',
+            'Filtre por "Estado", por "Período" (los últimos 12 meses o "Rango personalizado") y con "Buscar" (emisor, cédula, consecutivo o clave). En el celular los filtros están en el desplegable "Filtros".',
+            'Toque una factura para abrir su detalle completo: encabezado, emisor y receptor, líneas con CABYS e impuestos, resumen de Hacienda y el bloque "Para la contabilidad".',
+            'Desde el detalle puede pulsar "Descargar XML" e "Imprimir".',
+            'Pulse "Importar" para convertir la factura en cuenta por pagar, o "Descartar" si no corresponde (el motivo es opcional). Las facturas importadas tienen un enlace a su cuenta.'
+          ]
+        },
+        {
+          sub: 'Clasificar la compra al importar',
+          pasos: [
+            'Al importar, elija la condición del impuesto: "Genera crédito de IVA", "Crédito parcial de IVA", "Bien de capital" o "Gasto sin crédito fiscal".',
+            'En "Crédito parcial de IVA" indique el monto acreditable. Debe ser mayor a 0 y menor al IVA del comprobante.',
+            'En "Bien de capital" elija la categoría del activo y la fecha de inicio de uso. Esta compra no alimenta el inventario.',
+            'Los tiquetes y los comprobantes sin receptor no dan crédito fiscal: solo puede elegir "Gasto sin crédito fiscal".',
+            'La casilla "Esta compra alimenta el inventario" viene marcada solo si el comprobante es de mercancías. Desmárquela si es una compra de servicios.',
+            'Las notas de crédito no se clasifican: rebajan la factura original.',
+            'Revise el IVA acreditable que se muestra y pulse "Confirmar e importar".'
           ]
         },
         {
@@ -360,7 +403,7 @@ const secciones = (perfil: string): Seccion[] => {
           sub: 'Crédito fiscal, notas de crédito y anulación',
           pasos: [
             'Para acreditar IVA en una compra manual debe digitar la clave de 50 dígitos de la factura electrónica del proveedor (también indique la fecha de la factura); sin la clave el campo de IVA queda deshabilitado.',
-            'Las notas de crédito del proveedor se cargan con "Cargar Factura XML" o desde la bandeja de correo: rebajan el saldo de la factura original y, si ya estaba pagada, queda un saldo a favor del proveedor.',
+            'Las notas de crédito del proveedor se cargan con "Cargar Factura XML" o desde "Recibidas": rebajan el saldo de la factura original y, si ya estaba pagada, queda un saldo a favor del proveedor.',
             'Pulse "Anular" para anular una cuenta completa (indique el motivo): se descuentan del inventario los artículos comprados, se revierten sus pagos y la cuenta sale del D-104 y del D-101. Si el período fiscal ya está cerrado, el sistema le pedirá confirmación.',
             'Solo el Administrador puede registrar, pagar, revertir o anular; el Contador consulta.'
           ]
@@ -441,8 +484,85 @@ const secciones = (perfil: string): Seccion[] => {
             'En Personalizar se define si las citas en línea se auto-confirman o requieren confirmación manual; las pendientes se cuentan en el menú de Agenda.',
             `En Personalizar, "Reservas en línea" permite aceptar ${esLegal ? 'oficina' : 'consultorio'} y domicilio, solo ${esLegal ? 'oficina' : 'consultorio'}, solo domicilio, o desactivarlas por completo. Solo afecta la página pública: desde la agenda se puede seguir agendando cualquier cita.`
           ]
+        },
+        {
+          sub: 'Configuración de reservas',
+          pasos: [
+            'En Personalizar, sección "Reservas en línea", el bloque "Agenda y horarios de reserva" tiene estos campos: "Intervalo entre horarios" (cada cuántos minutos se ofrece un horario de inicio), "Duración de cita en consultorio" y "Duración de cita a domicilio" (se usan cuando la cita no tiene servicio), "Anticipación mínima" (minutos antes de la cita para poder reservar en línea), "Días máximos de adelanto" y "Traslado máximo por defecto" (el que se asigna a los profesionales nuevos).',
+            'El bloque "Cancelar y reprogramar desde el enlace" tiene los interruptores "Permitir que el paciente cancele" y "Permitir que el paciente reprograme", y los campos "Anticipación mínima para cancelar" (horas), "Anticipación mínima para reprogramar" (horas) y "Máximo de reprogramaciones por cita".',
+            'Cada campo indica su rango permitido. Estos datos se guardan junto con los de la empresa, con el botón del final.'
+          ]
+        },
+        {
+          sub: `Cancelar o reprogramar (el ${pac})`,
+          pasos: [
+            `El correo de confirmación trae el botón "Gestionar mi cita", y la pantalla final de la reserva muestra el mismo enlace (también puede enviarlo por WhatsApp con "Enviar el enlace por WhatsApp"). El enlace es personal: el ${pac} no debe compartirlo.`,
+            `Ahí el ${pac} ve los datos de su cita. Con "Cancelar cita" debe escribir el motivo. Con "Reprogramar" elige profesional, día y horario libre y pulsa "Confirmar nuevo horario".`,
+            'Solo puede cancelar o reprogramar una cita pendiente o confirmada, si la clínica lo permite en Personalizar, si faltan al menos las horas mínimas configuradas y, al reprogramar, si no superó el máximo de reprogramaciones.',
+            `Si está fuera de plazo o la clínica no lo permite, la pantalla le explica el motivo y le muestra el botón "Escribir a la clínica por WhatsApp" (si hay un número configurado en Personalizar).`,
+            `Una cita cancelada o que no asistió se puede reprogramar una sola vez desde el mismo enlace con "Elegir nueva fecha", siempre que la clínica permita reprogramar. Se crea una cita nueva y el enlace pasa a ser el de la cita nueva.`,
+            'Cada cambio renueva el enlace: el anterior deja de funcionar y vale el del correo más reciente.',
+            'El profesional recibe un aviso por correo de las citas nuevas, canceladas y reprogramadas (y el profesional anterior, si la cita cambió de profesional).'
+          ]
+        },
+        {
+          sub: 'Validaciones de la reserva en línea',
+          pasos: [
+            `No se acepta una reserva que choque con otra cita del mismo ${pac}.`,
+            `Si la cédula pertenece a un ${pac} inactivo, no puede reservar en línea: debe comunicarse con ${esLegal ? 'el despacho' : 'la clínica'}.`
+          ]
         }
       ]
+    },
+    {
+      id: 'fidelidad',
+      titulo: 'Tarjeta de fidelidad',
+      intro: `Programa de tarjeta de sellos: los ${pacs} acumulan un sello por cada servicio facturado del programa y, al completar la tarjeta, ganan una sesión gratis.`,
+      bloques: [
+        {
+          sub: 'Activar y crear programas',
+          pasos: [
+            'En Personalizar, sección "Fidelidad", el Administrador marca "Usar el programa de fidelidad en esta clínica". Mientras esté apagado no se suman sellos nuevos ni se muestran las tarjetas.',
+            'Pulse "Nuevo programa" y complete "Nombre", "Descripción" (opcional, se ve en la tarjeta del ' + pac + '), "Sellos requeridos" (mínimo 2; son las sesiones pagadas antes del premio: por ejemplo, 9 si la décima sesión es gratis), "Vigencia de la tarjeta (meses)" (vacío si no vence), "Servicio que se regala", los "Servicios que suman sellos", los colores de la tarjeta y "Programa activo". Pulse "Guardar programa".',
+            'Un servicio no puede sumar sellos en dos programas activos a la vez: el sistema lo avisa y debe quitarlo de uno de ellos.',
+            'Mientras haya tarjetas en curso no se pueden cambiar los "Sellos requeridos". Use el botón de encendido de cada programa para activarlo o desactivarlo.',
+            'Una tarjeta con vigencia que vence pasa a "Vencida" y pierde sus sellos; una tarjeta completa con premio pendiente no vence.'
+          ]
+        },
+        {
+          sub: 'Cómo se ganan sellos',
+          pasos: [
+            'El sello se suma al emitir la factura o el tiquete de un servicio del programa, no al marcar la cita como completada.',
+            'Si la factura se anula (o se emite una nota de crédito total), el sello se revierte.',
+            'Al completar la tarjeta, el premio queda pendiente. Si una factura trae más sellos de los necesarios, los sobrantes pasan a una tarjeta nueva.'
+          ]
+        },
+        {
+          sub: 'Canjear la sesión gratis',
+          pasos: [
+            `Cree la cita del servicio que se regala. Al abrirla, si el ${pac} tiene un premio disponible, aparece el aviso "Tiene una sesión gratis disponible" con el botón "Canjear sesión gratis".`,
+            'Al confirmar, la cita queda completada como "Sesión gratis (fidelidad)", sin comprobante electrónico. Una cita canjeada no se puede facturar.',
+            `También puede canjear desde la tarjeta del ${pac} con "Canjear sesión gratis" y "Registrar canje", eligiendo la cita.`,
+            'Si la cita canjeada se cancela o se marca como No asistió, el premio vuelve a la tarjeta.'
+          ]
+        },
+        {
+          sub: `Panel del ${pac}`,
+          pasos: [
+            `En la lista de ${pacs}, el botón de regalo ("Fidelidad de" y el nombre) abre el panel de fidelidad. Solo aparece si el programa está activo.`,
+            'Cada tarjeta muestra los sellos, su estado, la fecha de vencimiento y el "Historial" de movimientos (sellos, reversos, canjes y ajustes).',
+            `"Copiar enlace" genera el enlace de la tarjeta web para que el ${pac} la consulte, y "WhatsApp" se lo envía a su teléfono.`,
+            'Solo el Administrador puede usar "Ajustar sellos": indique cuántos sellos sumar o restar (negativo para quitar) y el "Motivo", que es obligatorio y queda en el historial.'
+          ]
+        },
+        {
+          sub: 'Tarjeta web del ' + pac,
+          pasos: [
+            `El enlace de la tarjeta abre una página pública, sin ingresar al sistema, donde el ${pac} ve su programa, sus sellos, cuántos le faltan, su fecha de vencimiento y un aviso si tiene una sesión gratis pendiente. Es personal: no debe compartirlo.`
+          ]
+        }
+      ],
+      nota: 'Apple Wallet es un servicio adicional con costo; lo activa el equipo de TuanisBooking.'
     },
     {
       id: 'problemas',
@@ -456,7 +576,11 @@ const secciones = (perfil: string): Seccion[] => {
             'No llegan los correos: revise la configuración SMTP; con Gmail u Outlook debe usar una contraseña de aplicación, no la contraseña normal.',
             'No se puede facturar un servicio: verifique que tenga código CABYS de 13 dígitos y que la firma digital esté configurada y vigente.',
             `No aparece un horario en la agenda o en reservas: revise el horario de atención, los bloqueos y, en reservas en línea, que ese tipo de reserva (${esLegal ? 'oficina' : 'consultorio'} o domicilio) no esté desactivado en Personalizar.`,
-            'Olvidó la contraseña: use "¿Olvidó su contraseña?" en la pantalla de ingreso, o pida al Administrador que la cambie en Usuarios y Colaboradores.'
+            'Olvidó la contraseña: use "¿Olvidó su contraseña?" en la pantalla de ingreso, o pida al Administrador que la cambie en Usuarios y Colaboradores.',
+            `El enlace "Gestionar mi cita" ya no funciona: el enlace se renueva con cada cambio de la cita (reprogramación o cancelación). Use el del correo más reciente.`,
+            `El ${pac} no puede cancelar o reprogramar en línea: puede estar fuera del plazo mínimo, haber alcanzado el máximo de reprogramaciones, o la opción estar desactivada en Personalizar, sección "Reservas en línea". Se le muestra el WhatsApp para contactar.`,
+            'No puedo agregar un servicio a un programa de fidelidad: ya suma sellos en otro programa activo. Quítelo de ese programa o desactívelo primero.',
+            'No se puede facturar una cita: si dice "Sesión gratis (fidelidad)", es un canje y no genera comprobante. Si fue un error, cancele la cita para devolver el premio a la tarjeta.'
           ]
         }
       ]

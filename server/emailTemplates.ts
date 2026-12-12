@@ -284,6 +284,8 @@ function firma(nombre: string): string {
 
 type TipoNotifCita = "CONFIRMACION" | "CANCELACION" | "MODIFICACION";
 
+const TEXTO_GESTION_CITA = "Puede ver, cancelar o reprogramar su cita en línea desde este enlace personal (no lo comparta):";
+
 function modalidadTexto(cita: Cita): string {
   return cita.tipoVisita === "DOMICILIO" ? "A domicilio" : "En consultorio";
 }
@@ -304,8 +306,12 @@ export function renderCitaEmail(params: {
   profesional?: string | null;
   /** Fecha y hora previas ("YYYY-MM-DDTHH:MM") para mostrar Antes / Ahora en una reprogramación. */
   fechaAnterior?: string | null;
+  /** Enlace absoluto http(s) para que el paciente gestione su cita; si falta o no es http(s), el botón se omite. */
+  enlaceGestion?: string | null;
 }): RenderedEmail {
   const { company, patient, cita, tipoNotif, servicio, profesional, fechaAnterior } = params;
+  // En una cancelación no se ofrece gestionar la cita (ya no hay nada que cancelar ni mover).
+  const enlaceGestion = tipoNotif !== "CANCELACION" && esUrlHttp(params.enlaceGestion) ? params.enlaceGestion.trim() : null;
   const parsed = parseFechaHora(cita.fechaHora);
   const cancelada = tipoNotif === "CANCELACION";
   const confirmada = tipoNotif === "CONFIRMACION" && cita.estadoCita === "CONFIRMADA";
@@ -382,6 +388,7 @@ export function renderCitaEmail(params: {
     ${direccion ? boton(company, urlMapas(direccion), "Cómo llegar") : ""}
     ${parrafo(escapeHtml(lineaCalendario), "margin-top:12px;color:" + COLOR_TENUE + ";font-size:14px;")}
     ${seccion(tituloCambio)}
+    ${enlaceGestion ? `${parrafo(escapeHtml(TEXTO_GESTION_CITA), "margin-bottom:8px;")}${boton(company, enlaceGestion, "Gestionar mi cita")}` : ""}
     ${parrafo(`${escapeHtml(textoCambio)} ${contactoHtml}.`)}
     ${parrafo("Gracias por su confianza.")}
     ${firma(company.nombreComercial)}
@@ -399,6 +406,7 @@ export function renderCitaEmail(params: {
     lineaCalendario,
     "",
     tituloCambio,
+    ...(enlaceGestion ? [TEXTO_GESTION_CITA, `Gestionar mi cita: ${enlaceGestion}`] : []),
     `${textoCambio} ${contactoTexto}`,
     "",
     "Gracias por su confianza.",
@@ -419,18 +427,34 @@ export function renderCitaEmailProfesional(params: {
   servicio?: string | null;
   /** URL pública de la agenda; si no es http(s), el botón "Abrir agenda" se omite. */
   agendaUrl?: string | null;
+  /** Qué ocurrió con la cita (por defecto, una cita nueva). */
+  evento?: "NUEVA" | "CANCELADA" | "REPROGRAMADA";
+  /** Fecha y hora previas ("YYYY-MM-DDTHH:MM") para mostrar Antes / Ahora cuando el evento es REPROGRAMADA. */
+  fechaAnterior?: string | null;
+  /** Motivo de la cancelación, cuando el evento es CANCELADA. */
+  motivoCancelacion?: string | null;
 }): RenderedEmail {
-  const { company, professional, patient, cita, servicio, agendaUrl } = params;
+  const { company, professional, patient, cita, servicio, agendaUrl, fechaAnterior, motivoCancelacion } = params;
+  const evento = params.evento ?? "NUEVA";
   const parsed = parseFechaHora(cita.fechaHora);
   const personaSingular = terminoPersona(company.perfilCompania).singular;
-  const title = "Nueva cita agendada";
-  const subject = `Nueva cita · ${company.nombreComercial} · ${fechaCorta(cita.fechaHora)} · ${patient.nombreCompleto}`;
+  const title = evento === "CANCELADA" ? "Cita cancelada" : evento === "REPROGRAMADA" ? "Cita reprogramada" : "Nueva cita agendada";
+  const etiquetaAsunto = evento === "CANCELADA" ? "Cita cancelada" : evento === "REPROGRAMADA" ? "Cita reprogramada" : "Nueva cita";
+  const subject = `${etiquetaAsunto} · ${company.nombreComercial} · ${fechaCorta(cita.fechaHora)} · ${patient.nombreCompleto}`;
+  const intro = evento === "CANCELADA"
+    ? `El ${personaSingular.toLowerCase()} canceló su cita desde el enlace de gestión.`
+    : evento === "REPROGRAMADA"
+    ? `El ${personaSingular.toLowerCase()} reprogramó su cita desde el enlace de gestión.`
+    : "Se registró una nueva cita a través de la página de reservas en línea.";
+  const mostrarAntes = evento === "REPROGRAMADA" && !!fechaAnterior && fechaAnterior !== cita.fechaHora;
 
   const estadoBadge =
     cita.estadoCita === "PROGRAMADA"
       ? { texto: "Pendiente de confirmar", fondo: "#fef3c7", color: "#92400e" }
       : cita.estadoCita === "CONFIRMADA"
       ? { texto: "Confirmada", fondo: "#d1fae5", color: "#065f46" }
+      : cita.estadoCita === "CANCELADA"
+      ? { texto: "Cancelada", fondo: "#e2e8f0", color: "#1e293b" }
       : { texto: cita.estadoCita, fondo: "#e2e8f0", color: "#1e293b" };
 
   const domicilio = cita.tipoVisita === "DOMICILIO";
@@ -439,7 +463,13 @@ export function renderCitaEmailProfesional(params: {
     { etiqueta: personaSingular, texto: patient.nombreCompleto },
     { etiqueta: "Teléfono", texto: patient.telefono },
     { etiqueta: "Correo", texto: patient.correoElectronico },
-    { etiqueta: "Fecha", texto: parsed ? fechaLarga(parsed) : cita.fechaHora },
+    ...(mostrarAntes ? [{
+      etiqueta: "Antes",
+      texto: fechaHoraLarga(fechaAnterior!),
+      html: `<span style="text-decoration:line-through;color:${COLOR_TENUE};">${escapeHtml(fechaHoraLarga(fechaAnterior!))}</span>`
+    }] : []),
+    ...(evento === "CANCELADA" ? [{ etiqueta: "Motivo de la cancelación", texto: motivoCancelacion }] : []),
+    { etiqueta: mostrarAntes ? "Ahora" : "Fecha", texto: parsed ? fechaLarga(parsed) : cita.fechaHora },
     { etiqueta: "Hora", texto: parsed ? horaConDuracion(parsed, cita.duracionMinutos) : null },
     { etiqueta: "Servicio", texto: servicio },
     { etiqueta: "Modalidad", texto: modalidadTexto(cita) },
@@ -452,7 +482,7 @@ export function renderCitaEmailProfesional(params: {
 
   const bodyHtml = `
     ${parrafo(`Estimado(a) ${escapeHtml(professional.nombre)},`)}
-    ${parrafo("Se registró una nueva cita a través de la página de reservas en línea.", "margin-bottom:12px;")}
+    ${parrafo(escapeHtml(intro), "margin-bottom:12px;")}
     <p style="margin:0 0 16px 0;">${badge(estadoBadge.texto, estadoBadge.fondo, estadoBadge.color)}</p>
     ${tarjetaDetalles(filas)}
     ${urlAgenda ? boton(company, urlAgenda, "Abrir agenda") : ""}
@@ -461,6 +491,7 @@ export function renderCitaEmailProfesional(params: {
 
   const text = [
     title,
+    ...(evento !== "NUEVA" ? [intro] : []),
     `Estado: ${estadoBadge.texto}`,
     "",
     textoDetalles(filas),

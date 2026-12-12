@@ -124,7 +124,7 @@ export default function PublicBooking() {
   const [cedula, setCedula] = useState('');
   const [tipoIdentificacion, setTipoIdentificacion] = useState<'01' | '02' | '03' | '04' | 'EXT'>('01');
   const [nombreCompleto, setNombreCompleto] = useState('');
-  const [fechaNacimiento, setFechaNacimiento] = useState('1995-01-01');
+  const [fechaNacimiento, setFechaNacimiento] = useState('');
   const [telefono, setTelefono] = useState('');
   const [correoElectronico, setCorreoElectronico] = useState('');
   const [pacienteEncontrado, setPacienteEncontrado] = useState(false);
@@ -246,7 +246,7 @@ export default function PublicBooking() {
 
   const confirmarCita = () => {
     setError('');
-    if (!cedula.trim() || (!pacienteEncontrado && (!nombreCompleto.trim() || !telefono.trim() || !correoElectronico.trim()))) {
+    if (!cedula.trim() || (!pacienteEncontrado && (!nombreCompleto.trim() || !telefono.trim() || !correoElectronico.trim() || !fechaNacimiento))) {
       setError('Por favor complete todos los campos.');
       return;
     }
@@ -333,6 +333,12 @@ export default function PublicBooking() {
     || `Hola, quisiera solicitar un espacio para una cita ${tipoVisita === 'DOMICILIO' ? 'a domicilio' : `en ${lugarCita}`}${servicio ? ` de ${servicio.nombre}` : ''}.${nombreCompleto.trim() ? ` Mi nombre es ${nombreCompleto.trim()}.` : ''}`;
   const enlaceSolicitud = enlaceWhatsapp(clinica?.whatsappReservas, mensajeSolicitud);
   const enlaceClinicaCerrada = enlaceWhatsapp(clinica?.whatsappReservas, clinica?.mensajeWhatsappReservas || 'Hola, quisiera agendar una cita.');
+  // Enlace personal de gestión de la cita recién creada (el servidor lo devuelve relativo; se completa con el origen
+  // del navegador) y el mensaje de WhatsApp a la clínica que lo incluye. Sin número de WhatsApp no hay botón.
+  const urlGestionCita: string | null = citaCreada?.enlaceGestion ? `${window.location.origin}${citaCreada.enlaceGestion}` : null;
+  const enlaceWhatsappGestion = urlGestionCita
+    ? enlaceWhatsapp(clinica?.whatsappReservas, `Hola, agendé una cita en ${clinica?.nombreComercial ?? 'la clínica'} para el ${fecha} a las ${horaSeleccionada}. Enlace para gestionarla: ${urlGestionCita}`)
+    : null;
 
   // Si la reserva a domicilio es por WhatsApp, no se exige que el profesional tenga ubicación configurada.
   const domicilioDeshabilitado = clinica?.reservaAutoDomicilio !== false && !profesional?.aceptaDomicilio;
@@ -878,8 +884,8 @@ export default function PublicBooking() {
                     <Field label="Teléfono" required>
                       <Input type="tel" required inputMode="tel" autoComplete="tel" value={telefono} onChange={(e: any) => setTelefono(e.target.value)} placeholder="8888-8888" />
                     </Field>
-                    <Field label="Fecha de nacimiento">
-                      <Input type="date" autoComplete="bday" max={fechaLocalHoy()} value={fechaNacimiento} onChange={(e: any) => setFechaNacimiento(e.target.value)} className="px-2.5!" />
+                    <Field label="Fecha de nacimiento" required>
+                      <Input type="date" required autoComplete="bday" max={fechaLocalHoy()} value={fechaNacimiento} onChange={(e: any) => setFechaNacimiento(e.target.value)} className="px-2.5!" />
                     </Field>
                     <Field label="Correo electrónico" required className="sm:col-span-2">
                       <Input type="email" required autoComplete="email" value={correoElectronico} onChange={(e: any) => setCorreoElectronico(e.target.value)} placeholder="nombre@correo.com" />
@@ -929,6 +935,29 @@ export default function PublicBooking() {
                   <p className="text-sm text-warning bg-warning-soft border border-warning/25 rounded-control p-3 max-w-sm mx-auto">
                     Su cita queda pendiente hasta que se confirme. Le avisaremos por correo.
                   </p>
+                )}
+                {urlGestionCita && (
+                  <div className="text-left rounded-card border border-border p-4 sm:p-5 max-w-sm mx-auto space-y-3">
+                    <p className="text-sm text-fg-muted">
+                      Con este enlace personal puede ver, cancelar o reprogramar su cita. Guárdelo y no lo comparta.
+                    </p>
+                    <a
+                      href={urlGestionCita}
+                      className="w-full min-h-12 bg-brand-solid hover:brightness-110 text-brand-fg font-semibold text-sm rounded-control inline-flex items-center justify-center gap-2 transition-[filter] shadow-xs"
+                    >
+                      <Calendar className="w-4 h-4" aria-hidden="true" /> Gestionar mi cita
+                    </a>
+                    {enlaceWhatsappGestion && (
+                      <a
+                        href={enlaceWhatsappGestion}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full min-h-12 bg-success hover:brightness-110 text-white font-semibold text-sm rounded-control inline-flex items-center justify-center gap-2 transition-[filter] shadow-xs"
+                      >
+                        <MessageCircle className="w-4 h-4" aria-hidden="true" /> Enviar el enlace por WhatsApp
+                      </a>
+                    )}
+                  </div>
                 )}
                 <Button variant="outline" onClick={nuevaReserva} className="w-full sm:w-auto">
                   Agendar otra cita

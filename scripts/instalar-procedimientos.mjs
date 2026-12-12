@@ -31,7 +31,11 @@ const TABLAS_AUDITADAS = [
   "cuentas_pagar", "cxp_pagos", "cxp_notas_credito",
   "cuentas_cobrar", "cxc_pagos",
   "saldos_favor_clientes", "saldos_favor_movimientos",
-  "cierres_fiscales", "facturas"
+  "cierres_fiscales", "facturas",
+  // Programa de fidelidad (migración docs/sql/2026-12-11-fidelidad.sql): libro de sellos y tarjetas.
+  "fidelidad_movimientos", "fidelidad_tarjetas",
+  // Historial de cambios de las citas (migración docs/sql/2026-12-11-reservas-autogestion.sql): es una bitácora, no se borra.
+  "citas_historial"
 ];
 const TABLAS_DE_CONTROL = ["auditoria_financiera", "esquema_procedimientos"];
 
@@ -188,7 +192,7 @@ async function main() {
     const existentes = await tablasExistentes(conexion, TABLAS_AUDITADAS);
     const sinTabla = TABLAS_AUDITADAS.filter(t => !existentes.has(t));
     if (sinTabla.length > 0) {
-      return fallar(`Faltan las tablas financieras ${sinTabla.join(", ")}. Aplique las migraciones pendientes de docs/sql y vuelva a correr este comando.`);
+      return fallar(`Faltan las tablas auditadas ${sinTabla.join(", ")} (financieras, de fidelidad o el historial de citas). Aplique las migraciones pendientes de docs/sql (p. ej. 2026-12-11-fidelidad.sql y 2026-12-11-reservas-autogestion.sql) y vuelva a correr este comando.`);
     }
 
     if (soloVerificar) return await verificar(conexion, version, esperados);

@@ -70,6 +70,19 @@ export interface Company {
   reservaAutoDomicilio?: boolean;
   whatsappReservas?: string | null; // solo dígitos con código de país
   mensajeWhatsappReservas?: string | null; // máx. 500 caracteres
+  // Parámetros de la agenda y la reserva en línea (ver src/utils/reservaConfig.ts); sin dato = el valor por defecto.
+  reservaPasoMinutos?: number; // cada cuántos minutos se ofrece un horario de inicio
+  reservaDuracionConsultorioMin?: number; // duración de la cita en consultorio si no se elige servicio
+  reservaDuracionDomicilioMin?: number; // duración de la cita a domicilio si no se elige servicio
+  reservaAnticipacionMinMinutos?: number; // anticipación mínima para reservar en línea
+  reservaDiasMaxAdelanto?: number; // máximo de días de adelanto para reservar en línea
+  maxTiempoTrasladoDefectoMin?: number; // traslado máximo por defecto de un profesional nuevo
+  // Autogestión de la cita por el paciente (1 = sí / 0 = no en los dos primeros); ver src/utils/reservaConfig.ts.
+  reservaPermiteCancelarPaciente?: number;
+  reservaPermiteReprogramarPaciente?: number;
+  reservaCancelacionMinHoras?: number; // horas mínimas de anticipación para cancelar
+  reservaReprogramacionMinHoras?: number; // horas mínimas de anticipación para reprogramar
+  reservaMaxReprogramaciones?: number; // máximo de reprogramaciones de una misma cita
   plazoCreditoClientesDias?: number; // plazo por defecto de las ventas a crédito (editable en cada factura)
   plazoCreditoProveedoresDias?: number; // plazo por defecto de las compras a crédito en CxP
   regimenSimplificado: boolean; // Régimen de Tributación Simplificada: no declara IVA por D-104 (paga cuota fija) — los reportes fiscales muestran esto solo como referencia informativa
@@ -173,6 +186,33 @@ export interface Cita {
   domicilioDetalles?: string | null; // Señas adicionales de la ubicación (≤500)
   origen?: 'PERSONAL' | 'EN_LINEA'; // Solo lectura: lo asigna el servidor
   especialidad?: string | null; // Clínicas con varias especialidades
+  // Autogestión y reprogramación (docs/sql/2026-12-11-reservas-autogestion.sql); solo lectura: los asigna el servidor.
+  idCitaOrigen?: number | null; // cita cancelada o no asistida de la que nace esta cita al reprogramarla
+  reprogramaciones?: number; // veces que se movió esta cita
+  motivoCancelacion?: string | null;
+  canceladaPor?: 'PACIENTE' | 'CLINICA' | null;
+  canceladaEn?: string | null;
+  /** Solo en la respuesta de GET /api/citas/:id/historial: la cita que se creó al reprogramar esta. */
+  idCitaDerivada?: number | null;
+  /** Programa de fidelidad: tarjeta con la que esta cita fue una sesión gratis (sin comprobante). Solo lectura: lo asigna el servidor. */
+  idTarjetaFidelidadCanje?: number | null;
+}
+
+/** Una línea del historial de cambios de una cita (GET /api/citas/:id/historial). */
+export interface CitaHistorialItem {
+  id: number;
+  idCita: number;
+  accion: 'CREADA' | 'REPROGRAMADA' | 'CANCELADA' | 'ESTADO' | 'REPROGRAMADA_DESDE_CANCELADA';
+  estadoAnterior: string | null;
+  estadoNuevo: string | null;
+  fechaHoraAnterior: string | null;
+  fechaHoraNueva: string | null;
+  idProfesionalAnterior: number | null;
+  idProfesionalNuevo: number | null;
+  origen: 'CLINICA' | 'PACIENTE' | 'SISTEMA';
+  idUsuarioActor: number | null;
+  detalle: string | null;
+  creadoEn: string;
 }
 
 // Buzón de correo entrante donde los proveedores envían sus facturas electrónicas (CxP). La
@@ -1198,6 +1238,9 @@ export interface CuentaPagar {
   idCategoriaActivo?: number | null;
   /** Fecha en que el bien empieza a usarse, 'YYYY-MM-DD' (por omisión la de la factura). */
   fechaInicioUso?: string | null;
+  /** Condición del impuesto: '01' crédito, '02' crédito parcial, '03' bien de capital, '04' sin crédito (puede faltar en datos viejos). */
+  /** Tratamiento del IVA: '01' crédito total, '02' parcial, '03' bien de capital, '04' sin crédito fiscal (null = sin clasificar). */
+  condicionImpuesto?: string | null;
   notas: string | null;
   creadaEn: string;
   /** Anulación: cuándo, quién (nombre de usuario) y por qué. */

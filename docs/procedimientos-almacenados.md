@@ -15,7 +15,7 @@ de datos (arreglos en memoria) conserva su lógica en JavaScript.
 | `sp_cxc_aplicar_credito_nota`, `sp_cxc_aplicar_debito_nota` | Efecto de las Notas de Crédito/Débito en la cuenta por cobrar. |
 | `sp_saldo_favor_aplicar`, `sp_saldo_favor_devolver`, `sp_saldo_favor_revertir_nota`, `sp_saldo_favor_crear` | Saldo a favor de los clientes. |
 | `fn_periodo_fiscal_cerrado` y auxiliares (`sp_error`, `sp_periodo_exigir`, `sp_validar_*`, `sp_normalizar_monto_abono`, `fn_fmt_monto`, `fn_iso_ahora`) | Validaciones compartidas. |
-| Triggers `trg_aud_<tabla>_ai / _au / _bd` | Auditoría y bloqueo del borrado físico en `cuentas_pagar`, `cxp_pagos`, `cxp_notas_credito`, `cuentas_cobrar`, `cxc_pagos`, `saldos_favor_clientes`, `saldos_favor_movimientos`, `cierres_fiscales` y `facturas`. |
+| Triggers `trg_aud_<tabla>_ai / _au / _bd` | Auditoría y bloqueo del borrado físico en `cuentas_pagar`, `cxp_pagos`, `cxp_notas_credito`, `cuentas_cobrar`, `cxc_pagos`, `saldos_favor_clientes`, `saldos_favor_movimientos`, `cierres_fiscales`, `facturas`, `fidelidad_tarjetas` y `fidelidad_movimientos` (programa de fidelidad, migración `2026-12-11-fidelidad.sql`) y `citas_historial` (bitácora de cambios de las citas, migración `2026-12-11-reservas-autogestion.sql`). |
 
 Los procedimientos nunca abren ni cierran transacciones: la transacción es de Node
 (`getConnection` → `beginTransaction` → `SET @usuario_app` → `CALL` → `commit`/`rollback`). Los errores se
@@ -30,7 +30,9 @@ reales de `information_schema`, así que siguen los cambios de esquema.
 ## Instalar o actualizar en la VM
 
 1. Migraciones pendientes de `docs/sql` (incluida `2026-12-03-auditoria-financiera.sql`, que crea
-   `auditoria_financiera` y `esquema_procedimientos`), en la consola de MySQL.
+   `auditoria_financiera` y `esquema_procedimientos`), en la consola de MySQL. El instalador exige que existan
+   todas las tablas auditadas (incluidas las de fidelidad y `citas_historial`): aplique antes
+   `2026-12-11-fidelidad` y `2026-12-11-reservas-autogestion`, o se detiene con un mensaje que las nombra.
 2. `git pull`
 3. `npm install`
 4. `npm run db:procedimientos` (idempotente: se puede repetir; con `-- --solo-verificar` solo informa).

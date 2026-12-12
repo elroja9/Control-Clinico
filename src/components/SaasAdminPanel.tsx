@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Company, User, CompanyPayment } from '../data/mockData';
-import { ShieldCheck, ShieldAlert, ShieldOff, Users, History, X, Plus, Building2, RefreshCw, FileText, CalendarClock, Settings2, UserCog } from 'lucide-react';
+import { ShieldCheck, ShieldAlert, ShieldOff, Users, History, X, Plus, Building2, RefreshCw, FileText, CalendarClock, Settings2, UserCog, Gift } from 'lucide-react';
+import { pedirFidelidad, type ConfiguracionFidelidadApi, type TipoTarjetaCompania } from '../utils/fidelidad';
 import { notify, confirmar } from './ui/Feedback';
 import { useDialog } from '../hooks/useDialog';
 import { Badge, type BadgeTone, Button, Card, CardHeader, EmptyState, Field, IconButton, Input, ResponsiveModal, SegmentedControl } from './ui';
@@ -111,6 +112,11 @@ export default function SaasAdminPanel({
 
   // Suscripción (modal)
   const [suscripcionId, setSuscripcionId] = useState<number | null>(null);
+  // Tarjeta de fidelidad de una empresa cliente (Apple Wallet es un extra que solo activa la plataforma)
+  const [fidelidadId, setFidelidadId] = useState<number | null>(null);
+  const [fidelidadTipo, setFidelidadTipo] = useState<TipoTarjetaCompania>('WEB');
+  const [cargandoFidelidad, setCargandoFidelidad] = useState(false);
+  const [guardandoFidelidad, setGuardandoFidelidad] = useState(false);
   const [subMoneda, setSubMoneda] = useState<'CRC' | 'USD'>('CRC');
   const [subMonto, setSubMonto] = useState('');
   const [subDia, setSubDia] = useState('');
@@ -193,6 +199,37 @@ export default function SaasAdminPanel({
     setSubMoneda(company.monedaSuscripcion === 'USD' ? 'USD' : 'CRC');
     setSubMonto(company.montoMensual != null ? String(company.montoMensual) : '');
     setSubDia(company.diaFacturacion != null ? String(company.diaFacturacion) : '');
+  };
+
+  const openFidelidad = async (company: Company) => {
+    setFidelidadId(company.id);
+    setCargandoFidelidad(true);
+    try {
+      const cfg = await pedirFidelidad<ConfiguracionFidelidadApi>(`/api/fidelidad/configuracion?idCompania=${company.id}`);
+      setFidelidadTipo(cfg.fidelidadTipoTarjeta);
+    } catch (err: any) {
+      notify.error(err.message || 'No se pudo leer la configuración de fidelidad.');
+      setFidelidadId(null);
+    } finally {
+      setCargandoFidelidad(false);
+    }
+  };
+
+  const guardarFidelidad = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (fidelidadId == null) return;
+    setGuardandoFidelidad(true);
+    try {
+      await pedirFidelidad<ConfiguracionFidelidadApi>('/api/fidelidad/configuracion', {
+        method: 'PUT', body: { idCompania: fidelidadId, fidelidadTipoTarjeta: fidelidadTipo }
+      });
+      setFidelidadId(null);
+      notify.success('Tarjeta de fidelidad guardada.');
+    } catch (err: any) {
+      notify.error(err.message || 'No se pudo guardar la tarjeta de fidelidad.');
+    } finally {
+      setGuardandoFidelidad(false);
+    }
   };
 
   const guardarSuscripcion = async (e: React.FormEvent) => {
@@ -349,6 +386,7 @@ export default function SaasAdminPanel({
         )}
         {iconoErp('Ver estado de cuenta', <FileText className="w-4 h-4" aria-hidden="true" />, () => openEstadoCuenta(company), !erpConfigurado || !company.erpSincronizadoEn)}
         {iconoErp('Facturar meses por adelantado', <CalendarClock className="w-4 h-4" aria-hidden="true" />, () => openAdelantado(company), !erpConfigurado || !(Number(company.montoMensual) > 0))}
+        {iconoErp('Tarjeta de fidelidad (Web / Apple Wallet)', <Gift className="w-4 h-4" aria-hidden="true" />, () => openFidelidad(company))}
         {iconoErp('Usuarios: bloquear, desbloquear y contraseñas', <UserCog className="w-4 h-4" aria-hidden="true" />, () => abrirRestablecer(company.id))}
         {iconoErp('Historial de pagos manuales', <History className="w-4 h-4" aria-hidden="true" />, () => openPayments(company))}
       </div>
@@ -520,6 +558,38 @@ export default function SaasAdminPanel({
             </div>
             <p className="text-xs text-fg-muted">
               Al guardar, los datos se envían al ERP, que emite cada mes la factura a crédito de la suscripción.
+            </p>
+          </form>
+        </ResponsiveModal>
+
+        {/* Tarjeta de fidelidad: Web o Web + Apple Wallet (extra que solo activa la plataforma) */}
+        <ResponsiveModal
+          open={fidelidadId != null}
+          onClose={() => !guardandoFidelidad && setFidelidadId(null)}
+          title={`Tarjeta de fidelidad · ${companies.find(c => c.id === fidelidadId)?.nombreComercial ?? ''}`}
+          icon={<Gift />}
+          size="sm"
+          closeDisabled={guardandoFidelidad}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setFidelidadId(null)} disabled={guardandoFidelidad}>Cancelar</Button>
+              <Button type="submit" form="form-fidelidad-saas" loading={guardandoFidelidad} disabled={cargandoFidelidad}>Guardar</Button>
+            </>
+          }
+        >
+          <form id="form-fidelidad-saas" onSubmit={guardarFidelidad} className="space-y-4">
+            <Field label="Tarjeta de fidelidad">
+              {() => (
+                <SegmentedControl
+                  ariaLabel="Tipo de tarjeta de fidelidad"
+                  value={fidelidadTipo}
+                  onChange={(v: string) => setFidelidadTipo(v as TipoTarjetaCompania)}
+                  options={[{ value: 'WEB', label: 'Web' }, { value: 'WEB_WALLET', label: 'Web + Apple Wallet' }]}
+                />
+              )}
+            </Field>
+            <p className="text-xs text-fg-muted">
+              Apple Wallet es un servicio adicional. Por ahora solo queda registrada la opción: la generación del pase de Apple Wallet aún no está disponible.
             </p>
           </form>
         </ResponsiveModal>

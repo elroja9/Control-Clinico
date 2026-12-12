@@ -26,6 +26,10 @@ import {
   FolderOpen,
   BookOpen,
   FileSearch,
+  Gift,
+  Inbox,
+  Truck,
+  ChevronDown,
   type LucideIcon
 } from 'lucide-react';
 import { notify, confirmar } from './components/ui/Feedback';
@@ -39,6 +43,7 @@ import { Badge } from './components/ui/Badge';
 import { Skeleton } from './components/ui/Skeleton';
 import { Button } from './components/ui/Button';
 import { IconButton } from './components/ui/IconButton';
+import { ResponsiveModal } from './components/ui/ResponsiveModal';
 import { Input } from './components/ui/Input';
 import { Card } from './components/ui/Card';
 import { EmptyState } from './components/ui/EmptyState';
@@ -98,6 +103,8 @@ import ConsultationForm from './components/ConsultationForm';
 import ReportView from './components/ReportView';
 import LoginView, { type BanderasSesion } from './components/LoginView';
 import AgendaCalendar from './components/AgendaCalendar';
+import FidelidadPacientePanel from './components/FidelidadPacientePanel';
+import { pedirFidelidad, type ConfiguracionFidelidadApi } from './utils/fidelidad';
 import SaasAdminPanel from './components/SaasAdminPanel';
 import MyProfile from './components/MyProfile';
 import CambioContrasenaObligatorio from './components/CambioContrasenaObligatorio';
@@ -106,6 +113,8 @@ import FacturacionManager from './components/FacturacionManager';
 import CxCManager from './components/CxCManager';
 import ProveedorManager from './components/ProveedorManager';
 import CxPManager, { type ImportarXmlResultado } from './components/CxPManager';
+import FacturasRecibidasManager from './components/FacturasRecibidasManager';
+import type { ImportarXmlPayload } from './components/ImportarComprobanteModal';
 import { postConConfirmacionPeriodo } from './utils/periodoCerrado';
 import ReportesFiscales from './components/ReportesFiscales';
 import ReporteriaClinica from './components/ReporteriaClinica';
@@ -127,12 +136,19 @@ const CHART_COLORS = {
   danger: '#be123c'
 } as const;
 
-type TabId = 'dashboard' | 'patients' | 'consultations' | 'agenda' | 'branding' | 'saas-admin' | 'mi-perfil' | 'reservas-online' | 'facturacion' | 'cxp' | 'reportes-fiscales' | 'consultas-hacienda' | 'reporteria' | 'casos' | 'manual';
+type TabId = 'dashboard' | 'patients' | 'consultations' | 'agenda' | 'branding' | 'saas-admin' | 'mi-perfil' | 'reservas-online' | 'facturacion' | 'cxp' | 'cxp-recibidas' | 'proveedores' | 'reportes-fiscales' | 'consultas-hacienda' | 'reporteria' | 'casos' | 'manual';
 
-const TAB_IDS: TabId[] = ['dashboard', 'patients', 'consultations', 'agenda', 'branding', 'saas-admin', 'mi-perfil', 'reservas-online', 'facturacion', 'cxp', 'reportes-fiscales', 'consultas-hacienda', 'reporteria', 'casos', 'manual'];
+const TAB_IDS: TabId[] = ['dashboard', 'patients', 'consultations', 'agenda', 'branding', 'saas-admin', 'mi-perfil', 'reservas-online', 'facturacion', 'cxp', 'cxp-recibidas', 'proveedores', 'reportes-fiscales', 'consultas-hacienda', 'reporteria', 'casos', 'manual'];
 
 // Pestañas permitidas al rol Contador (finanzas + perfil + manual).
-const TABS_CONTADOR: TabId[] = ['facturacion', 'cxp', 'reportes-fiscales', 'consultas-hacienda', 'mi-perfil', 'manual'];
+const TABS_CONTADOR: TabId[] = ['facturacion', 'cxp', 'cxp-recibidas', 'proveedores', 'reportes-fiscales', 'consultas-hacienda', 'mi-perfil', 'manual'];
+
+// Ítems padre del menú (desplegables): id del padre → pestañas hijas. Sirve para expandirlo solo
+// cuando la pestaña activa es una de sus hijas.
+type GrupoNavId = `grupo-${string}`;
+const GRUPOS_NAV: Record<GrupoNavId, TabId[]> = {
+  'grupo-cxp': ['cxp', 'cxp-recibidas', 'proveedores']
+};
 
 const SIN_BANDERAS: BanderasSesion = { esSaasAdmin: false, esCompaniaPlataforma: false };
 
@@ -160,12 +176,16 @@ const sumarDiasFecha = (fecha: string, dias: number) => {
 const fechaCorta = (fecha: string) => fecha.split('-').reverse().join('/');
 
 interface NavItem {
-  id: TabId;
+  id: TabId | GrupoNavId;
   label: string;
+  /** Título de la barra superior cuando difiere de la etiqueta del menú. */
+  titulo?: string;
   icon: LucideIcon;
   iconClass?: string;
   badge?: string | number;
   badgeClass?: string;
+  /** Si trae hijos, el ítem es un padre desplegable (no navega por sí mismo). */
+  children?: NavItem[];
 }
 
 export default function App() {
@@ -279,6 +299,15 @@ export default function App() {
       .finally(() => setAuthChecked(true));
   }, []);
 
+  // Pendientes de la bandeja de comprobantes recibidos (insignia del menú). Se refresca tras
+  // importar, descartar o revisar el correo.
+  const recargarFacturasCorreoPendientes = () => {
+    fetch('/api/facturas-correo/resumen')
+      .then(res => { if (!res.ok) throw new Error('API error'); return res.json(); })
+      .then(data => { if (typeof data?.pendientes === 'number') setFacturasCorreoPendientes(data.pendientes); })
+      .catch(() => console.log('No se pudo cargar el resumen de facturas recibidas'));
+  };
+
   // --- Tenant data load: only once there's a logged-in session, since every one of these
   // endpoints now requires auth and is scoped server-side to the current user's company ---
   useEffect(() => {
@@ -374,6 +403,8 @@ export default function App() {
       .then(data => { if (data) setCxp(data); })
       .catch(err => console.log("MySQL offline, no CxP history available"));
 
+    recargarFacturasCorreoPendientes();
+
     if (!esContador) {
       fetch('/api/casos')
         .then(res => { if (!res.ok) throw new Error("API error"); return res.json(); })
@@ -468,6 +499,12 @@ export default function App() {
   // App Navigation Tabs (sincronizadas con el hash de la URL, ver tabFromHash)
   const [activeTabState, setActiveTabState] = useState<TabId>(tabFromHash);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  // Ítems padre del menú que están desplegados (se abren solos si la pestaña activa es una hija).
+  const [gruposNavAbiertos, setGruposNavAbiertos] = useState<string[]>([]);
+  // Comprobantes recibidos por correo aún sin importar ni descartar (insignia del submenú).
+  const [facturasCorreoPendientes, setFacturasCorreoPendientes] = useState(0);
+  // Proveedor elegido en "Ver cuentas": CxPManager lo consume al abrirse.
+  const [idProveedorFiltroCxp, setIdProveedorFiltroCxp] = useState<number | null>(null);
 
   // El Contador solo ve estas pestañas: cualquier otra (hash manual, enlace viejo) cae en Facturación.
   // El servidor además le niega los datos clínicos (lista blanca por rol), esto es solo la capa visual.
@@ -478,11 +515,39 @@ export default function App() {
     if ((esContador || legalSinPestana) && activeTab !== activeTabState) window.location.hash = `/${activeTab}`;
   }, [esContador, legalSinPestana, activeTab, activeTabState]);
 
+  // Programa de fidelidad de la clínica (Contador y plataforma no lo usan). Se relee al cambiar de pestaña para que
+  // activarlo o apagarlo en Configuración se refleje en la agenda y en los expedientes sin recargar la página.
+  const [fidelidadActiva, setFidelidadActiva] = useState(false);
+  const [fidelidadPaciente, setFidelidadPaciente] = useState<Patient | null>(null);
+  useEffect(() => {
+    if (!currentUser || currentUser.debeCambiarContrasena || esContador || esCompaniaPlataforma) { setFidelidadActiva(false); return; }
+    let cancelado = false;
+    pedirFidelidad<ConfiguracionFidelidadApi>('/api/fidelidad/configuracion')
+      .then(cfg => { if (!cancelado) setFidelidadActiva(cfg.fidelidadActiva); })
+      .catch(() => { if (!cancelado) setFidelidadActiva(false); });
+    return () => { cancelado = true; };
+  }, [currentUser?.id, currentUser?.debeCambiarContrasena, esContador, esCompaniaPlataforma, activeTab]);
+
+  // Releer las citas (tras canjear una sesión gratis la cita cambia de estado en el servidor).
+  const recargarCitas = () => {
+    fetch('/api/citas')
+      .then(res => { if (!res.ok) throw new Error('API error'); return res.json(); })
+      .then(data => { if (Array.isArray(data)) setCitas(data); })
+      .catch(() => console.log('No se pudo refrescar citas'));
+  };
+
   const setActiveTab = (tab: TabId) => {
     setActiveTabState(tab);
     if (tabFromHash() !== tab) window.location.hash = `/${tab}`;
     window.scrollTo({ top: 0 });
   };
+
+  // Si la pestaña activa es hija de un ítem padre del menú, se despliega (también con #/cxp-recibidas).
+  useEffect(() => {
+    const padres = (Object.keys(GRUPOS_NAV) as GrupoNavId[]).filter(g => GRUPOS_NAV[g].includes(activeTab));
+    if (padres.length === 0) return;
+    setGruposNavAbiertos(prev => (padres.every(p => prev.includes(p)) ? prev : [...prev, ...padres.filter(p => !prev.includes(p))]));
+  }, [activeTab]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -865,6 +930,46 @@ export default function App() {
       return exists ? sinProvisional.map(c => c.id === cita.id ? cita : c) : [...sinProvisional, cita];
     });
     return advertencia ? { ...cita, advertencia } : cita;
+  };
+
+  // Cancela una cita con motivo obligatorio (el servidor registra quién y por qué en el historial).
+  const handleCancelarCita = async (cita: Cita, motivo: string): Promise<Cita> => {
+    let res: Response;
+    try {
+      res = await fetch(`/api/citas/${cita.id}/cancelar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ motivo })
+      });
+    } catch (err) {
+      console.error('Error cancelando la cita:', err);
+      throw new Error('No se pudo conectar con el servidor para cancelar la cita.');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo cancelar la cita.');
+    const cancelada = data as Cita;
+    setCitas(prev => prev.map(c => c.id === cancelada.id ? cancelada : c));
+    return cancelada;
+  };
+
+  // Reprograma una cita cancelada o no asistida: el servidor deja la original como está y crea una cita nueva enlazada.
+  const handleReprogramarCita = async (cita: Cita, fechaHora: string, idUsuarioNutricionista: number): Promise<Cita & { advertencia?: string }> => {
+    let res: Response;
+    try {
+      res = await fetch(`/api/citas/${cita.id}/reprogramar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fechaHora, idUsuarioNutricionista })
+      });
+    } catch (err) {
+      console.error('Error reprogramando la cita:', err);
+      throw new Error('No se pudo conectar con el servidor para reprogramar la cita.');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'No se pudo reprogramar la cita.');
+    const { advertencia, ...nueva } = data as Cita & { advertencia?: string };
+    setCitas(prev => prev.some(c => c.id === nueva.id) ? prev.map(c => c.id === nueva.id ? nueva : c) : [...prev, nueva]);
+    return advertencia ? { ...nueva, advertencia } : nueva;
   };
 
   const handleSaveCalendarBlock = (block: CalendarBlock) => {
@@ -1260,8 +1365,9 @@ export default function App() {
       : c));
   };
 
-  const handleImportarXmlCxp = async (xmlTexto: string, alimentaInventario: boolean, idFacturaCorreo?: number): Promise<ImportarXmlResultado> => {
-    const { ok, data } = await postConConfirmacionPeriodo('/api/cxp/importar-xml', { xmlTexto, alimentaInventario, ...(idFacturaCorreo ? { idFacturaCorreo } : {}) });
+  const handleImportarXmlCxp = async (payload: ImportarXmlPayload): Promise<ImportarXmlResultado> => {
+    const { alimentaInventario, idFacturaCorreo, ...resto } = payload;
+    const { ok, data } = await postConConfirmacionPeriodo('/api/cxp/importar-xml', { ...resto, alimentaInventario, ...(idFacturaCorreo ? { idFacturaCorreo } : {}) });
     if (!ok) throw new Error(data.error || 'No se pudo importar el archivo XML.');
     if (data.proveedor) {
       setProveedores(prev => {
@@ -1584,7 +1690,16 @@ export default function App() {
       label: 'Finanzas',
       items: [
         { id: 'facturacion', label: 'Facturación', icon: Receipt, badge: facturas.filter(f => f.idCompania === selectedCompanyId).length },
-        { id: 'cxp', label: 'Cuentas por Pagar', icon: Landmark, badge: cxp.filter(c => c.idCompania === selectedCompanyId && c.estado === 'PENDIENTE').length },
+        {
+          id: 'grupo-cxp',
+          label: 'Cuentas por Pagar',
+          icon: Landmark,
+          children: [
+            { id: 'cxp', label: 'Por pagar', titulo: 'Cuentas por pagar', icon: Landmark, badge: cxp.filter(c => c.idCompania === selectedCompanyId && c.estado === 'PENDIENTE').length },
+            { id: 'cxp-recibidas', label: 'Recibidas', titulo: 'Facturas recibidas', icon: Inbox, badge: facturasCorreoPendientes, badgeClass: 'bg-amber-100 text-amber-800' },
+            { id: 'proveedores', label: 'Proveedores', titulo: 'Proveedores', icon: Truck }
+          ]
+        },
         { id: 'reportes-fiscales', label: 'Reportes Fiscales', icon: FileSpreadsheet },
         { id: 'consultas-hacienda', label: 'Consultas Hacienda', icon: FileSearch },
         // Reportería cuenta pacientes y sesiones clínicas
@@ -1603,14 +1718,25 @@ export default function App() {
   ];
 
   // El Contador solo ve Finanzas (Facturación, CxP, Reportes Fiscales) más Mi Perfil y Manual.
+  const permitidoAlContador = (item: NavItem): NavItem | null => {
+    if (!item.children) return TABS_CONTADOR.includes(item.id as TabId) ? item : null;
+    const hijos = item.children.filter(h => TABS_CONTADOR.includes(h.id as TabId));
+    return hijos.length > 0 ? { ...item, children: hijos } : null;
+  };
   const navGroups = esContador
     ? navGroupsTodos
-        .map(g => ({ ...g, items: g.items.filter(i => TABS_CONTADOR.includes(i.id)) }))
+        .map(g => ({ ...g, items: g.items.map(permitidoAlContador).filter((i): i is NavItem => i !== null) }))
         .filter(g => g.items.length > 0)
     : navGroupsTodos;
 
-  const badgeLabel = (id: TabId) =>
-    id === 'agenda' ? 'citas sin confirmar' : id === 'cxp' ? 'cuentas pendientes' : id === 'facturacion' ? 'comprobantes' : id === 'casos' ? 'documentos pendientes' : 'registros';
+  // Hojas del menú (los padres desplegables solo agrupan): para el título de la sección.
+  const itemsNavPlanos = navGroups.flatMap(g => g.items.flatMap(i => i.children ?? [i]));
+
+  const badgeLabel = (id: NavItem['id']) =>
+    id === 'agenda' ? 'citas sin confirmar' : id === 'cxp' ? 'cuentas pendientes' : id === 'cxp-recibidas' ? 'facturas por revisar' : id === 'grupo-cxp' ? 'pendientes' : id === 'facturacion' ? 'comprobantes' : id === 'casos' ? 'documentos pendientes' : 'registros';
+
+  const alternarGrupoNav = (id: string) =>
+    setGruposNavAbiertos(prev => (prev.includes(id) ? prev.filter(g => g !== id) : [...prev, id]));
 
   const hayFormularioAbierto = !!activeConsultationPatient || isAddingPatient || !!editingPatient;
 
@@ -1639,40 +1765,84 @@ export default function App() {
 
   const vistaSecundariaAbierta = hayFormularioAbierto || !!selectedReportConsultation;
 
+  // Un ítem del menú: hoja (navega) o padre (despliega a sus hijos). `hijo` los sangra un nivel.
+  const renderNavItem = (item: NavItem, hijo = false) => {
+    const Icon = item.icon;
+
+    if (item.children) {
+      const abierto = gruposNavAbiertos.includes(item.id);
+      const idLista = `nav-sub-${item.id}`;
+      const hijaActiva = item.children.some(h => h.id === activeTab) && !vistaSecundariaAbierta;
+      // Plegado, el padre resume la insignia de sus hijos para no ocultar pendientes.
+      const sumaBadges = item.children.reduce((s, h) => s + (typeof h.badge === 'number' ? h.badge : 0), 0);
+      return (
+        <li key={item.id}>
+          <button
+            type="button"
+            onClick={() => alternarGrupoNav(item.id)}
+            aria-expanded={abierto}
+            aria-controls={idLista}
+            className={`relative w-full min-h-10 flex items-center justify-between gap-2 pl-4 pr-3 py-2 rounded-control text-sm font-medium transition-colors duration-150 ${
+              hijaActiva && !abierto ? 'bg-brand/10 text-brand-ink font-semibold' : 'text-fg-muted hover:bg-surface-muted hover:text-fg'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <Icon className={`w-4.5 h-4.5 shrink-0 ${hijaActiva ? 'text-brand' : item.iconClass ?? 'text-fg-subtle'}`} aria-hidden="true" />
+              <span className="truncate">{item.label}</span>
+            </span>
+            <span className="flex items-center gap-1.5 shrink-0">
+              {!abierto && sumaBadges > 0 && (
+                <span className="text-caption px-2 py-0.5 rounded-full font-semibold tabular-nums bg-surface-muted text-fg-muted">
+                  {sumaBadges}
+                  <span className="sr-only"> {badgeLabel(item.id)}</span>
+                </span>
+              )}
+              <ChevronDown className={`w-4 h-4 text-fg-subtle transition-transform duration-150 ${abierto ? 'rotate-180' : ''}`} aria-hidden="true" />
+            </span>
+          </button>
+          {abierto && (
+            <ul id={idLista} className="mt-0.5 space-y-0.5">
+              {item.children.map(h => renderNavItem(h, true))}
+            </ul>
+          )}
+        </li>
+      );
+    }
+
+    const active = activeTab === item.id && !vistaSecundariaAbierta;
+    return (
+      <li key={item.id}>
+        <button
+          type="button"
+          onClick={() => navigateTo(item.id as TabId)}
+          aria-current={active ? 'page' : undefined}
+          className={`relative w-full min-h-10 flex items-center justify-between gap-2 ${hijo ? 'pl-9' : 'pl-4'} pr-3 py-2 rounded-control text-sm font-medium transition-colors duration-150 ${
+            active ? 'bg-brand/10 text-brand-ink font-semibold' : 'text-fg-muted hover:bg-surface-muted hover:text-fg'
+          }`}
+        >
+          {active && <span className="absolute left-0 top-2 bottom-2 w-1 rounded-full bg-brand" aria-hidden="true" />}
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Icon className={`${hijo ? 'w-4 h-4' : 'w-4.5 h-4.5'} shrink-0 ${active ? 'text-brand' : item.iconClass ?? 'text-fg-subtle'}`} aria-hidden="true" />
+            <span className="truncate">{item.label}</span>
+          </span>
+          {item.badge !== undefined && !(hijo && item.badge === 0) && (
+            <span className={`shrink-0 text-caption px-2 py-0.5 rounded-full font-semibold tabular-nums ${active ? 'bg-brand/15 text-brand-ink' : item.badgeClass ?? 'bg-surface-muted text-fg-muted'}`}>
+              {item.badge}
+              <span className="sr-only"> {badgeLabel(item.id)}</span>
+            </span>
+          )}
+        </button>
+      </li>
+    );
+  };
+
   const renderNav = () => (
     <nav aria-label="Secciones de la aplicación" className="space-y-5">
       {navGroups.map(group => (
         <div key={group.label}>
           <span className="text-caption font-semibold text-fg-subtle uppercase tracking-widest px-3 block mb-1.5">{group.label}</span>
           <ul className="space-y-0.5">
-            {group.items.map(item => {
-              const active = activeTab === item.id && !vistaSecundariaAbierta;
-              const Icon = item.icon;
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    onClick={() => navigateTo(item.id)}
-                    aria-current={active ? 'page' : undefined}
-                    className={`relative w-full min-h-10 flex items-center justify-between gap-2 pl-4 pr-3 py-2 rounded-control text-sm font-medium transition-colors duration-150 ${
-                      active ? 'bg-brand/10 text-brand-ink font-semibold' : 'text-fg-muted hover:bg-surface-muted hover:text-fg'
-                    }`}
-                  >
-                    {active && <span className="absolute left-0 top-2 bottom-2 w-1 rounded-full bg-brand" aria-hidden="true" />}
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <Icon className={`w-4.5 h-4.5 shrink-0 ${active ? 'text-brand' : item.iconClass ?? 'text-fg-subtle'}`} aria-hidden="true" />
-                      <span className="truncate">{item.label}</span>
-                    </span>
-                    {item.badge !== undefined && (
-                      <span className={`shrink-0 text-caption px-2 py-0.5 rounded-full font-semibold tabular-nums ${active ? 'bg-brand/15 text-brand-ink' : item.badgeClass ?? 'bg-surface-muted text-fg-muted'}`}>
-                        {item.badge}
-                        <span className="sr-only"> {badgeLabel(item.id)}</span>
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
+            {group.items.map(item => renderNavItem(item))}
           </ul>
         </div>
       ))}
@@ -1691,7 +1861,7 @@ export default function App() {
     ? 'Consulta'
     : isAddingPatient || editingPatient
     ? (esLegal ? (editingPatient ? 'Editar cliente' : 'Nuevo cliente') : (editingPatient ? 'Editar expediente' : 'Nuevo expediente'))
-    : navGroups.flatMap(g => g.items).find(i => i.id === activeTab)?.label ?? activeCompany.nombreComercial;
+    : (() => { const it = itemsNavPlanos.find(i => i.id === activeTab); return it ? (it.titulo ?? it.label) : activeCompany.nombreComercial; })();
 
   // Color de marca de la clínica expuesto como variable CSS (los tonos se derivan con color-mix en index.css)
   const brandStyle = { '--brand': activeCompany.colorPrimario || activeCompany.colorSidebar || '#0f766e' } as CSSProperties;
@@ -1853,7 +2023,7 @@ export default function App() {
           profesionalNombre={
             (citaDeReporte && users.find(u => u.id === citaDeReporte.idUsuarioNutricionista)?.nombre) || currentUser.nombre
           }
-          citaVinculada={citaDeReporte ? { id: citaDeReporte.id, idServicio: citaDeReporte.idServicio ?? null } : null}
+          citaVinculada={citaDeReporte ? { id: citaDeReporte.id, idServicio: citaDeReporte.idServicio ?? null, idTarjetaFidelidadCanje: citaDeReporte.idTarjetaFidelidadCanje ?? null } : null}
           consultation={selectedReportConsultation}
           patient={patients.find(p => p.id === selectedReportConsultation.idPaciente) || patients[0]}
           company={activeCompany}
@@ -2245,6 +2415,14 @@ export default function App() {
                             </div>
 
                             <div className="flex -mr-2 -mt-2 shrink-0">
+                              {fidelidadActiva && !esContador && (
+                                <IconButton
+                                  label={`Fidelidad de ${p.nombreCompleto}`}
+                                  title="Tarjeta de fidelidad"
+                                  icon={<Gift className="w-4 h-4" aria-hidden="true" />}
+                                  onClick={() => setFidelidadPaciente(p)}
+                                />
+                              )}
                               <IconButton
                                 label={`Editar datos de ${p.nombreCompleto}`}
                                 title="Editar datos personales"
@@ -2352,6 +2530,28 @@ export default function App() {
                       );
                     })}
                   </div>
+                )}
+
+                {/* Tarjeta de fidelidad del paciente (no la ve el Contador ni una clínica con el programa apagado) */}
+                {fidelidadActiva && !esContador && (
+                  <ResponsiveModal
+                    open={fidelidadPaciente != null}
+                    onClose={() => setFidelidadPaciente(null)}
+                    title={fidelidadPaciente ? `Fidelidad · ${fidelidadPaciente.nombreCompleto}` : 'Fidelidad'}
+                    icon={<Gift aria-hidden="true" />}
+                    size="lg"
+                  >
+                    {fidelidadPaciente && (
+                      <FidelidadPacientePanel
+                        idPaciente={fidelidadPaciente.id}
+                        nombrePaciente={fidelidadPaciente.nombreCompleto}
+                        telefono={fidelidadPaciente.telefono}
+                        esAdministrador={currentUser.rol === 'Administrador'}
+                        citas={citas}
+                        onCanje={recargarCitas}
+                      />
+                    )}
+                  </ResponsiveModal>
                 )}
 
               </div>
@@ -2558,28 +2758,45 @@ export default function App() {
               </div>
             )}
 
-            {/* ================= CUENTAS POR PAGAR (CXP) + PROVEEDORES ================= */}
+            {/* ================= CUENTAS POR PAGAR (CXP) ================= */}
             {activeTab === 'cxp' && (
-              <div className="space-y-5">
-                <ProveedorManager
-                  proveedores={proveedores.filter(p => p.idCompania === selectedCompanyId)}
-                  onSaveProveedor={handleSaveProveedor}
-                  soloLectura={esContador}
-                />
-                <CxPManager
-                  cxp={cxp.filter(c => c.idCompania === selectedCompanyId)}
-                  proveedores={proveedores.filter(p => p.idCompania === selectedCompanyId)}
-                  articulos={servicios.filter(s => s.idCompania === selectedCompanyId && s.tipo === 'ARTICULO')}
-                  plazoCreditoDefecto={activeCompany.plazoCreditoProveedoresDias}
-                  onCrearCxp={handleCrearCxp}
-                  onClasificarCxp={handleClasificarCxp}
-                  onRegistrarPago={handleRegistrarPagoCxp}
-                  onImportarXml={handleImportarXmlCxp}
-                  onAnularCxp={handleAnularCxp}
-                  onAnularPago={handleAnularPagoCxp}
-                  soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
-                />
-              </div>
+              <CxPManager
+                cxp={cxp.filter(c => c.idCompania === selectedCompanyId)}
+                proveedores={proveedores.filter(p => p.idCompania === selectedCompanyId)}
+                articulos={servicios.filter(s => s.idCompania === selectedCompanyId && s.tipo === 'ARTICULO')}
+                plazoCreditoDefecto={activeCompany.plazoCreditoProveedoresDias}
+                onCrearCxp={handleCrearCxp}
+                onClasificarCxp={handleClasificarCxp}
+                onRegistrarPago={handleRegistrarPagoCxp}
+                onImportarXml={handleImportarXmlCxp}
+                onAnularCxp={handleAnularCxp}
+                onAnularPago={handleAnularPagoCxp}
+                idProveedorFiltro={idProveedorFiltroCxp}
+                onFiltroProveedorConsumido={() => setIdProveedorFiltroCxp(null)}
+                soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
+              />
+            )}
+
+            {/* ================= FACTURAS RECIBIDAS (bandeja de correo con detalle e importación) ================= */}
+            {activeTab === 'cxp-recibidas' && (
+              <FacturasRecibidasManager
+                onImportarXml={handleImportarXmlCxp}
+                onCambioPendientes={recargarFacturasCorreoPendientes}
+                onVerCuentas={() => { navigateTo('cxp'); }}
+                onIrConfiguracionCorreo={() => { navigateTo('branding', 'correo-entrante'); }}
+                soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
+              />
+            )}
+
+            {/* ================= PROVEEDORES ================= */}
+            {activeTab === 'proveedores' && (
+              <ProveedorManager
+                proveedores={proveedores.filter(p => p.idCompania === selectedCompanyId)}
+                cxp={cxp.filter(c => c.idCompania === selectedCompanyId)}
+                onSaveProveedor={handleSaveProveedor}
+                onVerCuentas={(idProveedor) => { setIdProveedorFiltroCxp(idProveedor); navigateTo('cxp'); }}
+                soloLectura={esContador || !(currentUser.rol === 'Administrador' || esSaasAdmin)}
+              />
             )}
 
             {/* ================= REPORTES FISCALES D-104 / D-101 ================= */}
@@ -2712,7 +2929,11 @@ export default function App() {
                 activeCompanyId={selectedCompanyId}
                 currentUser={currentUser}
                 onSaveCita={handleSaveCita}
+                onCancelarCita={handleCancelarCita}
+                onReprogramarCita={handleReprogramarCita}
                 onTriggerNotification={handleAddNotificationLog}
+                fidelidadActiva={fidelidadActiva && !esContador}
+                onCitaCanjeada={recargarCitas}
                 onStartConsultation={(patient, citaId) => handleStartSoapFromCalendar(patient.id, citaId)}
                 calendarBlocks={calendarBlocks}
                 onSaveCalendarBlock={handleSaveCalendarBlock}

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Patient, User, Cita, CompaniaSmtpConfig, NotificationLog, CalendarBlock, Servicio, Factura, CasoLegal } from '../data/mockData';
+import { Patient, User, Cita, CitaHistorialItem, CompaniaSmtpConfig, NotificationLog, CalendarBlock, Servicio, Factura, CasoLegal } from '../data/mockData';
 import FacturarModal from './FacturarModal';
 import SelectorPersona from './SelectorPersona';
 import { notify, confirmar } from './ui/Feedback';
@@ -11,6 +11,8 @@ import { servicioCompatible } from '../utils/modalidad';
 import { hayVariasEspecialidades, profesionalAtiende, servicioDeEspecialidad } from '../utils/especialidades';
 import { cambioVisibleParaPaciente } from '../utils/citaCambios';
 import { formatearColones, ivaEfectivo, precioConIva } from '../utils/precios';
+import { bloqueoSolapa, aMinutos as aMinutosDelDia } from '../utils/bloqueos';
+import { pedirFidelidad, type TarjetaFidelidadApi, type TarjetasPacienteApi } from '../utils/fidelidad';
 import {
   Calendar as CalendarIcon,
   Clock,
@@ -37,7 +39,10 @@ import {
   Ban,
   Receipt,
   Home,
-  Building2
+  Building2,
+  History,
+  RotateCcw,
+  Gift
 } from 'lucide-react';
 
 function urlUbicacionCita(cita: Cita): string | null {
@@ -62,6 +67,10 @@ interface AgendaCalendarProps {
   // Devuelve la cita guardada (id real del servidor) y una advertencia opcional; rechaza con el
   // mensaje de error del servidor.
   onSaveCita: (cita: Cita) => Promise<Cita & { advertencia?: string }>;
+  // Cancela con motivo obligatorio (POST /api/citas/:id/cancelar) y devuelve la cita cancelada.
+  onCancelarCita: (cita: Cita, motivo: string) => Promise<Cita>;
+  // Reprograma una cita cancelada o no asistida: el servidor crea una cita nueva enlazada y la devuelve.
+  onReprogramarCita: (cita: Cita, fechaHora: string, idUsuarioNutricionista: number) => Promise<Cita & { advertencia?: string }>;
   onTriggerNotification: (log: NotificationLog) => void;
   onStartConsultation: (patient: Patient, citaId: number) => void;
   calendarBlocks: CalendarBlock[];
@@ -95,6 +104,10 @@ interface AgendaCalendarProps {
   citaInicial?: { idPaciente: number; idCaso: number | null } | null;
   /** Se invoca al abrir el formulario prellenado, para que quien lo pidió limpie la solicitud. */
   onCitaInicialConsumida?: () => void;
+  /** El programa de fidelidad de la clínica está activo (permite canjear una sesión gratis desde la cita). */
+  fidelidadActiva?: boolean;
+  /** Se llama tras canjear una sesión gratis (la cita cambió de estado en el servidor) para releer las citas. */
+  onCitaCanjeada?: () => void;
 }
 
 export default function AgendaCalendar({
@@ -106,6 +119,8 @@ export default function AgendaCalendar({
   activeCompanyId,
   currentUser,
   onSaveCita,
+  onCancelarCita,
+  onReprogramarCita,
   onTriggerNotification,
   onStartConsultation,
   calendarBlocks,
@@ -123,7 +138,9 @@ export default function AgendaCalendar({
   especialidades = [],
   casos = [],
   citaInicial = null,
-  onCitaInicialConsumida
+  onCitaInicialConsumida,
+  fidelidadActiva = false,
+  onCitaCanjeada
 }: AgendaCalendarProps) {
   const persona = terminoPersona(perfilCompania);
   const esLegal = perfilCompania === 'Legal';
@@ -173,6 +190,27 @@ export default function AgendaCalendar({
   // Facturar (modal compartido — ver FacturarModal.tsx — para emitir una Factura
   // Electrónica de Hacienda para una cita)
   const [facturaCita, setFacturaCita] = useState<Cita | null>(null);
+
+  // Cancelar con motivo (modal)
+  const [cancelarCitaAbierta, setCancelarCitaAbierta] = useState(false);
+  const [cancelMotivo, setCancelMotivo] = useState('');
+  const [cancelError, setCancelError] = useState('');
+  const [cancelEnviando, setCancelEnviando] = useState(false);
+
+  // Reprogramar una cita cancelada / no asistida (modal): crea una cita nueva enlazada
+  const [reprogAbierta, setReprogAbierta] = useState(false);
+  const [reprogDoctorId, setReprogDoctorId] = useState<number>(0);
+  const [reprogFecha, setReprogFecha] = useState('');
+  const [reprogHora, setReprogHora] = useState('');
+  const [reprogError, setReprogError] = useState('');
+  const [reprogEnviando, setReprogEnviando] = useState(false);
+
+  // Historial de cambios de la cita abierta (GET /api/citas/:id/historial)
+  const [historialCita, setHistorialCita] = useState<{ historial: CitaHistorialItem[]; citaOrigen: { id: number; fechaHora: string; estadoCita: string } | null; citaDerivada: { id: number; fechaHora: string; estadoCita: string } | null } | null>(null);
+
+  // Fidelidad: tarjetas COMPLETAS del paciente cuyo premio es el servicio de la cita abierta (GET /api/fidelidad/pacientes/:id/tarjetas).
+  const [premiosDisponibles, setPremiosDisponibles] = useState<TarjetaFidelidadApi[]>([]);
+  const [canjeando, setCanjeando] = useState(false);
 
   // Auto-switch view on resize (Responsive view constraints). Solo cambia al cruzar el
   // breakpoint: antes cualquier resize (incluido abrir el teclado en móvil o ajustar la
@@ -280,7 +318,9 @@ export default function AgendaCalendar({
       if (dateStr < b.fechaInicio || dateStr > b.fechaFin) return false;
       if (!b.horaInicio || !b.horaFin) return true;
       if (!timeStr) return false;
-      return timeStr >= b.horaInicio && timeStr < b.horaFin;
+      // Las celdas son de una hora: se marcan si el bloqueo toca cualquier parte de ella.
+      const inicioCelda = aMinutosDelDia(timeStr);
+      return bloqueoSolapa(b, dateStr, inicioCelda, inicioCelda + 60);
     });
   };
 
@@ -369,8 +409,64 @@ export default function AgendaCalendar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [citaInicial]);
 
+  // Historial de la cita abierta. Si no está disponible (migración sin aplicar, sin conexión) simplemente no se muestra.
+  useEffect(() => {
+    if (!isFormOpen || !selectedCita) {
+      setHistorialCita(null);
+      return;
+    }
+    let vigente = true;
+    fetch(`/api/citas/${selectedCita.id}/historial`)
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => { if (vigente) setHistorialCita(data && Array.isArray(data.historial) ? data : null); })
+      .catch(() => { if (vigente) setHistorialCita(null); });
+    return () => { vigente = false; };
+  }, [isFormOpen, selectedCita?.id, selectedCita?.estadoCita, selectedCita?.fechaHora, selectedCita?.idUsuarioNutricionista, citas.length]);
+
+  // Cita abierta con sus datos más recientes (la copia de selectedCita no se actualiza al releer las citas).
+  const citaAbierta = selectedCita ? (citas.find(c => c.id === selectedCita.id) ?? selectedCita) : null;
+  const esSesionGratis = !!citaAbierta && citaAbierta.idTarjetaFidelidadCanje != null;
+
+  // Premios de fidelidad disponibles para la cita abierta: solo si el programa está activo, la cita sigue sin
+  // canjear, no está cancelada ni facturada y su servicio es el premio de alguna tarjeta completa del paciente.
+  useEffect(() => {
+    setPremiosDisponibles([]);
+    if (!fidelidadActiva || !isFormOpen || !citaAbierta || citaAbierta.idTarjetaFidelidadCanje != null || citaAbierta.idServicio == null) return;
+    if (!['PROGRAMADA', 'CONFIRMADA', 'COMPLETADA'].includes(citaAbierta.estadoCita)) return;
+    let vigente = true;
+    pedirFidelidad<TarjetasPacienteApi>(`/api/fidelidad/pacientes/${citaAbierta.idPaciente}/tarjetas`)
+      .then(datos => {
+        if (!vigente || !datos.fidelidadActiva) return;
+        setPremiosDisponibles(datos.tarjetas.filter(t => t.estado === 'COMPLETA' && t.programa.idServicioPremio === citaAbierta.idServicio));
+      })
+      .catch(() => { /* sin fidelidad disponible (sin migrar, sin conexión o sin permiso): simplemente no se ofrece el canje */ });
+    return () => { vigente = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fidelidadActiva, isFormOpen, citaAbierta?.id, citaAbierta?.estadoCita, citaAbierta?.idServicio, citaAbierta?.idTarjetaFidelidadCanje]);
+
+  const handleCanjearSesionGratis = async () => {
+    if (!citaAbierta || premiosDisponibles.length === 0 || canjeando) return;
+    const tarjeta = premiosDisponibles[0];
+    if (!(await confirmar({
+      title: 'Canjear sesión gratis',
+      message: `La cita quedará completada como sesión gratis (${tarjeta.programa.nombre}) y no se factura. ¿Desea continuar?`,
+      confirmText: 'Canjear'
+    }))) return;
+    setCanjeando(true);
+    try {
+      await pedirFidelidad(`/api/fidelidad/tarjetas/${tarjeta.id}/canjear`, { method: 'POST', body: { idCita: citaAbierta.id } });
+      notify.success('Sesión gratis registrada. La cita quedó completada y no se factura.');
+      setIsFormOpen(false);
+      onCitaCanjeada?.();
+    } catch (err: any) {
+      setFormError(err.message || 'No se pudo canjear la sesión gratis.');
+    } finally {
+      setCanjeando(false);
+    }
+  };
+
   // Open edit form
-  const handleOpenEditCita = (cita: Cita, e?: { stopPropagation: () => void }) => {
+  const handleOpenEditCita =(cita: Cita, e?: { stopPropagation: () => void }) => {
     e?.stopPropagation();
     setSelectedCita(cita);
     setFormPatientId(cita.idPaciente.toString());
@@ -518,9 +614,9 @@ export default function AgendaCalendar({
     if (slotChanged) {
       const blockingBlock = calendarBlocks.find(b => {
         if (b.idCompania !== activeCompanyId || b.idUsuarioNutricionista !== formDoctorId) return false;
-        if (formDate < b.fechaInicio || formDate > b.fechaFin) return false;
-        if (!b.horaInicio || !b.horaFin) return true;
-        return formTime >= b.horaInicio && formTime < b.horaFin;
+        // Se compara el intervalo completo de la cita [inicio, inicio + duración), no solo su hora de inicio.
+        const inicioCita = aMinutosDelDia(formTime);
+        return bloqueoSolapa(b, formDate, inicioCita, inicioCita + formDuration);
       });
       if (blockingBlock) {
         setFormError(`Este horario está bloqueado${blockingBlock.motivo ? `: ${blockingBlock.motivo}` : '.'} Elige otra fecha/hora.`);
@@ -615,28 +711,34 @@ export default function AgendaCalendar({
         tipoNotif = 'MODIFICACION';
       }
 
-      fetch('/api/notifications/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tipo: 'CITA',
-          idCompania: activeCompanyId,
-          tipoNotif,
-          patient,
-          cita: citaGuardada,
-          estadoCita: citaGuardada.estadoCita
-        })
-      })
-        .then(async (res) => {
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || 'No se pudo enviar la notificación.');
-          onTriggerNotification(data);
-        })
-        .catch((err: any) => {
-          console.error('Error enviando notificación SMTP:', err);
-          notify.warning('La cita se guardó, pero no se pudo enviar el aviso por correo. Revise Personalizar Clínica › Correo SMTP.');
-        });
+      enviarNotificacionCita(tipoNotif, patient, citaGuardada);
     }
+  };
+
+  // Aviso por correo al paciente (confirmación, cancelación o modificación). El servidor agrega el enlace de
+  // gestión y, en una reprogramación, la fecha anterior; un fallo aquí nunca deshace lo ya guardado.
+  const enviarNotificacionCita = (tipoNotif: 'CONFIRMACION' | 'CANCELACION' | 'MODIFICACION', patient: Patient, cita: Cita) => {
+    fetch('/api/notifications/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tipo: 'CITA',
+        idCompania: activeCompanyId,
+        tipoNotif,
+        patient,
+        cita,
+        estadoCita: cita.estadoCita
+      })
+    })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'No se pudo enviar la notificación.');
+        onTriggerNotification(data);
+      })
+      .catch((err: any) => {
+        console.error('Error enviando notificación SMTP:', err);
+        notify.warning('La cita se guardó, pero no se pudo enviar el aviso por correo. Revise Personalizar Clínica › Correo SMTP.');
+      });
   };
 
   // Una cita COMPLETADA que ya tiene una factura real (no simulada/anulada) asociada es
@@ -665,24 +767,104 @@ export default function AgendaCalendar({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Toda cancelación lleva motivo: elegir "Cancelada" en el estado abre el mismo diálogo que el botón Cancelar cita.
+    if (formStatus === 'CANCELADA' && selectedCita && selectedCita.estadoCita !== 'CANCELADA') {
+      await handleCancelarCita();
+      return;
+    }
     if (!(await confirmarCambioEstadoFacturada(selectedCita, formStatus))) return;
     guardarCita(formStatus);
   };
 
-  // Las citas nunca se eliminan de la agenda — solo cambian a estado
-  // CANCELADA (conserva el historial y dispara la notificación de
-  // cancelación al paciente, igual que si se cambiara el estado a mano).
+  // Las citas nunca se eliminan de la agenda — solo cambian a estado CANCELADA (conserva el historial y dispara
+  // la notificación de cancelación al paciente). Pide el motivo en un diálogo y usa POST /api/citas/:id/cancelar.
   const handleCancelarCita = async () => {
     if (!selectedCita) return;
     if (!(await confirmarCambioEstadoFacturada(selectedCita, 'CANCELADA'))) return;
-    const ok = await confirmar({
-      title: '¿Cancelar esta cita?',
-      message: `La cita no se elimina: queda en el historial con estado CANCELADA y, si los correos están activos, se avisa al ${persona.minuscula}.`,
-      confirmText: 'Cancelar cita',
-      cancelText: 'Volver',
-      tone: 'danger'
+    setCancelMotivo('');
+    setCancelError('');
+    setCancelarCitaAbierta(true);
+  };
+
+  const confirmarCancelacion = async () => {
+    if (!selectedCita) return;
+    const motivo = cancelMotivo.trim();
+    if (!motivo) {
+      setCancelError('Indique el motivo de la cancelación.');
+      return;
+    }
+    const patient = patients.find(p => p.id === selectedCita.idPaciente);
+    setCancelEnviando(true);
+    setCancelError('');
+    try {
+      const cancelada = await onCancelarCita(selectedCita, motivo);
+      setCancelarCitaAbierta(false);
+      setIsFormOpen(false);
+      notify.success('Cita cancelada.');
+      if (activeSmtp.activo && patient) enviarNotificacionCita('CANCELACION', patient, cancelada);
+    } catch (err: any) {
+      setCancelError(err?.message || 'No se pudo cancelar la cita.');
+    } finally {
+      setCancelEnviando(false);
+    }
+  };
+
+  // Cita nueva que nació de reprogramar la cancelada abierta (si ya existe, no se ofrece reprogramar otra vez).
+  const citaDerivadaDe = (cita: Cita | null) => (cita ? citas.find(c => c.idCitaOrigen === cita.id) : undefined);
+  const textoReprogramacion = (cita: Cita): string | null =>
+    cita.idCitaOrigen ? 'Reprogramada desde otra cita' : citaDerivadaDe(cita) ? 'Reprogramada hacia otra cita' : null;
+
+  const handleAbrirReprogramar = () => {
+    if (!selectedCita) return;
+    const manana = new Date();
+    manana.setDate(manana.getDate() + 1);
+    // Parte del mismo profesional si sigue atendiendo la especialidad de la cita; si no, el primero que la atienda.
+    const conserva = profesionalesDeEmpresa.find(u => u.id === selectedCita.idUsuarioNutricionista && (!variasEspecialidades || profesionalAtiende(u.especialidad, selectedCita.especialidad)));
+    const primero = profesionalesDeEmpresa.find(u => !variasEspecialidades || profesionalAtiende(u.especialidad, selectedCita.especialidad));
+    setReprogDoctorId((conserva ?? primero)?.id ?? 0);
+    setReprogFecha(formatDateString(manana));
+    setReprogHora(selectedCita.fechaHora.split('T')[1] || '09:00');
+    setReprogError('');
+    setReprogAbierta(true);
+  };
+
+  const confirmarReprogramacion = async () => {
+    if (!selectedCita) return;
+    if (!reprogDoctorId) { setReprogError('Elija el profesional que atenderá la cita.'); return; }
+    if (!reprogFecha || !reprogHora) { setReprogError('Elija la fecha y la hora de la cita nueva.'); return; }
+    // Mismas comprobaciones de bloqueos y solapes que el formulario de la cita; el servidor las repite con lock.
+    const inicio = aMinutosDelDia(reprogHora);
+    const bloqueo = calendarBlocks.find(b => b.idCompania === activeCompanyId && b.idUsuarioNutricionista === reprogDoctorId && bloqueoSolapa(b, reprogFecha, inicio, inicio + selectedCita.duracionMinutos));
+    if (bloqueo) {
+      setReprogError(`Este horario está bloqueado${bloqueo.motivo ? `: ${bloqueo.motivo}` : '.'} Elija otra fecha u hora.`);
+      return;
+    }
+    const choque = citas.find(c => {
+      if (c.idUsuarioNutricionista !== reprogDoctorId || c.estadoCita === 'CANCELADA') return false;
+      const [citaFecha, citaHora] = c.fechaHora.split('T');
+      if (citaFecha !== reprogFecha) return false;
+      const citaInicio = aMinutosDelDia(citaHora);
+      return inicio < citaInicio + c.duracionMinutos && inicio + selectedCita.duracionMinutos > citaInicio;
     });
-    if (ok) guardarCita('CANCELADA');
+    if (choque) {
+      setReprogError('Este profesional ya tiene otra cita en ese horario. Elija otra fecha u hora.');
+      return;
+    }
+    const patient = patients.find(p => p.id === selectedCita.idPaciente);
+    setReprogEnviando(true);
+    setReprogError('');
+    try {
+      const nueva = await onReprogramarCita(selectedCita, `${reprogFecha}T${reprogHora}`, reprogDoctorId);
+      setReprogAbierta(false);
+      setIsFormOpen(false);
+      notify.success('Cita reprogramada: se creó una cita nueva enlazada a la cancelada.');
+      if (nueva.advertencia) notify.warning(nueva.advertencia);
+      if (activeSmtp.activo && patient) enviarNotificacionCita('CONFIRMACION', patient, nueva);
+    } catch (err: any) {
+      setReprogError(err?.message || 'No se pudo reprogramar la cita.');
+    } finally {
+      setReprogEnviando(false);
+    }
   };
 
   const ETIQUETA_ESTADO_CITA: Record<Cita['estadoCita'], string> = {
@@ -693,6 +875,26 @@ export default function AgendaCalendar({
     NO_ASISTIO: 'No asistió'
   };
   const etiquetaEstadoCita = (estado: Cita['estadoCita']) => ETIQUETA_ESTADO_CITA[estado] ?? estado;
+
+  const ETIQUETA_ACCION_HISTORIAL: Record<CitaHistorialItem['accion'], string> = {
+    CREADA: 'Cita creada',
+    REPROGRAMADA: 'Cita reprogramada',
+    CANCELADA: 'Cita cancelada',
+    ESTADO: 'Cambio de estado',
+    REPROGRAMADA_DESDE_CANCELADA: 'Cita creada al reprogramar una cancelada'
+  };
+
+  // "YYYY-MM-DDTHH:MM" (hora de la clínica) o, con `instante`, una marca de tiempo ISO del servidor.
+  const fechaHoraLegible = (valor?: string | null, instante = false): string => {
+    if (!valor) return 'fecha desconocida';
+    if (instante) {
+      const d = new Date(valor);
+      return isNaN(d.getTime()) ? valor : d.toLocaleString('es-CR', { dateStyle: 'medium', timeStyle: 'short' });
+    }
+    const [f, h] = valor.slice(0, 16).split('T');
+    const [y, m, dia] = f.split('-').map(Number);
+    return `${new Date(y, m - 1, dia).toLocaleDateString('es-CR', { day: 'numeric', month: 'short', year: 'numeric' })}${h ? ` ${h}` : ''}`;
+  };
 
   const handleIniciarConsultaDesdeDialogo = (cita: Cita) => {
     const paciente = patients.find(p => p.id === cita.idPaciente);
@@ -952,6 +1154,7 @@ export default function AgendaCalendar({
                             </span>
                             <span className="block truncate">{patient?.nombreCompleto}</span>
                             {esSolicitudEnLinea(cita) && <span className="block truncate font-bold">{TEXTO_EN_LINEA}</span>}
+                            {textoReprogramacion(cita) && <span className="flex items-center gap-0.5 truncate opacity-80"><RotateCcw className="w-2.5 h-2.5 shrink-0" aria-hidden="true" /><span className="truncate">{textoReprogramacion(cita)}</span></span>}
                             {esDomicilio && (
                               <span className="flex items-center gap-0.5 opacity-80 font-medium truncate" title={`${cita.direccionDomicilio || 'Visita a domicilio'}${cita.domicilioDetalles ? ` — ${cita.domicilioDetalles}` : ''}`}>
                                 <MapPin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
@@ -1072,6 +1275,12 @@ export default function AgendaCalendar({
                               <span className="text-caption font-semibold bg-surface/80 px-1.5 py-0.5 rounded-md border border-border text-fg-muted">{etiquetaEstadoCita(cita.estadoCita)}</span>
                               {esSolicitudEnLinea(cita) && (
                                 <span className="text-caption font-bold bg-surface/80 px-1.5 py-0.5 rounded-md border border-dashed border-violet-500 text-violet-900">{TEXTO_EN_LINEA}</span>
+                              )}
+                              {textoReprogramacion(cita) && (
+                                <span className="text-caption font-semibold bg-surface/80 px-1.5 py-0.5 rounded-md border border-border text-fg-muted flex items-center gap-0.5">
+                                  <RotateCcw className="w-2.5 h-2.5" aria-hidden="true" />
+                                  {textoReprogramacion(cita)}
+                                </span>
                               )}
                               <span className="text-caption font-semibold uppercase bg-surface/80 text-fg-muted px-1.5 py-0.5 rounded-md border border-border flex items-center gap-0.5">
                                 {esDomicilio ? <Home className="w-2.5 h-2.5" aria-hidden="true" /> : <Building2 className="w-2.5 h-2.5" aria-hidden="true" />}
@@ -1366,6 +1575,8 @@ export default function AgendaCalendar({
                 <Button
                   variant="outline"
                   onClick={() => handleAbrirFacturar(selectedCita)}
+                  disabled={esSesionGratis}
+                  title={esSesionGratis ? 'Sesión gratis de fidelidad: no se factura.' : undefined}
                   icon={<Receipt className="w-4 h-4" aria-hidden="true" />}
                   className="sm:mr-auto"
                 >
@@ -1413,6 +1624,22 @@ export default function AgendaCalendar({
                   <p className="text-sm font-semibold">Solicitud en línea por confirmar</p>
                   <Button type="button" onClick={() => guardarCita('CONFIRMADA')} icon={<Check className="w-4 h-4" aria-hidden="true" />}>
                     Confirmar solicitud
+                  </Button>
+                </div>
+              )}
+
+              {/* Fidelidad: la cita fue una sesión gratis, o el paciente tiene un premio disponible para este servicio */}
+              {esSesionGratis && (
+                <div role="note" className="p-3 rounded-control border border-success/25 bg-success-soft text-success text-sm font-semibold flex items-center gap-2">
+                  <Gift className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Sesión gratis (fidelidad). No se factura.</span>
+                </div>
+              )}
+              {!esSesionGratis && premiosDisponibles.length > 0 && (
+                <div className="p-3 rounded-control border border-success/25 bg-success-soft text-success flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <p className="text-sm font-semibold">Tiene una sesión gratis disponible ({premiosDisponibles[0].programa.nombre}).</p>
+                  <Button type="button" onClick={handleCanjearSesionGratis} disabled={canjeando} icon={<Gift className="w-4 h-4" aria-hidden="true" />}>
+                    {canjeando ? 'Canjeando…' : 'Canjear sesión gratis'}
                   </Button>
                 </div>
               )}
@@ -1628,6 +1855,73 @@ export default function AgendaCalendar({
               </Field>
               </section>
 
+              {/* Cancelación y reprogramación: motivo, vínculo con la cita de origen o la nueva, y el botón para reprogramar */}
+              {selectedCita && (selectedCita.estadoCita === 'CANCELADA' || selectedCita.idCitaOrigen || citaDerivadaDe(selectedCita)) && (
+                <section aria-labelledby="cita-sec-reprogramacion" className="space-y-2 rounded-control border border-border bg-surface-muted p-3">
+                  <h4 id="cita-sec-reprogramacion" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle">Cancelación y reprogramación</h4>
+                  {selectedCita.estadoCita === 'CANCELADA' && (
+                    <p className="text-sm text-fg">
+                      Cancelada por {selectedCita.canceladaPor === 'PACIENTE' ? `el ${persona.minuscula}` : 'la clínica'}
+                      {selectedCita.motivoCancelacion ? <>: <span className="text-fg-muted">{selectedCita.motivoCancelacion}</span></> : '.'}
+                    </p>
+                  )}
+                  {(historialCita?.citaOrigen || selectedCita.idCitaOrigen) && (
+                    <p className="text-sm text-fg flex items-start gap-1.5">
+                      <RotateCcw className="w-4 h-4 mt-0.5 shrink-0 text-brand-ink" aria-hidden="true" />
+                      <span>Reprogramada desde la cita del {fechaHoraLegible(historialCita?.citaOrigen?.fechaHora ?? citas.find(c => c.id === selectedCita.idCitaOrigen)?.fechaHora)}.</span>
+                    </p>
+                  )}
+                  {(historialCita?.citaDerivada || citaDerivadaDe(selectedCita)) && (
+                    <p className="text-sm text-fg flex items-start gap-1.5">
+                      <RotateCcw className="w-4 h-4 mt-0.5 shrink-0 text-brand-ink" aria-hidden="true" />
+                      <span>Reprogramada hacia la cita del {fechaHoraLegible(historialCita?.citaDerivada?.fechaHora ?? citaDerivadaDe(selectedCita)?.fechaHora)}.</span>
+                    </p>
+                  )}
+                  {(selectedCita.estadoCita === 'CANCELADA' || selectedCita.estadoCita === 'NO_ASISTIO') && !historialCita?.citaDerivada && !citaDerivadaDe(selectedCita) && (
+                    <Button type="button" variant="outline" onClick={handleAbrirReprogramar} icon={<RotateCcw className="w-4 h-4" aria-hidden="true" />}>
+                      Reprogramar
+                    </Button>
+                  )}
+                </section>
+              )}
+              {selectedCita && selectedCita.estadoCita === 'NO_ASISTIO' && !historialCita?.citaDerivada && !citaDerivadaDe(selectedCita) && !selectedCita.idCitaOrigen && (
+                <div className="rounded-control border border-border bg-surface-muted p-3 flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-fg-muted">El {persona.minuscula} no asistió: puede reprogramarle una cita nueva.</p>
+                  <Button type="button" variant="outline" onClick={handleAbrirReprogramar} icon={<RotateCcw className="w-4 h-4" aria-hidden="true" />}>
+                    Reprogramar
+                  </Button>
+                </div>
+              )}
+
+              {/* Historial de cambios de la cita */}
+              {selectedCita && historialCita && historialCita.historial.length > 0 && (
+                <section aria-labelledby="cita-sec-historial" className="space-y-2">
+                  <h4 id="cita-sec-historial" className="text-caption font-semibold uppercase tracking-wider text-fg-subtle flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" aria-hidden="true" /> Historial de la cita
+                  </h4>
+                  <ol className="space-y-2">
+                    {historialCita.historial.map(h => (
+                      <li key={h.id} className="rounded-control border border-border p-2.5 text-sm">
+                        <p className="font-semibold text-fg">{ETIQUETA_ACCION_HISTORIAL[h.accion] ?? h.accion}</p>
+                        <p className="text-xs text-fg-muted">
+                          {fechaHoraLegible(h.creadoEn, true)} · {h.origen === 'PACIENTE' ? `Por el ${persona.minuscula}` : h.origen === 'SISTEMA' ? 'Por el sistema' : `Por ${users.find(u => u.id === h.idUsuarioActor)?.nombre ?? 'la clínica'}`}
+                        </p>
+                        {h.fechaHoraAnterior && h.fechaHoraNueva && h.fechaHoraAnterior !== h.fechaHoraNueva && (
+                          <p className="text-xs text-fg-muted">De {fechaHoraLegible(h.fechaHoraAnterior)} a {fechaHoraLegible(h.fechaHoraNueva)}</p>
+                        )}
+                        {h.idProfesionalAnterior != null && h.idProfesionalNuevo != null && h.idProfesionalAnterior !== h.idProfesionalNuevo && (
+                          <p className="text-xs text-fg-muted">Profesional: {users.find(u => u.id === h.idProfesionalAnterior)?.nombre ?? 'otro'} a {users.find(u => u.id === h.idProfesionalNuevo)?.nombre ?? 'otro'}</p>
+                        )}
+                        {h.estadoAnterior && h.estadoNuevo && h.estadoAnterior !== h.estadoNuevo && (
+                          <p className="text-xs text-fg-muted">Estado: {etiquetaEstadoCita(h.estadoAnterior as Cita['estadoCita'])} a {etiquetaEstadoCita(h.estadoNuevo as Cita['estadoCita'])}</p>
+                        )}
+                        {h.detalle && <p className="text-xs text-fg-muted break-words">{h.detalle}</p>}
+                      </li>
+                    ))}
+                  </ol>
+                </section>
+              )}
+
               {/* Acción destructiva separada de la barra de guardar */}
               {selectedCita && selectedCita.estadoCita !== 'CANCELADA' && (
                 <div className="pt-3 border-t border-dashed border-danger/30 flex flex-wrap items-center justify-between gap-2">
@@ -1645,11 +1939,103 @@ export default function AgendaCalendar({
             </form>
       </ResponsiveModal>
 
+      {/* CANCELAR CON MOTIVO */}
+      <ResponsiveModal
+        open={cancelarCitaAbierta}
+        onClose={() => { if (!cancelEnviando) setCancelarCitaAbierta(false); }}
+        title="Cancelar cita"
+        icon={<Ban aria-hidden="true" />}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setCancelarCitaAbierta(false)} disabled={cancelEnviando}>
+              Volver
+            </Button>
+            <Button variant="danger" onClick={confirmarCancelacion} loading={cancelEnviando} disabled={!cancelMotivo.trim()} icon={<Ban className="w-4 h-4" aria-hidden="true" />}>
+              Cancelar cita
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {cancelError && (
+            <div role="alert" className="p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-sm flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>{cancelError}</span>
+            </div>
+          )}
+          <p className="text-sm text-fg-muted">
+            La cita no se elimina: queda en el historial con estado Cancelada y, si los correos están activos, se avisa al {persona.minuscula}.
+          </p>
+          <Field label="Motivo de la cancelación" required hint="Queda registrado en el historial de la cita.">
+            <Textarea
+              id="agendacale-motivo-cancelacion"
+              value={cancelMotivo}
+              onChange={(e: any) => setCancelMotivo(e.target.value)}
+              maxLength={500}
+              rows={3}
+              placeholder="ej: El profesional no podrá atender ese día."
+            />
+          </Field>
+        </div>
+      </ResponsiveModal>
+
+      {/* REPROGRAMAR UNA CITA CANCELADA O NO ASISTIDA (crea una cita nueva enlazada) */}
+      <ResponsiveModal
+        open={reprogAbierta}
+        onClose={() => { if (!reprogEnviando) setReprogAbierta(false); }}
+        title="Reprogramar cita"
+        icon={<RotateCcw aria-hidden="true" />}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setReprogAbierta(false)} disabled={reprogEnviando}>
+              Volver
+            </Button>
+            <Button onClick={confirmarReprogramacion} loading={reprogEnviando} icon={<Check className="w-4 h-4" aria-hidden="true" />}>
+              Crear cita nueva
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {reprogError && (
+            <div role="alert" className="p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-sm flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>{reprogError}</span>
+            </div>
+          )}
+          <p className="text-sm text-fg-muted">
+            La cita cancelada no cambia: se crea una cita nueva enlazada a ella con los mismos datos del {persona.minuscula}, servicio y modalidad. Solo se puede reprogramar una vez.
+          </p>
+          <Field label="Profesional" required>
+            <Select id="agendacale-reprog-profesional" value={reprogDoctorId} onChange={(e: any) => setReprogDoctorId(parseInt(e.target.value))}>
+              {!reprogDoctorId && <option value="0">Elija el profesional</option>}
+              {profesionalesDeEmpresa
+                .filter(u => !variasEspecialidades || profesionalAtiende(u.especialidad, selectedCita?.especialidad ?? null) || u.id === reprogDoctorId)
+                .map(doc => (
+                  <option key={doc.id} value={doc.id}>{doc.nombre}{variasEspecialidades && doc.especialidad ? ` · ${doc.especialidad}` : ''}</option>
+                ))}
+            </Select>
+          </Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field label="Fecha" required>
+              <Input id="agendacale-reprog-fecha" type="date" className="px-2.5!" min={todayStr} value={reprogFecha} onChange={(e: any) => setReprogFecha(e.target.value)} />
+            </Field>
+            <Field label="Hora" required>
+              <Input id="agendacale-reprog-hora" type="time" className="px-2.5!" value={reprogHora} onChange={(e: any) => setReprogHora(e.target.value)} />
+            </Field>
+          </div>
+          {selectedCita && (
+            <p className="text-xs text-fg-muted">Duración: {selectedCita.duracionMinutos} min. El servidor revisa que no choque con otra cita ni con un bloqueo de agenda.</p>
+          )}
+        </div>
+      </ResponsiveModal>
+
       {facturaCita && (
         <FacturarModal
           idCompania={activeCompanyId}
           idPaciente={facturaCita.idPaciente}
           idCita={facturaCita.id}
+          citaSesionGratis={(citas.find(c => c.id === facturaCita.id) ?? facturaCita).idTarjetaFidelidadCanje != null}
           nombrePaciente={patients.find(p => p.id === facturaCita.idPaciente)?.nombreCompleto || persona.singular}
           paciente={patients.find(p => p.id === facturaCita.idPaciente) ?? null}
           etiquetaPersona={persona.singular}

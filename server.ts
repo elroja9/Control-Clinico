@@ -68,6 +68,8 @@ import { serviciosDefectoParaPerfil } from "./server/serviciosDefecto";
 import { parsearEspecialidades, hayVariasEspecialidades, normalizarEspecialidad } from "./src/utils/especialidades";
 import { calcularResumenCaso, contarConsultasPorFacturar, type CalculoHonorarios, type ComprobanteCaso, type CuentaCobrarCaso } from "./server/resumenCaso";
 import { parsearFacturaProveedorXML } from "./server/xmlProveedorParser";
+import { parsearDetalleComprobante } from "./server/xmlDetalleComprobante";
+import type { CondicionImpuesto, DetalleComprobante, FacturaCorreoResumen } from "./src/utils/comprobanteRecibido";
 import type { CompaniaSmtpConfig } from "./src/data/mockData";
 import { sendMail, createTransportFromConfig } from "./server/mailer";
 import type { AdjuntoEmail } from "./server/mailer";
@@ -77,10 +79,13 @@ import { bloquearArchivosInternos, cabecerasSeguridad, mensajeErrorPublico } fro
 import { renderFacturaPdf, renderConsultaPacientePdf } from "./server/pdfTemplates";
 import { renderCitaEmail, renderCitaEmailProfesional, renderConsultaEmail, renderFacturaEmail, renderAccountStatusEmail, renderAvisoSuspensionMoraEmail, renderNuevaEmpresaEmail, renderPasswordResetEmail, renderSolicitudDesbloqueoEmail, renderRecordatorioDocumentosEmail, renderSmtpTestEmail } from "./server/emailTemplates";
 import { crearServicioErp, registrarRutasErp } from "./server/erpServicio";
+import { registrarRutasFidelidad, registrarSellosPorFactura, revertirSellosPorFactura, verificarCitaSinCanje, revertirCanjePorCita, ErrorFidelidad } from "./server/fidelidadRutas";
 import { cambiaronDatosSuscriptor } from "./server/erpIntegracion";
 import { calcularTiempoTrasladoMinutos, TrasladoNoCalculableError, TrasladoServicioNoDisponibleError, MENSAJE_TRASLADO_NO_DISPONIBLE } from "./server/googleMaps";
 import { tocaRecordatorio } from "./server/recordatoriosCasos";
-import { slotLibre, haySolapeConCitas, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA, validarDatosDomicilio, validarEspecialidadCita, type DatosDomicilio } from "./server/citasReglas";
+import { slotLibre, haySolapeConCitas, haySolapeConBloqueos, haySolapeCitaPaciente, minutosDesdeMedianoche, validarTransicionEstado, esFechaHoraValida, fechaHoraEsPasada, esEstadoActivo, ESTADOS_CITA, validarDatosDomicilio, validarEspecialidadCita, esFechaValida, esCorreoValido, esTelefonoValido, esFechaNacimientoValida, errorVentanaReserva, evaluarAutogestionCita, validarMotivoCancelacion, esTokenGestionValido, accionHistorialDeCambio, type DatosDomicilio, type EvaluacionAutogestion } from "./server/citasReglas";
+import { generarTokenGestion, hashTokenGestion, enlaceGestionRelativo, enlaceGestionAbsoluto } from "./server/tokenGestion";
+import { configReservaDe, errorConfigReserva, valorConfigReserva, type ConfigReserva } from "./src/utils/reservaConfig";
 import { validarParametrosRenta } from "./server/impuestoRenta";
 import { construirReporteD104, construirReporteD101 } from "./server/reportesFiscales";
 import { calcularBienesCapital, validarClasificacionBienCapital } from "./server/depreciacion";
@@ -436,7 +441,7 @@ function horarioDelDia(horario: HorarioAtencion | string | null | undefined, fec
   const parsed = typeof horario === "string" ? JSON.parse(horario) : horario;
   const efectivo: HorarioAtencion = parsed || DEFAULT_HORARIO_ATENCION;
   const diaSemana = DIAS_SEMANA[new Date(`${fecha}T00:00:00`).getDay()];
-  return efectivo[diaSemana];
+  return efectivo[diaSemana] ?? { abre: null, cierra: null };
 }
 
 // Tramos de atención de un día para un tipo de visita. Para DOMICILIO, si la empresa configuró un
@@ -456,24 +461,25 @@ function tramosDelDia(
   return abre && cierra ? [{ abre, cierra }] : [];
 }
 
-function generarSlotsCandidatos(tramos: Array<{ abre: string; cierra: string }>): string[] {
+// `pasoMinutos` viene de la configuración de la clínica (companias.reservaPasoMinutos).
+function generarSlotsCandidatos(tramos: Array<{ abre: string; cierra: string }>, pasoMinutos: number): string[] {
   const slots = new Set<string>();
   for (const { abre, cierra } of tramos) {
     let [h, m] = abre.split(":").map(Number);
     const [hFin, mFin] = cierra.split(":").map(Number);
     while (h < hFin || (h === hFin && m < mFin)) {
       slots.add(`${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`);
-      m += 30;
-      if (m >= 60) { m -= 60; h += 1; }
+      m += pasoMinutos;
+      while (m >= 60) { m -= 60; h += 1; }
     }
   }
   return [...slots].sort();
 }
 
-const DURACION_POR_TIPO_VISITA: Record<"CONSULTORIO" | "DOMICILIO", number> = {
-  CONSULTORIO: 45,
-  DOMICILIO: 60
-};
+/** Duración de una cita sin servicio elegido, según el tipo de visita, de la configuración de la clínica. */
+function duracionPorTipoVisita(config: ConfigReserva, tipoVisita: "CONSULTORIO" | "DOMICILIO"): number {
+  return tipoVisita === "DOMICILIO" ? config.duracionDomicilioMin : config.duracionConsultorioMin;
+}
 
 // slotLibre / haySolapeConCitas / validarTransicionEstado viven en server/citasReglas.ts (puras y
 // con tests). Las citas CANCELADAS no ocupan agenda.
@@ -514,14 +520,61 @@ async function origenTrasladoCita(params: {
   return { origenLat: parseFloat(profesional.ubicacionLat), origenLng: parseFloat(profesional.ubicacionLng) };
 }
 
-// Campos de contacto de un paciente existente que están vacíos y que la solicitud pública puede
-// completar. Nunca devuelve campos que ya tienen valor (columnas fijas: seguras para SQL).
+/**
+ * Traslado de una visita a domicilio en los flujos públicos (reserva en línea y reprogramación desde el enlace de
+ * gestión): origen según la cita previa del día, cálculo con Google y tope del profesional. Devuelve el tiempo en
+ * minutos o el error (status y mensaje para el usuario) que el llamador debe responder.
+ */
+async function calcularTrasladoDomicilioPublico(params: {
+  profesional: any;
+  idProfesional: number;
+  fechaHora: string;
+  pacienteLat: number;
+  pacienteLng: number;
+  excluirIdCita?: number | null;
+}): Promise<{ tiempoTrasladoMinutos: number | null; error: { status: number; mensaje: string } | null }> {
+  const origen = await origenTrasladoCita({
+    profesional: params.profesional, idProfesional: params.idProfesional, fechaHora: params.fechaHora, excluirIdCita: params.excluirIdCita
+  });
+  if (!origen) {
+    return { tiempoTrasladoMinutos: null, error: { status: 400, mensaje: "Este profesional no tiene ubicación configurada para visitas a domicilio." } };
+  }
+  let tiempo: number;
+  try {
+    // mysql2 devuelve columnas DECIMAL como strings, no numbers: los valores ya llegan como number.
+    tiempo = await calcularTiempoTrasladoMinutos({
+      origenLat: origen.origenLat, origenLng: origen.origenLng, destinoLat: params.pacienteLat, destinoLng: params.pacienteLng
+    });
+  } catch (err: any) {
+    if (err instanceof TrasladoNoCalculableError) {
+      return { tiempoTrasladoMinutos: null, error: { status: 400, mensaje: mensajeErrorPublico(err) } };
+    }
+    if (err instanceof TrasladoServicioNoDisponibleError) {
+      console.error("[reserva pública] Servicio de traslado no disponible:", err.message);
+      return { tiempoTrasladoMinutos: null, error: { status: 503, mensaje: MENSAJE_TRASLADO_NO_DISPONIBLE } };
+    }
+    throw err;
+  }
+  if (tiempo > params.profesional.maxTiempoTrasladoMinutos) {
+    return {
+      tiempoTrasladoMinutos: null,
+      error: { status: 400, mensaje: `El tiempo de traslado estimado (${tiempo} min) supera el máximo que este profesional acepta (${params.profesional.maxTiempoTrasladoMinutos} min).` }
+    };
+  }
+  return { tiempoTrasladoMinutos: tiempo, error: null };
+}
+
+// Datos de identificación de un paciente existente que están vacíos y que la solicitud pública puede
+// completar. Nunca devuelve campos que ya tienen valor (columnas fijas: seguras para SQL). NO incluye
+// el correo ni el teléfono: una reserva anónima no puede cambiar ni completar el contacto de un
+// paciente registrado (la clínica lo verifica a partir de las notas de la cita).
 function camposVaciosDelPaciente(existente: any, enviado: any): Record<string, any> {
   const resultado: Record<string, any> = {};
-  for (const campo of ["nombreCompleto", "correoElectronico", "telefono", "tipoIdentificacion", "fechaNacimiento"]) {
+  for (const campo of ["nombreCompleto", "tipoIdentificacion", "fechaNacimiento"]) {
     const actual = existente?.[campo];
     const vacio = actual == null || (typeof actual === "string" && actual.trim() === "");
     const nuevo = enviado?.[campo];
+    if (campo === "fechaNacimiento" && !esFechaNacimientoValida(typeof nuevo === "string" ? nuevo.trim() : nuevo)) continue;
     if (vacio && typeof nuevo === "string" && nuevo.trim() !== "") resultado[campo] = nuevo.trim();
   }
   return resultado;
@@ -544,25 +597,38 @@ function validarDatosPacienteNuevo(pac: any): void {
       throw new CitaError(400, "Faltan datos del paciente: nombre, correo, teléfono y fecha de nacimiento son obligatorios.");
     }
   }
+  if (!esCorreoValido(pac.correoElectronico)) throw new CitaError(400, "El correo electrónico no tiene un formato válido.");
+  if (!esTelefonoValido(pac.telefono)) throw new CitaError(400, "El teléfono no es válido: use entre 8 y 15 dígitos.");
+  if (!esFechaNacimientoValida(pac.fechaNacimiento.trim())) throw new CitaError(400, "La fecha de nacimiento no es válida (use AAAA-MM-DD y no una fecha futura).");
 }
 
-// Límite por IP en memoria para la consulta pública de pacientes por cédula (anti-enumeración).
-const CONSULTA_PACIENTE_MAX = 20;
-const CONSULTA_PACIENTE_VENTANA_MS = 15 * 60 * 1000;
-const consultasPacientePorIp = new Map<string, { desde: number; cuenta: number }>();
-function excedeLimiteConsultaPaciente(ip: string): boolean {
+// Límite por IP en memoria (ventana fija). Cada endpoint público tiene su propio mapa; el máximo y la
+// ventana de la reserva en línea vienen de parametros_sistema.
+type ContadoresPorIp = Map<string, { desde: number; cuenta: number }>;
+function excedeLimitePorIp(contadores: ContadoresPorIp, ip: string, max: number, ventanaMs: number): boolean {
   const ahora = Date.now();
-  if (consultasPacientePorIp.size > 5000) {
-    for (const [k, v] of consultasPacientePorIp) if (ahora - v.desde > CONSULTA_PACIENTE_VENTANA_MS) consultasPacientePorIp.delete(k);
+  if (contadores.size > 5000) {
+    for (const [k, v] of contadores) if (ahora - v.desde > ventanaMs) contadores.delete(k);
   }
-  const e = consultasPacientePorIp.get(ip);
-  if (!e || ahora - e.desde > CONSULTA_PACIENTE_VENTANA_MS) {
-    consultasPacientePorIp.set(ip, { desde: ahora, cuenta: 1 });
+  const e = contadores.get(ip);
+  if (!e || ahora - e.desde > ventanaMs) {
+    contadores.set(ip, { desde: ahora, cuenta: 1 });
     return false;
   }
   e.cuenta += 1;
-  return e.cuenta > CONSULTA_PACIENTE_MAX;
+  return e.cuenta > max;
 }
+
+// Consulta pública de pacientes por cédula (anti-enumeración).
+const CONSULTA_PACIENTE_MAX = 20;
+const CONSULTA_PACIENTE_VENTANA_MS = 15 * 60 * 1000;
+const consultasPacientePorIp: ContadoresPorIp = new Map();
+function excedeLimiteConsultaPaciente(ip: string): boolean {
+  return excedeLimitePorIp(consultasPacientePorIp, ip, CONSULTA_PACIENTE_MAX, CONSULTA_PACIENTE_VENTANA_MS);
+}
+const reservasPublicasPorIp: ContadoresPorIp = new Map();
+const disponibilidadPublicaPorIp: ContadoresPorIp = new Map();
+const gestionPublicaPorIp: ContadoresPorIp = new Map();
 
 // `ownIdColumn` es obligatorio a propósito: antes esta función adivinaba probando
 // id_usuario/id_paciente/id_consulta/id_cita/id_servicio/id_factura/id_compania en un orden
@@ -1424,6 +1490,25 @@ async function startServer() {
     return local;
   }
 
+  /** Parámetros de agenda y reserva en línea de una empresa (por defecto donde la columna falte). */
+  async function configReservaDeCompania(idCompania: number): Promise<ConfigReserva> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [idCompania]);
+      return configReservaDe((rows as any[])[0]);
+    }
+    return configReservaDe(localCompanies.find(c => c.id === idCompania));
+  }
+
+  /**
+   * Empresa que atiende el público: debe existir, estar ACTIVA y no ser la empresa de plataforma.
+   * Devuelve undefined en cualquier otro caso (las rutas públicas responden un 404 genérico).
+   */
+  async function clinicaPublicaActiva(idCompania: number): Promise<Company | undefined> {
+    if (!Number.isInteger(idCompania) || idCompania < 1 || esCompaniaPlataforma(idCompania)) return undefined;
+    const company = await fetchCompanyById(idCompania);
+    return company && company.estadoSaas === "ACTIVA" ? company : undefined;
+  }
+
   // Nombre del servicio de una cita (para el título del .ics); null si no tiene o no existe.
   async function nombreServicioDeCita(idServicio: number | null | undefined, idCompania: number): Promise<string | null> {
     if (!idServicio) return null;
@@ -1432,6 +1517,293 @@ async function startServer() {
       return (rows as any[])[0]?.nombre ?? null;
     }
     return localServicios.find(s => s.id === idServicio && s.idCompania === idCompania)?.nombre ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Autogestión de citas: historial de cambios, token de gestión y avisos por correo
+  // (docs/sql/2026-12-11-reservas-autogestion.sql). Sin BD todo vive en memoria.
+  // ---------------------------------------------------------------------------
+  type ConsultaSql = { query: (sql: string, valores?: any[]) => Promise<any> };
+  type OrigenCambioCita = "CLINICA" | "PACIENTE" | "SISTEMA";
+  const localCitasHistorial: any[] = [];
+  const MENSAJE_AUTOGESTION_NO_DISPONIBLE = "La gestión de citas en línea no está disponible por el momento. Comuníquese con la clínica.";
+
+  /** true si la migración de autogestión está aplicada (sin BD siempre). Mientras no lo esté, el historial y el token se omiten. */
+  async function autogestionLista(): Promise<boolean> {
+    if (!(dbConnected && pool)) return true;
+    return columnaExiste("citas", "tokenGestionHash");
+  }
+
+  /** La cita tal como se envía al navegador: sin el hash del token de gestión. */
+  function citaParaApi<T extends Record<string, any>>(cita: T): Omit<T, "tokenGestionHash"> {
+    const { tokenGestionHash: _oculto, ...resto } = cita;
+    return resto;
+  }
+
+  /** Campos de autogestión que administra el servidor, para devolverlos al navegador tras guardar. */
+  async function leerCamposAutogestion(db: ConsultaSql | null, idCita: number, idCompania: number): Promise<Record<string, any>> {
+    let fila: any;
+    if (dbConnected && pool) {
+      const consulta: ConsultaSql = db ?? pool;
+      const [rows] = await consulta.query(
+        "SELECT reprogramaciones, idCitaOrigen, motivoCancelacion, canceladaPor, canceladaEn FROM citas WHERE id = ? AND idCompania = ?",
+        [idCita, idCompania]
+      );
+      fila = (rows as any[])[0];
+    } else {
+      fila = localCitas.find(c => c.id === idCita && c.idCompania === idCompania);
+    }
+    if (!fila) return {};
+    return {
+      reprogramaciones: Number(fila.reprogramaciones) || 0,
+      idCitaOrigen: fila.idCitaOrigen ?? null,
+      motivoCancelacion: fila.motivoCancelacion ?? null,
+      canceladaPor: fila.canceladaPor ?? null,
+      canceladaEn: fila.canceladaEn ?? null
+    };
+  }
+
+  /**
+   * Registra en el historial lo que cambió al guardar una cita y actualiza sus campos de autogestión (contador de
+   * reprogramaciones, datos de la cancelación, cita de origen). Dentro de la misma transacción que el guardado
+   * cuando se pasa `conn`. Devuelve los campos de autogestión vigentes ({} si la migración no está aplicada).
+   */
+  async function registrarCambioCita(p: {
+    conn: ConsultaSql | null;
+    idCompania: number;
+    idCita: number;
+    anterior: { estadoCita: string; fechaHora: string; idUsuarioNutricionista: number } | null;
+    nuevo: { estadoCita: string; fechaHora: string; idUsuarioNutricionista: number };
+    origen: OrigenCambioCita;
+    idUsuarioActor?: number | null;
+    /** Cita cancelada / no asistida de la que nace esta cita (reprogramación desde cancelada). */
+    idCitaOrigen?: number | null;
+    motivoCancelacion?: string | null;
+    detalle?: string | null;
+  }): Promise<Record<string, any>> {
+    if (!(await autogestionLista())) return {};
+    const { conn, idCompania, idCita, anterior, nuevo, origen } = p;
+    const decision = accionHistorialDeCambio({ anterior, nuevo, desdeCancelada: !!p.idCitaOrigen });
+    const cancelando = nuevo.estadoCita === "CANCELADA" && anterior?.estadoCita !== "CANCELADA";
+    const reabriendo = anterior?.estadoCita === "CANCELADA" && nuevo.estadoCita !== "CANCELADA";
+    const canceladaPor = origen === "PACIENTE" ? "PACIENTE" : "CLINICA";
+    const motivo = p.motivoCancelacion ?? null;
+    const detalle = (p.detalle ?? (cancelando ? motivo : p.idCitaOrigen ? `Reprogramada desde la cita n.º ${p.idCitaOrigen}.` : null))?.slice(0, 500) ?? null;
+
+    if (dbConnected && pool) {
+      const db: ConsultaSql = conn ?? pool;
+      const sets: string[] = [];
+      const valores: any[] = [];
+      if (decision.cuentaReprogramacion) sets.push("reprogramaciones = reprogramaciones + 1");
+      if (p.idCitaOrigen) { sets.push("idCitaOrigen = ?"); valores.push(p.idCitaOrigen); }
+      if (cancelando) { sets.push("canceladaPor = ?", "canceladaEn = NOW()", "motivoCancelacion = ?"); valores.push(canceladaPor, motivo); }
+      else if (reabriendo) sets.push("canceladaPor = NULL", "canceladaEn = NULL", "motivoCancelacion = NULL");
+      if (sets.length > 0) await db.query(`UPDATE citas SET ${sets.join(", ")} WHERE id = ? AND idCompania = ?`, [...valores, idCita, idCompania]);
+      if (decision.accion) {
+        await db.query(
+          "INSERT INTO citas_historial (idCompania, idCita, accion, estadoAnterior, estadoNuevo, fechaHoraAnterior, fechaHoraNueva, idProfesionalAnterior, idProfesionalNuevo, origen, idUsuarioActor, detalle) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [idCompania, idCita, decision.accion, anterior?.estadoCita ?? null, nuevo.estadoCita, anterior ? String(anterior.fechaHora).slice(0, 16) : null, nuevo.fechaHora,
+           anterior?.idUsuarioNutricionista ?? null, nuevo.idUsuarioNutricionista, origen, p.idUsuarioActor ?? null, detalle]
+        );
+      }
+    } else {
+      const guardada: any = localCitas.find(c => c.id === idCita && c.idCompania === idCompania);
+      if (guardada) {
+        if (decision.cuentaReprogramacion) guardada.reprogramaciones = (Number(guardada.reprogramaciones) || 0) + 1;
+        if (p.idCitaOrigen) guardada.idCitaOrigen = p.idCitaOrigen;
+        if (cancelando) { guardada.canceladaPor = canceladaPor; guardada.canceladaEn = new Date().toISOString(); guardada.motivoCancelacion = motivo; }
+        else if (reabriendo) { guardada.canceladaPor = null; guardada.canceladaEn = null; guardada.motivoCancelacion = null; }
+      }
+      if (decision.accion) {
+        localCitasHistorial.push({
+          id: Math.max(0, ...localCitasHistorial.map(h => h.id)) + 1, idCompania, idCita, accion: decision.accion,
+          estadoAnterior: anterior?.estadoCita ?? null, estadoNuevo: nuevo.estadoCita,
+          fechaHoraAnterior: anterior ? String(anterior.fechaHora).slice(0, 16) : null, fechaHoraNueva: nuevo.fechaHora,
+          idProfesionalAnterior: anterior?.idUsuarioNutricionista ?? null, idProfesionalNuevo: nuevo.idUsuarioNutricionista,
+          origen, idUsuarioActor: p.idUsuarioActor ?? null, detalle, creadoEn: new Date().toISOString()
+        });
+      }
+    }
+    return leerCamposAutogestion(conn, idCita, idCompania);
+  }
+
+  /** Historial de una cita (más reciente primero); [] si la migración no está aplicada. */
+  async function leerHistorialCita(idCita: number, idCompania: number): Promise<any[]> {
+    if (!(await autogestionLista())) return [];
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT * FROM citas_historial WHERE idCita = ? AND idCompania = ? ORDER BY id DESC", [idCita, idCompania]);
+      return rows as any[];
+    }
+    return localCitasHistorial.filter(h => h.idCita === idCita && h.idCompania === idCompania).sort((a, b) => b.id - a.id);
+  }
+
+  /**
+   * Fecha y hora previas de la última reprogramación de la cita, para la comparación Antes / Ahora del correo.
+   * Solo se usa si esa reprogramación dejó la cita en su fecha actual (si no, el aviso no es por un cambio de fecha).
+   */
+  async function fechaAnteriorDeCita(cita: { id: number; idCompania: number; fechaHora: string }): Promise<string | null> {
+    const historial = await leerHistorialCita(cita.id, cita.idCompania);
+    const ultima = historial.find(h => h.accion === "REPROGRAMADA");
+    if (!ultima || String(ultima.fechaHoraNueva).slice(0, 16) !== String(cita.fechaHora).slice(0, 16)) return null;
+    return ultima.fechaHoraAnterior ? String(ultima.fechaHoraAnterior).slice(0, 16) : null;
+  }
+
+  /**
+   * Comprueba que la cita de origen (con su fila bloqueada en MySQL) sigue cancelada / no asistida y aún no originó
+   * otra cita. Lanza CitaError 409 si no.
+   */
+  async function verificarCitaOrigenReprogramable(db: ConsultaSql | null, idCitaOrigen: number, idCompania: number): Promise<void> {
+    let origen: any;
+    let derivada: any;
+    if (dbConnected && pool && db) {
+      const [oRows] = await db.query("SELECT id, estadoCita FROM citas WHERE id = ? AND idCompania = ? FOR UPDATE", [idCitaOrigen, idCompania]);
+      origen = (oRows as any[])[0];
+      const [dRows] = await db.query("SELECT id FROM citas WHERE idCitaOrigen = ? AND idCompania = ? LIMIT 1", [idCitaOrigen, idCompania]);
+      derivada = (dRows as any[])[0];
+    } else {
+      origen = localCitas.find(c => c.id === idCitaOrigen && c.idCompania === idCompania);
+      derivada = localCitas.find(c => (c as any).idCitaOrigen === idCitaOrigen && c.idCompania === idCompania);
+    }
+    if (!origen || (origen.estadoCita !== "CANCELADA" && origen.estadoCita !== "NO_ASISTIO")) {
+      throw new CitaError(409, "La cita original ya no está cancelada ni marcada como no asistida.");
+    }
+    if (derivada) throw new CitaError(409, "Esta cita ya fue reprogramada: solo puede originar una cita nueva.");
+  }
+
+  /**
+   * Genera (o rota) el token de gestión de una cita y devuelve el token en claro: es la única vez que existe, en la
+   * base solo queda su hash. null si la migración no está aplicada o la cita no existe en la empresa.
+   */
+  async function rotarTokenGestion(idCita: number, idCompania: number, conn: ConsultaSql | null = null): Promise<string | null> {
+    if (!(await autogestionLista())) return null;
+    const token = generarTokenGestion();
+    const hash = hashTokenGestion(token);
+    if (dbConnected && pool) {
+      const db: ConsultaSql = conn ?? pool;
+      const [r] = await db.query("UPDATE citas SET tokenGestionHash = ? WHERE id = ? AND idCompania = ?", [hash, idCita, idCompania]);
+      if (!(Number((r as any).affectedRows) > 0)) return null;
+    } else {
+      const c: any = localCitas.find(x => x.id === idCita && x.idCompania === idCompania);
+      if (!c) return null;
+      c.tokenGestionHash = hash;
+    }
+    return token;
+  }
+
+  /**
+   * Enlace absoluto de gestión para los correos, a partir del parámetro del sistema `url_publica_app`. Nunca se arma con
+   * la cabecera Host de la petición (la controla quien la envía): si el parámetro falta, el correo sale sin enlace.
+   */
+  async function enlaceGestionParaCorreo(token: string | null): Promise<string | null> {
+    if (!token) return null;
+    return enlaceGestionAbsoluto(await parametro("url_publica_app"), token);
+  }
+
+  /**
+   * Rota el token de la cita y devuelve su enlace absoluto para un correo. Solo rota si hay URL pública configurada:
+   * sin ella el correo no puede llevar el enlace y rotar solo invalidaría el que el paciente ya tiene.
+   */
+  async function nuevoEnlaceGestionParaCorreo(idCita: number, idCompania: number): Promise<string | null> {
+    const urlPublica = await parametro("url_publica_app");
+    if (!enlaceGestionAbsoluto(urlPublica, "0".repeat(64))) return null;
+    const token = await rotarTokenGestion(idCita, idCompania);
+    return token ? enlaceGestionAbsoluto(urlPublica, token) : null;
+  }
+
+  /** Cita de un token de gestión (búsqueda por hash), o undefined. El token debe haberse validado con esTokenGestionValido. */
+  async function citaPorTokenGestion(token: string): Promise<any | undefined> {
+    const hash = hashTokenGestion(token);
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT * FROM citas WHERE tokenGestionHash = ? LIMIT 1", [hash]);
+      return (rows as any[]).map(row => normalizeRow(row, "id"))[0];
+    }
+    return localCitas.find(c => (c as any).tokenGestionHash === hash);
+  }
+
+  /** Cita nueva que nació de reprogramar la cancelada `idCita` (una cancelada solo origina una). */
+  async function citaDerivadaDe(idCita: number, idCompania: number): Promise<any | undefined> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT id, estadoCita, fechaHora FROM citas WHERE idCitaOrigen = ? AND idCompania = ? LIMIT 1", [idCita, idCompania]);
+      return (rows as any[])[0];
+    }
+    return localCitas.find(c => (c as any).idCitaOrigen === idCita && c.idCompania === idCompania);
+  }
+
+  /**
+   * Avisos por correo de una cita al paciente y al profesional. Best-effort: un fallo de correo (o SMTP inactivo) no
+   * debe deshacer lo ya guardado, así que los errores solo se registran en consola y nunca se lanzan.
+   */
+  async function enviarCorreosCita(p: {
+    company: Company;
+    paciente: Patient;
+    profesional: any;
+    cita: Cita;
+    tipoNotif: "CONFIRMACION" | "CANCELACION" | "MODIFICACION";
+    /** Aviso al profesional (null = no se le avisa). */
+    eventoProfesional: "NUEVA" | "CANCELADA" | "REPROGRAMADA" | null;
+    fechaAnterior?: string | null;
+    enlaceGestion?: string | null;
+    motivoCancelacion?: string | null;
+    /** true = solo se avisa al profesional (no se escribe al paciente). */
+    soloProfesional?: boolean;
+  }): Promise<void> {
+    try {
+      const { company, paciente, profesional, cita, tipoNotif } = p;
+      let smtpConfig: CompaniaSmtpConfig | undefined;
+      if (dbConnected && pool) {
+        const [smtpRows] = await pool.query("SELECT * FROM compania_smtp_config WHERE idCompania = ?", [company.id]);
+        const smtpRow = (smtpRows as any[])[0];
+        smtpConfig = smtpRow ? { ...smtpRow, activo: !!smtpRow.activo } : undefined;
+      } else {
+        smtpConfig = localSmtpConfigs.find(s => s.idCompania === company.id);
+      }
+      if (!smtpConfig || !smtpConfig.activo) return;
+
+      const servicio = await nombreServicioDeCita(cita.idServicio, company.id);
+      const registrarLog = async (destinatario: string, asunto: string, cuerpo: string) => {
+        const enviadoEn = new Date().toISOString();
+        if (dbConnected && pool) {
+          await pool.query(
+            "INSERT INTO notification_logs (idCompania, idCita, tipo, destinatario, asunto, cuerpo, enviadoEn) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [company.id, cita.id, tipoNotif, destinatario, asunto, cuerpo, enviadoEn]
+          );
+        } else {
+          localLogs.push({
+            id: Math.max(0, ...localLogs.map((item: any) => item.id), 0) + 1, idCompania: company.id, idCita: cita.id, tipo: tipoNotif,
+            destinatario, asunto, cuerpo, enviadoEn
+          } as any);
+        }
+      };
+
+      // Al correo REGISTRADO del paciente (nunca a uno escrito en un formulario público).
+      const correoPaciente = p.soloProfesional ? "" : String(paciente.correoElectronico ?? "").trim();
+      if (correoPaciente) {
+        try {
+          const correo = renderCitaEmail({ company, patient: paciente, cita, tipoNotif, servicio, profesional: profesional?.nombre, fechaAnterior: p.fechaAnterior, enlaceGestion: p.enlaceGestion });
+          const adjuntos: AdjuntoEmail[] = [];
+          try {
+            adjuntos.push(adjuntoIcsParaPaciente(cita, { nombreClinica: company.nombreComercial, servicio, cancelar: tipoNotif === "CANCELACION" }));
+          } catch (err) {
+            console.error("No se pudo generar el .ics de la cita:", err);
+          }
+          await sendMail(smtpConfig, { to: correoPaciente, subject: correo.subject, html: correo.html, text: correo.text, attachments: adjuntos });
+          await registrarLog(correoPaciente, correo.subject, correo.text);
+        } catch (err) {
+          console.error("Error enviando el correo de la cita al paciente:", err);
+        }
+      }
+      if (p.eventoProfesional && profesional?.correo) {
+        try {
+          const correo = renderCitaEmailProfesional({ company, professional: profesional, patient: paciente, cita, servicio, evento: p.eventoProfesional, fechaAnterior: p.fechaAnterior, motivoCancelacion: p.motivoCancelacion });
+          await sendMail(smtpConfig, { to: profesional.correo, subject: correo.subject, html: correo.html, text: correo.text });
+          await registrarLog(profesional.correo, correo.subject, correo.text);
+        } catch (err) {
+          console.error("Error enviando el aviso de la cita al profesional:", err);
+        }
+      }
+    } catch (err) {
+      console.error("Error preparando los correos de la cita:", err);
+    }
   }
 
   // El rol viaja en el token firmado (TTL 7 días), así que un usuario desactivado o con el rol
@@ -2538,6 +2910,46 @@ async function startServer() {
       if (whatsappProvisto) c.whatsappReservas = whatsappNormalizado;
       if (mensajeProvisto) c.mensajeWhatsappReservas = mensajeWhatsapp;
 
+      // Parámetros de agenda y reserva en línea (rangos en src/utils/reservaConfig.ts). Ausente = se conserva lo
+      // guardado. Solo se aplican al editar una empresa existente; el autorregistro público nace con los DEFAULT de la BD.
+      const errorReserva = errorConfigReserva(c);
+      if (errorReserva) return res.status(400).json({ error: errorReserva });
+      const leerConfigReserva = (clave: keyof ConfigReserva) => (c.id ? valorConfigReserva(c, clave) : null);
+      const paso = leerConfigReserva("pasoMinutos");
+      const duracionConsultorio = leerConfigReserva("duracionConsultorioMin");
+      const duracionDomicilio = leerConfigReserva("duracionDomicilioMin");
+      const anticipacionMin = leerConfigReserva("anticipacionMinMinutos");
+      const diasMaxAdelanto = leerConfigReserva("diasMaxAdelanto");
+      const trasladoDefecto = leerConfigReserva("maxTiempoTrasladoDefectoMin");
+      // Autogestión de la cita por el paciente (docs/sql/2026-12-11-reservas-autogestion.sql). Solo se escriben si la
+      // migración está aplicada; si no, el guardado de la empresa sigue funcionando sin ellas.
+      const autogestionAplicada = !(dbConnected && pool) || await columnaExiste("companias", "reservaPermiteCancelarPaciente");
+      const permiteCancelar = autogestionAplicada ? leerConfigReserva("permiteCancelarPaciente") : null;
+      const permiteReprogramar = autogestionAplicada ? leerConfigReserva("permiteReprogramarPaciente") : null;
+      const cancelacionMinHoras = autogestionAplicada ? leerConfigReserva("cancelacionMinHoras") : null;
+      const reprogramacionMinHoras = autogestionAplicada ? leerConfigReserva("reprogramacionMinHoras") : null;
+      const maxReprogramaciones = autogestionAplicada ? leerConfigReserva("maxReprogramaciones") : null;
+      // Se devuelven normalizados (enteros); si no vinieron, lo guardado o el valor por defecto.
+      const aplicarConfigReservaAlRespuesta = (guardado: Record<string, any> | undefined) => {
+        const efectiva = configReservaDe({ ...(guardado ?? {}), ...Object.fromEntries(Object.entries({
+          reservaPasoMinutos: paso, reservaDuracionConsultorioMin: duracionConsultorio, reservaDuracionDomicilioMin: duracionDomicilio,
+          reservaAnticipacionMinMinutos: anticipacionMin, reservaDiasMaxAdelanto: diasMaxAdelanto, maxTiempoTrasladoDefectoMin: trasladoDefecto,
+          reservaPermiteCancelarPaciente: permiteCancelar, reservaPermiteReprogramarPaciente: permiteReprogramar,
+          reservaCancelacionMinHoras: cancelacionMinHoras, reservaReprogramacionMinHoras: reprogramacionMinHoras, reservaMaxReprogramaciones: maxReprogramaciones
+        }).filter(([, v]) => v !== null)) });
+        c.reservaPermiteCancelarPaciente = efectiva.permiteCancelarPaciente;
+        c.reservaPermiteReprogramarPaciente = efectiva.permiteReprogramarPaciente;
+        c.reservaCancelacionMinHoras = efectiva.cancelacionMinHoras;
+        c.reservaReprogramacionMinHoras = efectiva.reprogramacionMinHoras;
+        c.reservaMaxReprogramaciones = efectiva.maxReprogramaciones;
+        c.reservaPasoMinutos = efectiva.pasoMinutos;
+        c.reservaDuracionConsultorioMin = efectiva.duracionConsultorioMin;
+        c.reservaDuracionDomicilioMin = efectiva.duracionDomicilioMin;
+        c.reservaAnticipacionMinMinutos = efectiva.anticipacionMinMinutos;
+        c.reservaDiasMaxAdelanto = efectiva.diasMaxAdelanto;
+        c.maxTiempoTrasladoDefectoMin = efectiva.maxTiempoTrasladoDefectoMin;
+      };
+
       if (dbConnected && pool) {
         if (c.id) {
           const [exists] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [c.id]);
@@ -2568,16 +2980,24 @@ async function startServer() {
               c.proximoVencimiento = actual.proximoVencimiento;
             }
             await pool.query(
-              "UPDATE companias SET reservasEnLinea = COALESCE(?, reservasEnLinea), reservaAutoConsultorio = COALESCE(?, reservaAutoConsultorio), reservaAutoDomicilio = COALESCE(?, reservaAutoDomicilio), whatsappReservas = IF(?, ?, whatsappReservas), mensajeWhatsappReservas = IF(?, ?, mensajeWhatsappReservas), nombreComercial = ?, razonSocial = ?, tipoIdentificacion = ?, identificacion = ?, correoEmisor = ?, ivaPorDefecto = ?, colorPrimario = ?, colorSidebar = ?, logoUrl = ?, actividadEconomica = ?, perfilCompania = ?, estadoSaas = ?, maxUsuarios = ?, montoMensual = ?, proximoVencimiento = ?, requiereConfirmacionCitas = ?, provincia = ?, canton = ?, distrito = ?, otrasSenas = ?, regimenSimplificado = ?, plazoCreditoClientesDias = COALESCE(?, plazoCreditoClientesDias), plazoCreditoProveedoresDias = COALESCE(?, plazoCreditoProveedoresDias) WHERE id_compania = ?",
+              "UPDATE companias SET reservasEnLinea = COALESCE(?, reservasEnLinea), reservaAutoConsultorio = COALESCE(?, reservaAutoConsultorio), reservaAutoDomicilio = COALESCE(?, reservaAutoDomicilio), whatsappReservas = IF(?, ?, whatsappReservas), mensajeWhatsappReservas = IF(?, ?, mensajeWhatsappReservas), nombreComercial = ?, razonSocial = ?, tipoIdentificacion = ?, identificacion = ?, correoEmisor = ?, ivaPorDefecto = ?, colorPrimario = ?, colorSidebar = ?, logoUrl = ?, actividadEconomica = ?, perfilCompania = ?, estadoSaas = ?, maxUsuarios = ?, montoMensual = ?, proximoVencimiento = ?, requiereConfirmacionCitas = ?, provincia = ?, canton = ?, distrito = ?, otrasSenas = ?, regimenSimplificado = ?, plazoCreditoClientesDias = COALESCE(?, plazoCreditoClientesDias), plazoCreditoProveedoresDias = COALESCE(?, plazoCreditoProveedoresDias), reservaPasoMinutos = COALESCE(?, reservaPasoMinutos), reservaDuracionConsultorioMin = COALESCE(?, reservaDuracionConsultorioMin), reservaDuracionDomicilioMin = COALESCE(?, reservaDuracionDomicilioMin), reservaAnticipacionMinMinutos = COALESCE(?, reservaAnticipacionMinMinutos), reservaDiasMaxAdelanto = COALESCE(?, reservaDiasMaxAdelanto), maxTiempoTrasladoDefectoMin = COALESCE(?, maxTiempoTrasladoDefectoMin) WHERE id_compania = ?",
               [
                 reservasEnLinea, reservaConsultorio, reservaDomicilio, whatsappProvisto ? 1 : 0, whatsappNormalizado, mensajeProvisto ? 1 : 0, mensajeWhatsapp,
                 c.nombreComercial, c.razonSocial, c.tipoIdentificacion, c.identificacion, c.correoEmisor, parseFloat(c.ivaPorDefecto), c.colorPrimario, c.colorSidebar, c.logoUrl, c.actividadEconomica, c.perfilCompania,
                 c.estadoSaas, c.maxUsuarios, c.montoMensual != null ? c.montoMensual : null, c.proximoVencimiento || null, c.requiereConfirmacionCitas ? 1 : 0,
                 c.provincia || null, c.canton || null, c.distrito || null, c.otrasSenas || null, c.regimenSimplificado ? 1 : 0,
                 plazoClientes, plazoProveedores,
+                paso, duracionConsultorio, duracionDomicilio, anticipacionMin, diasMaxAdelanto, trasladoDefecto,
                 c.id
               ]
             );
+            if (autogestionAplicada) {
+              await pool.query(
+                "UPDATE companias SET reservaPermiteCancelarPaciente = COALESCE(?, reservaPermiteCancelarPaciente), reservaPermiteReprogramarPaciente = COALESCE(?, reservaPermiteReprogramarPaciente), reservaCancelacionMinHoras = COALESCE(?, reservaCancelacionMinHoras), reservaReprogramacionMinHoras = COALESCE(?, reservaReprogramacionMinHoras), reservaMaxReprogramaciones = COALESCE(?, reservaMaxReprogramaciones) WHERE id_compania = ?",
+                [permiteCancelar, permiteReprogramar, cancelacionMinHoras, reprogramacionMinHoras, maxReprogramaciones, c.id]
+              );
+            }
+            aplicarConfigReservaAlRespuesta((exists as any[])[0]);
             c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea ?? (exists as any[])[0].reservasEnLinea);
             await guardarHorarioAtencionCompania(pool, c.id, c.horarioAtencion);
             if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
@@ -2606,6 +3026,7 @@ async function startServer() {
           ]
         );
         c.id = (result as any).insertId;
+        aplicarConfigReservaAlRespuesta(undefined);
         c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea);
         await guardarHorarioAtencionCompania(pool, c.id, c.horarioAtencion);
         if (horarioDomicilioNormalizado !== undefined) await guardarHorarioDomicilioCompania(c.id, horarioDomicilioNormalizado);
@@ -2668,6 +3089,7 @@ async function startServer() {
           }
         }
         c.reservasEnLinea = normalizarReservasEnLinea(reservasEnLinea ?? actualLocal?.reservasEnLinea);
+        aplicarConfigReservaAlRespuesta(actualLocal);
         if (c.id) {
           localCompanies = localCompanies.map(item => item.id === c.id ? c : item);
         } else {
@@ -2799,6 +3221,9 @@ async function startServer() {
     }
   });
   registrarRutasErp(app, erpServicio, { requireAuth, requireSaasAdmin, idUsuario: req => sessionOf(req).userId });
+  // Programa de fidelidad (tarjeta de sellos). Comparte el limitador del calendario público (declarado más abajo;
+  // se invoca solo al atender peticiones, cuando ya está inicializado).
+  registrarRutasFidelidad(app, { pool: () => pool, requireAuth, excedeLimite: clave => excedeLimiteCalendario(clave) });
 
   app.get("/api/companies/:id/pagos", requireAuth, requireSaasAdmin, async (req, res) => {
     try {
@@ -3057,9 +3482,10 @@ async function startServer() {
             const especialidadFinal: string | null = rolFinal === "Contador"
               ? null
               : (especialidadUsuario !== undefined ? especialidadUsuario : normalizarEspecialidad(existingRow.especialidad));
+            const trasladoDefectoEdicion = (await configReservaDeCompania(idCompaniaFinal)).maxTiempoTrasladoDefectoMin;
             await pool.query(
               `UPDATE usuarios SET idCompania = ?, nombre = ?, usuario = ?, correo = ?, contrasena = ?, rol = ?, activo = ?, ubicacionDireccion = ?, ubicacionLat = ?, ubicacionLng = ?, maxTiempoTrasladoMinutos = ?, sesionVersion = sesionVersion + ?${usuarioConEspecialidad ? ", especialidad = ?" : ""} WHERE id_usuario = ?`,
-              [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45, cambiaContrasenaAjena ? 1 : 0, ...(usuarioConEspecialidad ? [especialidadFinal] : []), u.id]
+              [idCompaniaFinal, u.nombre, usuarioFinal, u.correo, contrasenaFinal, rolFinal, activoFinal, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoEdicion, cambiaContrasenaAjena ? 1 : 0, ...(usuarioConEspecialidad ? [especialidadFinal] : []), u.id]
             );
             const { contrasena, ...safeUser } = u;
             return res.json({ ...safeUser, idCompania: idCompaniaFinal, rol: rolFinal, activo: !!activoFinal, usuario: usuarioFinal, especialidad: especialidadFinal });
@@ -3067,9 +3493,10 @@ async function startServer() {
         }
         const contrasenaNueva = hashPassword(String(u.contrasena || "").trim());
         const especialidadNueva: string | null = u.rol === "Contador" ? null : (especialidadUsuario ?? null);
+        const trasladoDefectoAlta = (await configReservaDeCompania(parseInt(u.idCompania))).maxTiempoTrasladoDefectoMin;
         const [result] = await pool.query(
           `INSERT INTO usuarios (idCompania, nombre, usuario, correo, contrasena, rol, activo, ubicacionDireccion, ubicacionLat, ubicacionLng, maxTiempoTrasladoMinutos${usuarioConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${usuarioConEspecialidad ? ", ?" : ""})`,
-          [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, u.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || 45, ...(usuarioConEspecialidad ? [especialidadNueva] : [])]
+          [parseInt(u.idCompania), u.nombre, u.usuario, u.correo, contrasenaNueva, u.rol, u.activo === false ? 0 : 1, u.ubicacionDireccion || null, u.ubicacionLat != null ? parseFloat(u.ubicacionLat) : null, u.ubicacionLng != null ? parseFloat(u.ubicacionLng) : null, u.maxTiempoTrasladoMinutos || trasladoDefectoAlta, ...(usuarioConEspecialidad ? [especialidadNueva] : [])]
         );
         u.id = (result as any).insertId;
         u.especialidad = especialidadNueva;
@@ -3474,17 +3901,21 @@ async function startServer() {
       const session = sessionOf(req);
       if (dbConnected && pool) {
         const [rows] = await pool.query("SELECT * FROM citas WHERE idCompania = ?", [session.idCompania]);
-        res.json((rows as any[]).map(row => normalizeRow(row, 'id')));
+        res.json((rows as any[]).map(row => citaParaApi(normalizeRow(row, 'id'))));
       } else {
-        res.json(localCitas.filter(c => c.idCompania === session.idCompania));
+        res.json(localCitas.filter(c => c.idCompania === session.idCompania).map(citaParaApi));
       }
     } catch (err: any) {
       res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
-  app.post("/api/citas", requireAuth, async (req, res) => {
+  // Alta y edición de citas desde la agenda. Es un manejador con nombre porque las rutas de reprogramación de la
+  // clínica (POST /api/citas/:id/reprogramar) lo reutilizan con el mismo conjunto de validaciones de agenda.
+  const guardarCitaClinica = async (req: express.Request, res: express.Response) => {
     try {
+      // Solo la ruta de reprogramación (código del servidor, nunca el cuerpo de la petición) fija la cita de origen.
+      const reprogramacion: { idCitaOrigen: number } | undefined = res.locals.reprogramacionClinica;
       const ct = req.body ?? {};
       const idCompania: number = sessionOf(req).idCompania;
       ct.idCompania = idCompania;
@@ -3501,12 +3932,14 @@ async function startServer() {
       if (!idPaciente || !idProf) return res.status(400).json({ error: "Falta el paciente o el profesional de la cita." });
       if (!(duracion > 0)) return res.status(400).json({ error: "La duración de la cita no es válida." });
       if (ct.idServicio && !idServicio) return res.status(400).json({ error: "Servicio inválido." });
+      const idConsultaCita: number | null = ct.idConsulta ? parseInt(ct.idConsulta) : null;
+      if (ct.idConsulta && !idConsultaCita) return res.status(400).json({ error: "Consulta inválida." });
       const profesionalCita = await fetchUserById(idProf);
       if (profesionalCita?.rol === "Contador") return res.status(400).json({ error: "El usuario seleccionado no puede atender citas." });
       const fecha: string = ct.fechaHora.slice(0, 10);
 
       // Reglas de agenda (transición de estado, fecha pasada, solape con otras citas del profesional).
-      const validarAgendaCita = (existing: any, citasDelDia: any[], facturada: boolean) => {
+      const validarAgendaCita = (existing: any, citasDelDia: any[], bloqueosDelProfesional: CalendarBlock[], facturada: boolean) => {
         const errTransicion = validarTransicionEstado(existing ? existing.estadoCita : null, estado, { facturada });
         if (errTransicion) throw new CitaError(400, errTransicion);
         if (!esEstadoActivo(estado)) return; // registrar/editar en el pasado es válido si ya está cerrada/cancelada
@@ -3527,6 +3960,15 @@ async function startServer() {
         })) {
           throw new CitaError(409, "Este profesional ya tiene otra cita en ese horario. Elija otra fecha u hora.");
         }
+        // Un bloqueo de agenda solo impide agendar o mover la cita; cambiar únicamente el estado no se valida.
+        if (cambioSlot && haySolapeConBloqueos({
+          candidatoInicioMin: minutosDesdeMedianoche(ct.fechaHora.slice(11)),
+          duracionMin: duracion,
+          fecha,
+          bloqueos: bloqueosDelProfesional
+        })) {
+          throw new CitaError(409, "Ese horario está bloqueado en la agenda del profesional. Elija otra fecha u hora.");
+        }
       };
 
       const db = dbConnected && pool ? pool : null;
@@ -3534,6 +3976,7 @@ async function startServer() {
       // Fase 1 (sin bloqueo): pertenencia a la empresa de la sesión y cita actual.
       let profesional: any;
       let pacienteOk = false;
+      let consultaOk = true;
       let servicioOk = true;
       let servicioModalidad: unknown;
       let servicioEspecialidad: string | null = null;
@@ -3544,6 +3987,10 @@ async function startServer() {
         profesional = (uRows as any[]).map(r => normalizeRow(r, "id_usuario"))[0];
         const [pRows] = await db.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [idPaciente, idCompania]);
         pacienteOk = (pRows as any[]).length > 0;
+        if (idConsultaCita) {
+          const [cOkRows] = await db.query("SELECT id_consulta FROM consultas WHERE id_consulta = ? AND idCompania = ?", [idConsultaCita, idCompania]);
+          consultaOk = (cOkRows as any[]).length > 0;
+        }
         if (idServicio) {
           const servicioConEspecialidad = await columnaExiste("servicios", "especialidad");
           const [sRows] = await db.query(`SELECT id_servicio, modalidad${servicioConEspecialidad ? ", especialidad" : ""} FROM servicios WHERE id_servicio = ? AND idCompania = ?`, [idServicio, idCompania]);
@@ -3558,6 +4005,7 @@ async function startServer() {
       } else {
         profesional = localUsers.find(u => u.id === idProf && u.idCompania === idCompania);
         pacienteOk = localPatients.some(p => p.id === idPaciente && p.idCompania === idCompania);
+        if (idConsultaCita) consultaOk = localConsultations.some(c => c.id === idConsultaCita && c.idCompania === idCompania);
         if (idServicio) {
           const servicioLocal = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania);
           servicioOk = !!servicioLocal;
@@ -3568,9 +4016,22 @@ async function startServer() {
       }
       if (!profesional) return res.status(400).json({ error: "El profesional no pertenece a esta empresa." });
       if (!pacienteOk) return res.status(400).json({ error: "El paciente no pertenece a esta empresa." });
+      if (!consultaOk) return res.status(400).json({ error: "La consulta no pertenece a esta empresa." });
       if (!servicioOk) return res.status(400).json({ error: "El servicio no pertenece a esta empresa." });
       if (idServicio && !servicioCompatible(servicioModalidad, tipoVisita)) {
         return res.status(400).json({ error: "El servicio seleccionado no se ofrece en esta modalidad de visita." });
+      }
+
+      // Autogestión / historial: los campos que administra el servidor nunca se toman del cuerpo. Toda cancelación
+      // lleva motivo (se exige solo si la migración de autogestión está aplicada, para no romper la agenda sin ella).
+      const motivoEntrada = ct.motivoCancelacion;
+      for (const campo of ["tokenGestionHash", "reprogramaciones", "idCitaOrigen", "idCitaDerivada", "canceladaPor", "canceladaEn", "motivoCancelacion", "idTarjetaFidelidadCanje"]) delete ct[campo];
+      const autogestion = await autogestionLista();
+      let motivoCancelacion: string | null = null;
+      if (autogestion && estado === "CANCELADA" && existingPre?.estadoCita !== "CANCELADA") {
+        const validacionMotivo = validarMotivoCancelacion(motivoEntrada);
+        if ("error" in validacionMotivo) return res.status(400).json({ error: validacionMotivo.error });
+        motivoCancelacion = validacionMotivo.motivo;
       }
 
       // Especialidad de la cita (clínicas con varias). Solo se valida si la cita es nueva o cambian
@@ -3709,7 +4170,7 @@ async function startServer() {
       ct.tiempoTrasladoMinutos = tiempoTraslado;
 
       const valores = [
-        idCompania, idPaciente, idProf, ct.idConsulta || null, idServicio, ct.fechaHora, duracion, estado, ct.notas || "",
+        idCompania, idPaciente, idProf, idConsultaCita, idServicio, ct.fechaHora, duracion, estado, ct.notas || "",
         tipoVisita, ct.direccionDomicilio, ct.pacienteLat, ct.pacienteLng, ct.tiempoTrasladoMinutos,
         idCaso, ct.domicilioDetalles
       ];
@@ -3733,17 +4194,32 @@ async function startServer() {
             const [fRows] = await connection.query("SELECT id_factura FROM facturas WHERE idCita = ? AND idCompania = ? AND estado IN ('ACEPTADA', 'ENVIADA') LIMIT 1", [existing.id, idCompania]);
             facturada = (fRows as any[]).length > 0;
           }
-          validarAgendaCita(existing, cRows as any[], facturada);
+          const [bRows] = await connection.query("SELECT * FROM calendar_blocks WHERE idUsuarioNutricionista = ? AND idCompania = ?", [idProf, idCompania]);
+          validarAgendaCita(existing, cRows as any[], bRows as CalendarBlock[], facturada);
+          // Cita nueva que reprograma una cancelada / no asistida: la original sigue siendo reprogramable y aún no
+          // originó otra (con la fila original bloqueada, dos solicitudes simultáneas no crean dos citas).
+          if (reprogramacion) await verificarCitaOrigenReprogramable(connection, reprogramacion.idCitaOrigen, idCompania);
 
           // confirmacionEnviadaEn / recordatorioEnviadoEn / cancelacionEnviadaEn son columnas sin uso:
           // ya no se tocan (quedan como estén en la base).
           if (existing) {
+            // Fidelidad: cancelar o marcar "no asistió" una sesión gratis deshace el canje (la tarjeta vuelve a quedar
+            // disponible). Va ANTES de modificar la cita para respetar el orden de bloqueo paciente -> cita -> tarjetas.
+            if (existing.idTarjetaFidelidadCanje != null && (estado === "CANCELADA" || estado === "NO_ASISTIO") && existing.estadoCita !== estado) {
+              await fijarUsuarioAuditoria(connection, await nombreUsuarioSesion(sessionOf(req)));
+              await revertirCanjePorCita(connection, {
+                idCompania, idCita: existing.id, idUsuario: sessionOf(req).userId,
+                motivo: estado === "CANCELADA" ? "Cita cancelada." : "Cita marcada como no asistió."
+              });
+              existing.idTarjetaFidelidadCanje = null;
+            }
             await connection.query(
               `UPDATE citas SET idCompania = ?, idPaciente = ?, idUsuarioNutricionista = ?, idConsulta = ?, idServicio = ?, fechaHora = ?, duracionMinutos = ?, estadoCita = ?, notas = ?, tipoVisita = ?, direccionDomicilio = ?, pacienteLat = ?, pacienteLng = ?, tiempoTrasladoMinutos = ?, idCaso = ?, domicilioDetalles = ?${citaConEspecialidad && especialidadCita !== undefined ? ", especialidad = ?" : ""} WHERE id = ?`,
               [...valores, ...(citaConEspecialidad && especialidadCita !== undefined ? [especialidadCita] : []), existing.id]
             );
             ct.id = existing.id;
             ct.origen = existing.origen ?? "PERSONAL";
+            if (existing.idTarjetaFidelidadCanje !== undefined) ct.idTarjetaFidelidadCanje = existing.idTarjetaFidelidadCanje;
           } else {
             const [result] = await connection.query(
               `INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, idCaso, domicilioDetalles${citaConEspecialidad ? ", especialidad" : ""}, origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${citaConEspecialidad ? ", ?" : ""}, 'PERSONAL')`,
@@ -3752,6 +4228,13 @@ async function startServer() {
             ct.id = (result as any).insertId;
             ct.origen = "PERSONAL";
           }
+          Object.assign(ct, await registrarCambioCita({
+            conn: connection, idCompania, idCita: ct.id,
+            anterior: existing ? { estadoCita: existing.estadoCita, fechaHora: String(existing.fechaHora), idUsuarioNutricionista: Number(existing.idUsuarioNutricionista) } : null,
+            nuevo: { estadoCita: estado, fechaHora: ct.fechaHora, idUsuarioNutricionista: idProf },
+            origen: "CLINICA", idUsuarioActor: sessionOf(req).userId,
+            idCitaOrigen: reprogramacion?.idCitaOrigen ?? null, motivoCancelacion
+          }));
           await connection.commit();
         } catch (err) {
           try { await connection.rollback(); } catch { /* conexión ya caída */ }
@@ -3764,20 +4247,200 @@ async function startServer() {
         const citasDelDia = localCitas.filter(c => c.idUsuarioNutricionista === idProf && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
         const facturada = !!existing && existing.estadoCita === "COMPLETADA" && estado === "CANCELADA"
           && localFacturas.some(f => f.idCita === existing.id && f.idCompania === idCompania && (f.estado === "ACEPTADA" || f.estado === "ENVIADA"));
-        validarAgendaCita(existing, citasDelDia, facturada);
+        const bloqueosLocales = localCalendarBlocks.filter(b => b.idUsuarioNutricionista === idProf && b.idCompania === idCompania);
+        validarAgendaCita(existing, citasDelDia, bloqueosLocales, facturada);
+        if (reprogramacion) await verificarCitaOrigenReprogramable(null, reprogramacion.idCitaOrigen, idCompania);
         if (existing) {
           ct.id = existing.id;
           ct.origen = (existing as any).origen ?? "PERSONAL";
-          localCitas = localCitas.map(item => item.id === existing.id ? ct : item);
+          // Se conservan los campos que administra el servidor (token, reprogramaciones, cancelación...).
+          localCitas = localCitas.map(item => item.id === existing.id ? { ...existing, ...ct } : item);
         } else {
           ct.id = Math.max(0, ...localCitas.map(item => item.id)) + 1;
           ct.origen = "PERSONAL";
-          localCitas.push(ct);
+          localCitas.push({ ...ct });
         }
+        Object.assign(ct, await registrarCambioCita({
+          conn: null, idCompania, idCita: ct.id,
+          anterior: existing ? { estadoCita: existing.estadoCita, fechaHora: String(existing.fechaHora), idUsuarioNutricionista: Number(existing.idUsuarioNutricionista) } : null,
+          nuevo: { estadoCita: estado, fechaHora: ct.fechaHora, idUsuarioNutricionista: idProf },
+          origen: "CLINICA", idUsuarioActor: sessionOf(req).userId,
+          idCitaOrigen: reprogramacion?.idCitaOrigen ?? null, motivoCancelacion
+        }));
       }
       res.json(advertencia ? { ...ct, advertencia } : ct);
     } catch (err: any) {
       if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  };
+  app.post("/api/citas", requireAuth, guardarCitaClinica);
+
+  /** Cita de la empresa (nunca de otra), o undefined. */
+  async function citaDeCompania(idCita: number, idCompania: number): Promise<any | undefined> {
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT * FROM citas WHERE id = ? AND idCompania = ?", [idCita, idCompania]);
+      return (rows as any[]).map(row => normalizeRow(row, "id"))[0];
+    }
+    return localCitas.find(c => c.id === idCita && c.idCompania === idCompania);
+  }
+
+  // Cancelar una cita desde la clínica: motivo obligatorio, historial con el usuario que lo hizo. La cita nunca se
+  // elimina. Con `notificar` se envía el aviso de cancelación al paciente (la agenda lo pide por su cuenta con
+  // POST /api/notifications/send para registrar el envío en su pantalla, y entonces no lo manda aquí).
+  app.post("/api/citas/:id/cancelar", requireAuth, async (req, res) => {
+    try {
+      const session = sessionOf(req);
+      const idCompania = session.idCompania;
+      const idCita = parseInt(req.params.id);
+      if (!idCita) return res.status(400).json({ error: "Cita inválida." });
+      if (!(await autogestionLista())) return res.status(503).json({ error: MENSAJE_AUTOGESTION_NO_DISPONIBLE });
+      const motivo = validarMotivoCancelacion(req.body?.motivo);
+      if ("error" in motivo) return res.status(400).json({ error: motivo.error });
+      const previa = await citaDeCompania(idCita, idCompania);
+      if (!previa) return res.status(404).json({ error: "Cita no encontrada." });
+
+      let actualizada: any;
+      if (dbConnected && pool) {
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await connection.query("SELECT id_usuario FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [previa.idUsuarioNutricionista, idCompania]);
+          // Sesión gratis de fidelidad: el paciente se bloquea antes que la cita (orden paciente -> cita -> tarjetas).
+          if (previa.idTarjetaFidelidadCanje != null) {
+            await connection.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ? FOR UPDATE", [previa.idPaciente, idCompania]);
+          }
+          const [rows] = await connection.query("SELECT * FROM citas WHERE id = ? AND idCompania = ? FOR UPDATE", [idCita, idCompania]);
+          const actual = (rows as any[])[0];
+          if (!actual) throw new CitaError(404, "Cita no encontrada.");
+          if (actual.estadoCita === "CANCELADA") throw new CitaError(409, "La cita ya está cancelada.");
+          let facturada = false;
+          if (actual.estadoCita === "COMPLETADA") {
+            const [fRows] = await connection.query("SELECT id_factura FROM facturas WHERE idCita = ? AND idCompania = ? AND estado IN ('ACEPTADA', 'ENVIADA') LIMIT 1", [actual.id, idCompania]);
+            facturada = (fRows as any[]).length > 0;
+          }
+          const errTransicion = validarTransicionEstado(actual.estadoCita, "CANCELADA", { facturada });
+          if (errTransicion) throw new CitaError(400, errTransicion);
+          // Fidelidad: cancelar una sesión gratis deshace el canje (la tarjeta vuelve a quedar disponible).
+          if (actual.idTarjetaFidelidadCanje != null) {
+            await fijarUsuarioAuditoria(connection, await nombreUsuarioSesion(session));
+            await revertirCanjePorCita(connection, { idCompania, idCita: actual.id, idUsuario: session.userId, motivo: "Cita cancelada." });
+          }
+          await connection.query("UPDATE citas SET estadoCita = 'CANCELADA' WHERE id = ? AND idCompania = ?", [actual.id, idCompania]);
+          const campos = await registrarCambioCita({
+            conn: connection, idCompania, idCita: actual.id,
+            anterior: { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) },
+            nuevo: { estadoCita: "CANCELADA", fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) },
+            origen: "CLINICA", idUsuarioActor: session.userId, motivoCancelacion: motivo.motivo
+          });
+          await connection.commit();
+          actualizada = { ...normalizeRow(actual, "id"), estadoCita: "CANCELADA", idTarjetaFidelidadCanje: null, ...campos };
+        } catch (err) {
+          try { await connection.rollback(); } catch { /* conexión ya caída */ }
+          throw err;
+        } finally {
+          connection.release();
+        }
+      } else {
+        const actual: any = localCitas.find(c => c.id === idCita && c.idCompania === idCompania);
+        if (!actual) return res.status(404).json({ error: "Cita no encontrada." });
+        if (actual.estadoCita === "CANCELADA") return res.status(409).json({ error: "La cita ya está cancelada." });
+        const facturada = actual.estadoCita === "COMPLETADA"
+          && localFacturas.some(f => f.idCita === actual.id && f.idCompania === idCompania && (f.estado === "ACEPTADA" || f.estado === "ENVIADA"));
+        const errTransicion = validarTransicionEstado(actual.estadoCita, "CANCELADA", { facturada });
+        if (errTransicion) return res.status(400).json({ error: errTransicion });
+        const anterior = { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) };
+        actual.estadoCita = "CANCELADA";
+        const campos = await registrarCambioCita({
+          conn: null, idCompania, idCita: actual.id, anterior, nuevo: { ...anterior, estadoCita: "CANCELADA" },
+          origen: "CLINICA", idUsuarioActor: session.userId, motivoCancelacion: motivo.motivo
+        });
+        actualizada = { ...actual, ...campos };
+      }
+
+      if (req.body?.notificar === true) {
+        const company = await fetchCompanyById(idCompania);
+        let paciente: Patient | undefined;
+        let profesional: any;
+        if (dbConnected && pool) {
+          const [pRows] = await pool.query("SELECT * FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [actualizada.idPaciente, idCompania]);
+          paciente = (pRows as any[]).map(row => normalizeRow(row, "id_paciente"))[0];
+          const [uRows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [actualizada.idUsuarioNutricionista, idCompania]);
+          profesional = (uRows as any[]).map(row => normalizeRow(row, "id_usuario"))[0];
+        } else {
+          paciente = localPatients.find(p => p.id === actualizada.idPaciente && p.idCompania === idCompania);
+          profesional = localUsers.find(u => u.id === actualizada.idUsuarioNutricionista && u.idCompania === idCompania);
+        }
+        if (company && paciente) {
+          await enviarCorreosCita({ company, paciente, profesional, cita: actualizada, tipoNotif: "CANCELACION", eventoProfesional: null });
+        }
+      }
+      res.json(citaParaApi(actualizada));
+    } catch (err: any) {
+      if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // Reprogramar una cita desde la clínica. Cita activa: se mueve la misma fila (fecha/hora y, si se indica,
+  // profesional). Cita CANCELADA o NO_ASISTIO: la original no cambia y nace una cita nueva enlazada (idCitaOrigen),
+  // una sola vez por cancelada. En ambos casos se aplican exactamente las validaciones de POST /api/citas (se
+  // reutiliza ese manejador: solape, bloqueos, fecha pasada, especialidad, traslado, transacción con lock).
+  app.post("/api/citas/:id/reprogramar", requireAuth, async (req, res) => {
+    try {
+      const idCompania = sessionOf(req).idCompania;
+      const idCita = parseInt(req.params.id);
+      if (!idCita) return res.status(400).json({ error: "Cita inválida." });
+      const fechaHora: unknown = req.body?.fechaHora;
+      if (!esFechaHoraValida(fechaHora)) return res.status(400).json({ error: "Fecha y hora de la cita inválidas." });
+      const idProfesional = parseInt(req.body?.idUsuarioNutricionista);
+      if (!idProfesional) return res.status(400).json({ error: "Elija el profesional que atenderá la cita." });
+      const existente = await citaDeCompania(idCita, idCompania);
+      if (!existente) return res.status(404).json({ error: "Cita no encontrada." });
+
+      const base = citaParaApi(existente) as Record<string, any>;
+      if (esEstadoActivo(existente.estadoCita)) {
+        req.body = { ...base, fechaHora, idUsuarioNutricionista: idProfesional };
+      } else if (existente.estadoCita === "CANCELADA" || existente.estadoCita === "NO_ASISTIO") {
+        if (!(await autogestionLista())) return res.status(503).json({ error: MENSAJE_AUTOGESTION_NO_DISPONIBLE });
+        const company = await fetchCompanyById(idCompania);
+        // La cita nueva no hereda lo propio de la original: id, consulta, cancelación ni contador. Su estado inicial
+        // sigue la misma regla de la clínica que usa la reserva en línea.
+        const { id: _id, idConsulta: _idConsulta, motivoCancelacion: _m, canceladaPor: _p, canceladaEn: _e, reprogramaciones: _r, idCitaOrigen: _o, ...heredado } = base;
+        req.body = {
+          ...heredado,
+          id: 0,
+          idConsulta: null,
+          estadoCita: company?.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
+          fechaHora,
+          idUsuarioNutricionista: idProfesional,
+          tiempoTrasladoMinutos: null
+        };
+        res.locals.reprogramacionClinica = { idCitaOrigen: existente.id };
+      } else {
+        return res.status(409).json({ error: "Solo se pueden reprogramar citas activas, canceladas o marcadas como no asistió." });
+      }
+      return guardarCitaClinica(req, res);
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // Historial de cambios de una cita, con la cita de la que nació (si se reprogramó una cancelada) y la que originó.
+  app.get("/api/citas/:id/historial", requireAuth, async (req, res) => {
+    try {
+      const idCompania = sessionOf(req).idCompania;
+      const idCita = parseInt(req.params.id);
+      if (!idCita) return res.status(400).json({ error: "Cita inválida." });
+      const cita = await citaDeCompania(idCita, idCompania);
+      if (!cita) return res.status(404).json({ error: "Cita no encontrada." });
+      // Sin la migración de autogestión no hay historial ni citas enlazadas.
+      if (!(await autogestionLista())) return res.json({ historial: [], citaOrigen: null, citaDerivada: null });
+      const resumen = (c: any) => c ? { id: c.id, fechaHora: String(c.fechaHora).slice(0, 16), estadoCita: c.estadoCita, idUsuarioNutricionista: c.idUsuarioNutricionista } : null;
+      const origen = cita.idCitaOrigen ? await citaDeCompania(Number(cita.idCitaOrigen), idCompania) : undefined;
+      const derivada = await citaDerivadaDe(cita.id, idCompania);
+      res.json({ historial: await leerHistorialCita(cita.id, idCompania), citaOrigen: resumen(origen), citaDerivada: resumen(derivada) });
+    } catch (err: any) {
       res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
@@ -3803,28 +4466,55 @@ async function startServer() {
 
   app.post("/api/calendar-blocks", requireAuth, async (req, res) => {
     try {
-      const b = req.body;
+      const b = req.body ?? {};
       b.idCompania = sessionOf(req).idCompania;
       // id 0 o ausente = bloqueo nuevo (el id lo asigna el servidor); un id > 0 debe ser de esta empresa.
       const idBloque = Number(b.id) || 0;
+      // El profesional del bloqueo debe pertenecer a la empresa de la sesión.
+      const idProfBloque = parseInt(b.idUsuarioNutricionista);
+      if (!idProfBloque) return res.status(400).json({ error: "Falta el profesional del bloqueo." });
+      b.idUsuarioNutricionista = idProfBloque;
+      const ERROR_PROFESIONAL_AJENO = "El profesional no pertenece a esta empresa.";
       if (dbConnected && pool) {
-        if (idBloque > 0) {
-          // Scoped by idCompania too — see comment on the equivalent usuarios check above.
-          const [exists] = await pool.query("SELECT id FROM calendar_blocks WHERE id = ? AND idCompania = ?", [idBloque, b.idCompania]);
-          if ((exists as any).length === 0) return res.status(404).json({ error: "Bloqueo no encontrado." });
-          await pool.query(
-            "UPDATE calendar_blocks SET idCompania = ?, idUsuarioNutricionista = ?, fechaInicio = ?, fechaFin = ?, horaInicio = ?, horaFin = ?, motivo = ? WHERE id = ? AND idCompania = ?",
-            [b.idCompania, parseInt(b.idUsuarioNutricionista), b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '', idBloque, b.idCompania]
+        // Transacción con el mismo lock que usan las citas (fila del profesional en `usuarios`; ver
+        // POST /api/citas): una reserva concurrente no puede insertarse mientras se crea o mueve un bloqueo.
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          const [profRows] = await connection.query("SELECT id_usuario FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [idProfBloque, b.idCompania]);
+          if ((profRows as any[]).length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ error: ERROR_PROFESIONAL_AJENO });
+          }
+          if (idBloque > 0) {
+            // Scoped by idCompania too — see comment on the equivalent usuarios check above.
+            const [exists] = await connection.query("SELECT id FROM calendar_blocks WHERE id = ? AND idCompania = ? FOR UPDATE", [idBloque, b.idCompania]);
+            if ((exists as any).length === 0) {
+              await connection.rollback();
+              return res.status(404).json({ error: "Bloqueo no encontrado." });
+            }
+            await connection.query(
+              "UPDATE calendar_blocks SET idCompania = ?, idUsuarioNutricionista = ?, fechaInicio = ?, fechaFin = ?, horaInicio = ?, horaFin = ?, motivo = ? WHERE id = ? AND idCompania = ?",
+              [b.idCompania, idProfBloque, b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '', idBloque, b.idCompania]
+            );
+            await connection.commit();
+            return res.json(b);
+          }
+          const [result] = await connection.query(
+            "INSERT INTO calendar_blocks (idCompania, idUsuarioNutricionista, fechaInicio, fechaFin, horaInicio, horaFin, motivo) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [b.idCompania, idProfBloque, b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '']
           );
-          return res.json(b);
+          await connection.commit();
+          b.id = (result as any).insertId;
+          res.json(b);
+        } catch (err) {
+          try { await connection.rollback(); } catch { /* conexión ya caída */ }
+          throw err;
+        } finally {
+          connection.release();
         }
-        const [result] = await pool.query(
-          "INSERT INTO calendar_blocks (idCompania, idUsuarioNutricionista, fechaInicio, fechaFin, horaInicio, horaFin, motivo) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          [parseInt(b.idCompania), parseInt(b.idUsuarioNutricionista), b.fechaInicio, b.fechaFin, b.horaInicio || null, b.horaFin || null, b.motivo || '']
-        );
-        b.id = (result as any).insertId;
-        res.json(b);
       } else {
+        if (!localUsers.some(u => u.id === idProfBloque && u.idCompania === b.idCompania)) return res.status(400).json({ error: ERROR_PROFESIONAL_AJENO });
         if (idBloque > 0) {
           if (!localCalendarBlocks.some(item => item.id === idBloque && item.idCompania === b.idCompania)) return res.status(404).json({ error: "Bloqueo no encontrado." });
           b.id = idBloque;
@@ -7066,6 +7756,8 @@ async function startServer() {
       // UPDATE), existencias, XML firmado, comprobante PENDIENTE, líneas y CxC. Si algo local falla
       // se revierte todo (incluido el consecutivo) y nada salió todavía hacia Hacienda.
       const armarYGuardar = async (connection: any | null): Promise<number> => {
+        // Una sesión gratis canjeada con la tarjeta de fidelidad no se factura (antes de reservar el consecutivo).
+        if (connection) await verificarCitaSinCanje(connection, idCompania, idCita);
         const consecutivo = await reservarConsecutivo(connection, idCompania, tipoDocumento);
         for (const l of lineasCalculadas) {
           if (l.tipo !== 'ARTICULO' || !l.idServicio) continue;
@@ -7110,6 +7802,17 @@ async function startServer() {
           receptor, correoCopiaPaciente, notaEfecto: null, procesandoHasta
         });
 
+        // Fidelidad: el sello se suma al facturar (Factura 01 / Tiquete 04), en la misma transacción. Se revierte
+        // al anular. El paciente es el de la factura (siempre validado contra la empresa más arriba).
+        if (connection && (tipoDocumento === "01" || tipoDocumento === "04")) {
+          await fijarUsuarioAuditoria(connection, await nombreUsuarioSesion(sessionOf(req)));
+          await registrarSellosPorFactura(connection, {
+            idCompania, idFactura: id, idPaciente,
+            lineas: lineasCalculadas.filter(l => l.idServicio != null).map(l => ({ idServicio: l.idServicio as number, cantidad: Number(l.cantidad) })),
+            idUsuario: sessionOf(req).userId
+          });
+        }
+
         // CXC automática: toda venta a crédito genera una cuenta por cobrar por el total —
         // independiente de lo que resuelva Hacienda: la obligación de pago es un hecho de negocio.
         if (condicionVenta === "02") {
@@ -7148,6 +7851,8 @@ async function startServer() {
         try {
           id = await enTransaccion(armarYGuardar);
         } catch (err: any) {
+          // Fidelidad: una cita que fue sesión gratis no se factura (409, mensaje pensado para el usuario).
+          if (err instanceof ErrorFidelidad) return res.status(err.status).json({ error: err.message });
           // Red de seguridad ante una carrera entre dos solicitudes para la misma consulta.
           if (err.code === "ER_DUP_ENTRY" && idConsulta != null) {
             return res.status(409).json({ error: "Esta consulta ya fue facturada." });
@@ -7304,7 +8009,7 @@ async function startServer() {
   //
   // El cambio a ANULADA es condicional (`estado <> 'ANULADA'`) y va primero: si otra anulación de la
   // misma factura ya entró, esta no repone existencias por segunda vez.
-  async function aplicarAnulacion(connection: any | null, factura: any, lineasARestituir: any[], motivo: string, usuario: string = USUARIO_SISTEMA): Promise<void> {
+  async function aplicarAnulacion(connection: any | null, factura: any, lineasARestituir: any[], motivo: string, usuario: string = USUARIO_SISTEMA, idUsuario: number | null = null): Promise<void> {
     const yaAnulada = () => Object.assign(new Error("Esta factura ya fue anulada."), { status: 409 });
     if (connection) {
       await fijarUsuarioAuditoria(connection, usuario);
@@ -7317,6 +8022,9 @@ async function startServer() {
       // registrados —el dinero sí entró—, pero ya no tienen factura que cubrir: su suma queda como saldo
       // a favor del cliente. Lo hace sp_cxc_anular_por_factura dentro de esta misma transacción.
       await llamarProcedimiento(connection, "sp_cxc_anular_por_factura", [factura.idCompania, factura.id, usuario]);
+      // Fidelidad: los sellos de la factura se revierten en esta misma transacción (cubre la anulación directa y la
+      // Nota de Crédito de anulación total, que llega aquí por aplicarEfectosNota). Idempotente.
+      await revertirSellosPorFactura(connection, { idCompania: factura.idCompania, idFactura: factura.id, idUsuario, motivo: "Factura anulada." });
     } else {
       const original = localFacturas.find(f => f.id === factura.id);
       if (original?.estado === "ANULADA") throw yaAnulada();
@@ -7532,7 +8240,7 @@ async function startServer() {
           const connection = await pool.getConnection();
           try {
             await connection.beginTransaction();
-            await aplicarAnulacion(connection, factura, lineasPorAcreditar, motivo, usuarioAnula);
+            await aplicarAnulacion(connection, factura, lineasPorAcreditar, motivo, usuarioAnula, session.userId);
             await connection.commit();
           } catch (err) {
             await connection.rollback();
@@ -8693,6 +9401,7 @@ async function startServer() {
 
   app.post("/api/proveedores", requireAuth, async (req, res) => {
     try {
+      if (!exigirAdministradorCxp(req, res, "crear o modificar proveedores")) return;
       const p = req.body;
       const idCompania = sessionOf(req).idCompania;
       if (!p.identificacion || !p.nombre) {
@@ -8796,6 +9505,16 @@ async function startServer() {
       return false;
     }
     return true;
+  }
+
+  // Guarda cuentas_pagar.condicionImpuesto en la misma transacción que creó la cuenta. Si la columna aún
+  // no existe (docs/sql/2026-12-12-cxp-condicion-impuesto.sql sin aplicar) se omite: el resto funciona igual.
+  async function guardarCondicionImpuestoCuenta(connection: any, idCompania: number, idCuentaPagar: number, condicion: string): Promise<void> {
+    try {
+      await connection.query("UPDATE cuentas_pagar SET condicionImpuesto = ? WHERE id = ? AND idCompania = ?", [condicion, idCuentaPagar, idCompania]);
+    } catch (err: any) {
+      if (err?.code !== "ER_BAD_FIELD_ERROR") throw err;
+    }
   }
 
   // Nombre con el que queda registrado quién hizo la operación (registradoPor / anuladaPor).
@@ -9057,7 +9776,9 @@ async function startServer() {
       }
 
       const creadaEn = new Date().toISOString();
-      const mensajeCuentaDuplicada = (porClave: boolean, total: number) =>
+      // Condición de impuesto derivada: bien de capital, con IVA acreditable o sin crédito fiscal.
+      const condicionImpuestoManual: CondicionImpuesto = clasificacion.esBienCapital ? "03" : ivaAcreditable > 0 ? "01" : "04";
+      const mensajeCuentaDuplicada =(porClave: boolean, total: number) =>
         `${porClave ? `La factura con la clave ${claveComprobante}` : `La factura ${numeroFacturaProveedor} de ${proveedor!.nombre}`} ya está registrada como cuenta por pagar (₡${Number(total).toLocaleString("es-CR")}). No se registró de nuevo para no duplicar la deuda ni el inventario.`;
 
       if (dbConnected && pool) {
@@ -9123,6 +9844,7 @@ async function startServer() {
             [idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio ? 1 : 0, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, montoTotal, ivaAcreditable, notas, creadaEn, clasificacion.esBienCapital ? 1 : 0, clasificacion.idCategoriaActivo, clasificacion.fechaInicioUso]
           );
           const idCuentaPagar = (result as any).insertId;
+          await guardarCondicionImpuestoCuenta(connection, idCompania, idCuentaPagar, condicionImpuestoManual);
           await guardarLineasCuentaPagar(connection, idCuentaPagar, lineasFinal);
 
           await connection.commit();
@@ -9158,6 +9880,7 @@ async function startServer() {
           idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, lineas: lineasFinal,
           fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente: montoTotal, estado: "PENDIENTE", ivaAcreditable, notas,
           esBienCapital: clasificacion.esBienCapital, idCategoriaActivo: clasificacion.idCategoriaActivo, fechaInicioUso: clasificacion.fechaInicioUso,
+          condicionImpuesto: condicionImpuestoManual,
           creadaEn: new Date().toISOString()
         };
         localCuentasPagar.push(nueva);
@@ -9385,8 +10108,16 @@ async function startServer() {
         return res.status(400).json({ error: mensajeErrorPublico(err) || "No se pudo leer el archivo XML." });
       }
       const esNotaCredito = parsed.tipoComprobante === "03";
-      // Una nota de crédito solo rebaja una cuenta ya registrada: no mueve inventario.
-      const alimentaInventario = !!req.body.alimentaInventario && !esNotaCredito;
+      // Clasificación del IVA de la compra (por omisión '01': el comportamiento de siempre). Una nota
+      // de crédito la ignora: solo rebaja una cuenta ya registrada.
+      const condicionPedida = req.body.condicionImpuesto == null || req.body.condicionImpuesto === "" ? "01" : String(req.body.condicionImpuesto);
+      if (!["01", "02", "03", "04"].includes(condicionPedida)) {
+        return res.status(400).json({ error: "La condición de impuesto debe ser 01, 02, 03 o 04." });
+      }
+      const esBienCapitalPedido = !esNotaCredito && condicionPedida === "03";
+      // Una nota de crédito solo rebaja una cuenta ya registrada: no mueve inventario. Un bien de
+      // capital es un activo, no mercadería: tampoco alimenta el inventario.
+      const alimentaInventario = !!req.body.alimentaInventario && !esNotaCredito && !esBienCapitalPedido;
       const avisos: string[] = [];
       const confirmaPeriodoCerrado = req.body.confirmarPeriodoCerrado === true;
       // Comprobante de la bandeja de correo: se marca IMPORTADA en la MISMA transacción que crea la cuenta.
@@ -9429,7 +10160,44 @@ async function startServer() {
           ? "la factura está a nombre de nadie (sin receptor), no de la empresa"
           : null;
       const sumaIvaLineas = redondear(lineasXml.reduce((sum, l) => sum + l.montoIva, 0));
-      const ivaAcreditable = motivoSinCredito ? 0 : sumaIvaLineas;
+      const ivaSugerido = motivoSinCredito ? 0 : sumaIvaLineas;
+      // Condición de impuesto y IVA acreditable según lo que pidió el usuario. Sin derecho a crédito
+      // (tiquete / sin receptor) un 01 o 02 se guarda como 04; un 03 sí se acepta (el activo se
+      // deprecia igual) pero sin IVA acreditable.
+      let condicionImpuesto: CondicionImpuesto = condicionPedida as CondicionImpuesto;
+      let ivaAcreditable = ivaSugerido;
+      if (!esNotaCredito) {
+        if (condicionPedida === "01") {
+          if (motivoSinCredito) condicionImpuesto = "04";
+        } else if (condicionPedida === "02") {
+          if (motivoSinCredito) {
+            condicionImpuesto = "04";
+          } else {
+            const parcial = Number(req.body.ivaAcreditableParcial);
+            if (!Number.isFinite(parcial) || !(parcial > 0) || !(parcial < ivaSugerido)) {
+              return res.status(400).json({ error: `Para el crédito parcial indique un IVA acreditable mayor a 0 y menor al IVA del comprobante (₡${ivaSugerido.toLocaleString("es-CR")}).` });
+            }
+            ivaAcreditable = redondear(parcial);
+          }
+        } else if (condicionPedida === "03") {
+          if (motivoSinCredito) avisos.push(`Bien de capital sin IVA acreditable: ${motivoSinCredito}. Se deprecia igual con su costo completo.`);
+        }
+        if (condicionImpuesto === "04") ivaAcreditable = 0;
+      }
+      // Bien de capital: categoría y fecha de inicio de uso obligatorias, validadas como en POST /api/cxp.
+      let clasificacionBien: { esBienCapital: boolean; idCategoriaActivo: number | null; fechaInicioUso: string | null } = { esBienCapital: false, idCategoriaActivo: null, fechaInicioUso: null };
+      if (esBienCapitalPedido) {
+        if (req.body.fechaInicioUso == null || String(req.body.fechaInicioUso).trim() === "") {
+          return res.status(400).json({ error: "Indique la fecha de inicio de uso del bien de capital." });
+        }
+        const validada = validarClasificacionBienCapital(
+          { esBienCapital: true, idCategoriaActivo: req.body.idCategoriaActivo, fechaInicioUso: req.body.fechaInicioUso },
+          fechaRegistro,
+          await leerCategoriasActivo()
+        );
+        if ("error" in validada) return res.status(400).json({ error: validada.error });
+        clasificacionBien = { esBienCapital: true, idCategoriaActivo: validada.idCategoriaActivo, fechaInicioUso: validada.fechaInicioUso };
+      }
       // Cruce contra el total de impuestos del resumen (que también incluye impuestos que no son IVA):
       // se conserva la suma de las líneas, pero se avisa de la diferencia para que se revise.
       if (parsed.totalImpuesto != null && Math.abs(sumaIvaLineas - parsed.totalImpuesto) > 1) {
@@ -9589,6 +10357,11 @@ async function startServer() {
       const registradoPorImportacion = esContado ? await nombreUsuarioSesion(sessionOf(req)) : null;
 
       if (await bloqueaPeriodoCerrado(res, idCompania, fechaRegistro, confirmaPeriodoCerrado, avisos)) return;
+      if (clasificacionBien.esBienCapital) {
+        // La depreciación llega a los D-101 de los años siguientes: si alguno ya se cerró, pide confirmación.
+        const primerAnio = Number([fechaRegistro, clasificacionBien.fechaInicioUso!].sort()[0].slice(0, 4));
+        if (await bloqueaDepreciacionCerrada(res, idCompania, primerAnio, confirmaPeriodoCerrado, avisos)) return;
+      }
 
       let proveedor: Proveedor | undefined;
       const lineasFinal: Array<{ idServicio: number; nombre: string; cantidad: number; costoUnitario: number }> = [];
@@ -9679,10 +10452,12 @@ async function startServer() {
           // 4. La cuenta por pagar — ya Pagada si la venta fue de contado (para no perder el
           // historial de compras), Pendiente con el plazo indicado si fue a crédito.
           const [result] = await connection.query(
-            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [idCompania, proveedor.id, numeroFacturaProveedor, claveComprobante, alimentaInventario ? 0 : 1, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, esContado ? 0 : montoTotal, esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn]
+            "INSERT INTO cuentas_pagar (idCompania, idProveedor, numeroFacturaProveedor, claveComprobante, esServicio, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, saldoPendiente, estado, ivaAcreditable, notas, creadaEn, esBienCapital, idCategoriaActivo, fechaInicioUso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [idCompania, proveedor.id, numeroFacturaProveedor, claveComprobante, alimentaInventario ? 0 : 1, fechaRegistro, fechaVencimiento, plazoDias, montoTotal, esContado ? 0 : montoTotal, esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn,
+              clasificacionBien.esBienCapital ? 1 : 0, clasificacionBien.idCategoriaActivo, clasificacionBien.fechaInicioUso]
           );
           const idCuentaPagar = (result as any).insertId;
+          await guardarCondicionImpuestoCuenta(connection, idCompania, idCuentaPagar, condicionImpuesto);
           await guardarLineasCuentaPagar(connection, idCuentaPagar, lineasFinal);
 
           if (esContado) {
@@ -9745,7 +10520,9 @@ async function startServer() {
         const nueva: any = {
           id: Math.max(0, ...localCuentasPagar.map(c => c.id), 0) + 1, idCompania, idProveedor: proveedor.id, numeroFacturaProveedor, claveComprobante,
           esServicio: !alimentaInventario, lineas: lineasFinal, fechaRegistro, fechaVencimiento, plazoDias, montoTotal,
-          saldoPendiente: esContado ? 0 : montoTotal, estado: esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn
+          saldoPendiente: esContado ? 0 : montoTotal, estado: esContado ? "PAGADA" : "PENDIENTE", ivaAcreditable, notas, creadaEn,
+          esBienCapital: clasificacionBien.esBienCapital, idCategoriaActivo: clasificacionBien.idCategoriaActivo, fechaInicioUso: clasificacionBien.fechaInicioUso,
+          condicionImpuesto
         };
         localCuentasPagar.push(nueva);
         if (esContado) {
@@ -10540,6 +11317,20 @@ async function startServer() {
         filtro = " AND estado = ?";
         params.push(estado);
       }
+      // Rango por fecha de emisión del comprobante (fechaEmision guarda el texto ISO del XML) y búsqueda de texto.
+      for (const [nombre, operador] of [["desde", ">="], ["hasta", "<="]] as const) {
+        const valor = req.query[nombre] == null ? "" : String(req.query[nombre]).trim();
+        if (!valor) continue;
+        if (!esFechaYmdReal(valor)) return res.status(400).json({ error: `La fecha «${nombre}» debe tener el formato AAAA-MM-DD y ser una fecha real.` });
+        filtro += ` AND LEFT(fechaEmision, 10) ${operador} ?`;
+        params.push(valor);
+      }
+      const busqueda = req.query.q == null ? "" : String(req.query.q).trim().slice(0, 100);
+      if (busqueda) {
+        const patron = `%${busqueda.replace(/[\\%_]/g, c => `\\${c}`)}%`;
+        filtro += " AND (emisorNombre LIKE ? OR emisorIdentificacion LIKE ? OR numeroConsecutivo LIKE ? OR clave LIKE ?)";
+        params.push(patron, patron, patron, patron);
+      }
       const [rows] = await pool.query(
         `SELECT id, tipoDocumento, clave, numeroConsecutivo, fechaEmision, emisorNombre, emisorIdentificacion, montoTotal,
                 moneda, tipoCambio, remitente, asunto, fechaCorreo, nombreArchivo, estado, idCuentaPagar, motivoDescarte, procesadoEn
@@ -10548,6 +11339,95 @@ async function startServer() {
         params
       );
       res.json((rows as any[]).map(r => ({ ...r, montoTotal: Number(r.montoTotal), tipoCambio: Number(r.tipoCambio) })));
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // Cuántos comprobantes esperan decisión (para el aviso del menú). Va ANTES de las rutas con :id.
+  app.get("/api/facturas-correo/resumen", requireAuth, async (req, res) => {
+    try {
+      if (!dbConnected || !pool) {
+        const sinBd: FacturaCorreoResumen = { pendientes: 0 };
+        return res.json(sinBd);
+      }
+      const [rows] = await pool.query("SELECT COUNT(*) AS pendientes FROM facturas_proveedor_correo WHERE idCompania = ? AND estado = 'PENDIENTE'", [sessionOf(req).idCompania]);
+      const resumen: FacturaCorreoResumen = { pendientes: Number((rows as any[])[0]?.pendientes) || 0 };
+      res.json(resumen);
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // Completa con datos de la empresa de la sesión lo que el parser no puede saber: si el comprobante
+  // está a nombre de la empresa y si el emisor ya es un proveedor registrado.
+  async function completarDetalleComprobante(detalle: DetalleComprobante, idCompania: number): Promise<DetalleComprobante> {
+    const empresa = await fetchCompanyById(idCompania);
+    const cedulaEmpresa = empresa ? limpiarIdentificacion(empresa.identificacion) : "";
+    const receptorId = detalle.receptor?.identificacion || null;
+    detalle.receptorEsLaEmpresa = receptorId ? mismaIdentificacion(receptorId, cedulaEmpresa) : null;
+    const emisorId = detalle.emisor.identificacion;
+    let proveedores: Array<{ id: number; nombre: string; identificacion: string }> = [];
+    if (emisorId) {
+      if (dbConnected && pool) {
+        const [rows] = await pool.query("SELECT id, nombre, identificacion FROM proveedores WHERE idCompania = ?", [idCompania]);
+        proveedores = rows as any[];
+      } else {
+        proveedores = localProveedores.filter(p => p.idCompania === idCompania);
+      }
+    }
+    const proveedor = emisorId ? proveedores.find(p => String(p.identificacion || "").replace(/[^0-9]/g, "") === emisorId) : undefined;
+    detalle.proveedorExistente = proveedor ? { id: proveedor.id, nombre: proveedor.nombre } : null;
+    return detalle;
+  }
+
+  // Detalle completo de un comprobante de la bandeja (se lee del XML guardado) más los datos de su correo.
+  app.get("/api/facturas-correo/:id/detalle", requireAuth, async (req, res) => {
+    try {
+      if (!dbConnected || !pool) return sinBdCorreo(res);
+      const idCompania = sessionOf(req).idCompania;
+      const id = parseInt(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: "El comprobante no existe en la bandeja." });
+      const [rows] = await pool.query(
+        "SELECT id, estado, remitente, asunto, fechaCorreo, idCuentaPagar, motivoDescarte, xml FROM facturas_proveedor_correo WHERE id = ? AND idCompania = ?",
+        [id, idCompania]
+      );
+      const fila = (rows as any[])[0];
+      if (!fila) return res.status(404).json({ error: "El comprobante no existe en la bandeja." });
+      let detalle: DetalleComprobante;
+      try {
+        detalle = parsearDetalleComprobante(String(fila.xml || ""));
+      } catch (err: any) {
+        return res.status(422).json({ error: mensajeErrorPublico(err) || "No se pudo leer el XML del comprobante." });
+      }
+      await completarDetalleComprobante(detalle, idCompania);
+      res.json({
+        ...detalle,
+        correo: {
+          id: fila.id, estado: fila.estado, remitente: fila.remitente, asunto: fila.asunto,
+          fechaCorreo: fila.fechaCorreo, idCuentaPagar: fila.idCuentaPagar, motivoDescarte: fila.motivoDescarte
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // Detalle de un XML cargado a mano (sin guardarlo): la misma vista que la de la bandeja.
+  app.post("/api/comprobantes-recibidos/detalle", requireAuth, async (req, res) => {
+    try {
+      const xmlTexto = String(req.body?.xmlTexto || "");
+      if (!xmlTexto.trim()) return res.status(400).json({ error: "No se recibió contenido de XML." });
+      if (Buffer.byteLength(xmlTexto, "utf8") > MAX_XML_BYTES) {
+        return res.status(413).json({ error: `El archivo XML es demasiado grande (máximo ${MAX_XML_BYTES / (1024 * 1024)} MB). Un comprobante electrónico pesa unos pocos KB.` });
+      }
+      let detalle: DetalleComprobante;
+      try {
+        detalle = parsearDetalleComprobante(xmlTexto);
+      } catch (err: any) {
+        return res.status(400).json({ error: mensajeErrorPublico(err) || "No se pudo leer el archivo XML." });
+      }
+      res.json(await completarDetalleComprobante(detalle, sessionOf(req).idCompania));
     } catch (err: any) {
       res.status(500).json({ error: mensajeErrorPublico(err) });
     }
@@ -10689,6 +11569,7 @@ async function startServer() {
 
   app.post("/api/facturas-correo/revisar-ahora", requireAuth, async (req, res) => {
     try {
+      if (!exigirAdministradorCxp(req, res, "revisar el buzón de correo de proveedores")) return;
       if (!dbConnected || !pool) return sinBdCorreo(res);
       const idCompania = sessionOf(req).idCompania;
       const row = await cargarImapConfig(idCompania);
@@ -10867,8 +11748,18 @@ async function startServer() {
         if (!patient || !cita) {
           return res.status(404).json({ error: "Paciente o cita no encontrados." });
         }
+        // Ambos ya están acotados a la empresa de la sesión; además la cita debe ser de ese paciente
+        // (si no, el correo de la cita de una persona llegaría a otra).
+        if (Number(cita.idPaciente) !== Number(patient.id)) {
+          return res.status(400).json({ error: "La cita no pertenece al paciente indicado." });
+        }
         const servicioCita = await nombreServicioDeCita(cita.idServicio, idCompania);
-        rendered = renderCitaEmail({ company, patient, cita, tipoNotif, servicio: servicioCita });
+        // Confirmación y modificación llevan un enlace de gestión nuevo (el anterior deja de servir); la
+        // cancelación no. Sin URL pública configurada (url_publica_app) el correo sale sin enlace.
+        const enlaceGestion = tipoNotif === "CANCELACION" ? null : await nuevoEnlaceGestionParaCorreo(cita.id, idCompania);
+        // "Antes / Ahora": la fecha previa sale del historial (última reprogramación que dejó la cita como está).
+        const fechaAnterior = tipoNotif === "MODIFICACION" ? await fechaAnteriorDeCita({ id: cita.id, idCompania, fechaHora: cita.fechaHora }) : null;
+        rendered = renderCitaEmail({ company, patient, cita, tipoNotif, servicio: servicioCita, fechaAnterior, enlaceGestion });
         // .ics para el calendario del paciente: REQUEST crea/actualiza y CANCEL elimina (mismo UID).
         // Si algo falla al generarlo, el correo sale igual sin adjunto.
         try {
@@ -11113,6 +12004,39 @@ async function startServer() {
 
   // --- Public Booking Routes (no auth) ---
 
+  // Parámetros de la reserva pública en parametros_sistema. Con BD son obligatorios (si falta uno, el error
+  // dice cuál configurar); sin BD no hay tabla de parámetros y rigen los mismos valores del seed de
+  // docs/sql/2026-12-11-reservas-correcciones.sql.
+  const PARAMETROS_RESERVA_SIN_BD = {
+    reserva_publica_citas_max: 10,
+    reserva_publica_citas_ventana_seg: 900,
+    reserva_publica_disponibilidad_max: 60,
+    reserva_publica_disponibilidad_ventana_seg: 60,
+    reserva_publica_gestion_max: 120,
+    reserva_publica_gestion_ventana_seg: 900,
+    reserva_publica_provincia_id_defecto: 1,
+    reserva_publica_canton_id_defecto: 101,
+    reserva_publica_distrito_id_defecto: 10101,
+  } as const;
+  async function parametroReservaEntero(clave: keyof typeof PARAMETROS_RESERVA_SIN_BD): Promise<number> {
+    return dbConnected && pool ? parametroEntero(clave) : PARAMETROS_RESERVA_SIN_BD[clave];
+  }
+  async function situacionViviendaPublicaDefecto(): Promise<string> {
+    return dbConnected && pool ? parametroRequerido("reserva_publica_situacion_vivienda_defecto") : "SOLO";
+  }
+
+  /** true si la IP superó el límite (parametros_sistema) de ese endpoint público; el llamador responde 429. */
+  async function reservaPublicaLimitada(req: express.Request, contadores: ContadoresPorIp, tipo: "citas" | "disponibilidad" | "gestion"): Promise<boolean> {
+    const max = await parametroReservaEntero(`reserva_publica_${tipo}_max`);
+    const ventanaSeg = await parametroReservaEntero(`reserva_publica_${tipo}_ventana_seg`);
+    return excedeLimitePorIp(contadores, req.ip || req.socket.remoteAddress || "desconocida", max, ventanaSeg * 1000);
+  }
+  const ERROR_DEMASIADAS_SOLICITUDES = "Demasiadas solicitudes. Intente de nuevo en unos minutos.";
+
+  /** Un servicio se puede reservar en línea si es del tipo SERVICIO (no ARTICULO) y tiene una duración válida. */
+  const servicioReservable = (s: Servicio | undefined | null): s is Servicio =>
+    !!s && (s.tipo ?? "SERVICIO") === "SERVICIO" && Number.isInteger(Number(s.duracionMinutos)) && Number(s.duracionMinutos) > 0;
+
   // Reserva automática por tipo de visita (tinyint en MySQL, boolean en memoria). Sin dato = activa.
   const reservaAutoActiva = (company: Company | undefined, tipoVisita: "CONSULTORIO" | "DOMICILIO"): boolean => {
     if (!company) return true;
@@ -11191,7 +12115,7 @@ async function startServer() {
   app.get("/api/public/clinicas/:id/profesionales", async (req, res) => {
     try {
       const idCompania = parseInt(req.params.id);
-      if (esCompaniaPlataforma(idCompania)) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
+      if (!(await clinicaPublicaActiva(idCompania))) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
       let users: any[];
       if (dbConnected && pool) {
         const [rows] = await pool.query("SELECT * FROM usuarios WHERE idCompania = ? AND activo = 1 AND rol <> 'Contador'", [idCompania]);
@@ -11214,17 +12138,18 @@ async function startServer() {
   app.get("/api/public/clinicas/:id/servicios", async (req, res) => {
     try {
       const idCompania = parseInt(req.params.id);
-      if (esCompaniaPlataforma(idCompania)) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
+      const compania = await clinicaPublicaActiva(idCompania);
+      if (!compania) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
       let servicios: Servicio[];
       if (dbConnected && pool) {
-        const [rows] = await pool.query("SELECT * FROM servicios WHERE idCompania = ? AND activo = 1", [idCompania]);
+        // Solo servicios (no artículos de inventario) activos y con duración válida.
+        const [rows] = await pool.query("SELECT * FROM servicios WHERE idCompania = ? AND activo = 1 AND tipo = 'SERVICIO' AND duracionMinutos > 0", [idCompania]);
         servicios = (rows as any[]).map(row => normalizeRow(row, 'id_servicio'));
       } else {
-        servicios = localServicios.filter(s => s.idCompania === idCompania && s.activo);
+        servicios = localServicios.filter(s => s.idCompania === idCompania && s.activo && servicioReservable(s));
       }
       // El IVA de la empresa no se expone: solo el precio final calculado por servicio.
-      const compania = await fetchCompanyById(idCompania);
-      const ivaDefecto = compania ? compania.ivaPorDefecto : 0;
+      const ivaDefecto = compania.ivaPorDefecto;
       res.json(servicios.map(s => ({
         id: s.id,
         nombre: s.nombre,
@@ -11248,17 +12173,19 @@ async function startServer() {
         return res.status(429).json({ error: "Demasiadas consultas. Intente de nuevo en unos minutos." });
       }
       const idCompania = parseInt(req.params.id);
-      if (esCompaniaPlataforma(idCompania)) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
+      if (!(await clinicaPublicaActiva(idCompania))) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
       // Se compara normalizado (sin guiones ni espacios, mayúsculas) en ambos lados.
       const identificacion = normalizarIdentificacion(req.params.identificacion);
       // Vacía tras normalizar («-», espacios): no se consulta, para no revelar a un paciente sin cédula.
       if (!identificacion) return res.status(404).json({ error: "Paciente no encontrado." });
       let patient: Patient | undefined;
       if (dbConnected && pool) {
-        const [rows] = await pool.query(`SELECT * FROM pacientes WHERE idCompania = ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY activo DESC, id_paciente LIMIT 1`, [idCompania, identificacion]);
+        // Solo pacientes activos: uno inactivo no se revela ni se reutiliza desde la página pública.
+        const [rows] = await pool.query(`SELECT * FROM pacientes WHERE idCompania = ? AND activo = 1 AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY id_paciente LIMIT 1`, [idCompania, identificacion]);
         patient = (rows as any[]).map(row => normalizeRow(row, 'id_paciente'))[0];
       } else {
         patient = localPatientPorIdentificacion(idCompania, identificacion);
+        if (patient && patient.activo === false) patient = undefined;
       }
       if (!patient) return res.status(404).json({ error: "Paciente no encontrado." });
       res.json({ existe: true, nombre: (patient.nombreCompleto || "").trim().split(/\s+/)[0] || "" });
@@ -11269,49 +12196,42 @@ async function startServer() {
 
   app.get("/api/public/disponibilidad", async (req, res) => {
     try {
+      // Límite por IP (máximo y ventana en parametros_sistema).
+      if (await reservaPublicaLimitada(req, disponibilidadPublicaPorIp, "disponibilidad")) {
+        return res.status(429).json({ error: ERROR_DEMASIADAS_SOLICITUDES });
+      }
       const idUsuario = parseInt(req.query.idUsuario as string);
-      const fecha = req.query.fecha as string;
+      const fechaConsulta: unknown = req.query.fecha;
+      if (!esFechaValida(fechaConsulta)) return res.status(400).json({ error: "La fecha no es válida. Use el formato AAAA-MM-DD." });
+      const fecha: string = fechaConsulta;
       const tipoVisita = (req.query.tipoVisita as string) === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO";
+      if (!idUsuario) return res.status(404).json({ error: "Profesional no encontrado." });
 
       let user: any;
-      let company: Company | undefined;
-      let citasDelDia: any[];
-      let bloqueosDelDia: CalendarBlock[];
 
       if (dbConnected && pool) {
         const [userRows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ?", [idUsuario]);
         user = (userRows as any[]).map(row => normalizeRow(row, 'id_usuario'))[0];
-        // Los usuarios de la empresa de plataforma no atienden citas.
-        if (!user || esCompaniaPlataforma(user.idCompania)) return res.status(404).json({ error: "Profesional no encontrado." });
-
-        const [companyRows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [user.idCompania]);
-        company = (companyRows as any[]).map(row => normalizeRow(row, 'id_compania'))[0];
-        if (company) {
-          company.horarioAtencion = await fetchHorarioAtencionCompania(company.id);
-          company.horarioDomicilio = await fetchHorarioDomicilioCompania(company.id);
-        }
-
-        const [citaRows] = await pool.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [idUsuario, `${fecha}%`]);
-        citasDelDia = citaRows as any[];
-
-        const [blockRows] = await pool.query("SELECT * FROM calendar_blocks WHERE idUsuarioNutricionista = ?", [idUsuario]);
-        bloqueosDelDia = blockRows as any[];
       } else {
         user = localUsers.find(u => u.id === idUsuario);
-        if (!user || esCompaniaPlataforma(user.idCompania)) return res.status(404).json({ error: "Profesional no encontrado." });
-        company = localCompanies.find(c => c.id === user.idCompania);
-        citasDelDia = localCitas.filter(c => c.idUsuarioNutricionista === idUsuario && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
-        bloqueosDelDia = localCalendarBlocks.filter(b => b.idUsuarioNutricionista === idUsuario);
       }
+      // Los usuarios de la empresa de plataforma, los inactivos y los Contadores no atienden citas.
+      if (!user || esCompaniaPlataforma(user.idCompania) || !user.activo || user.rol === "Contador") {
+        return res.status(404).json({ error: "Profesional no encontrado." });
+      }
+      // La clínica debe estar ACTIVA (carga también sus horarios).
+      const company = await clinicaPublicaActiva(user.idCompania);
+      if (!company) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
 
       const errorReservas = errorReservaEnLinea(company, tipoVisita);
       if (errorReservas) return res.status(403).json({ error: errorReservas });
       if (!reservaAutoActiva(company, tipoVisita)) return res.status(403).json({ error: ERROR_SOLO_WHATSAPP });
 
+      const configReserva = configReservaDe(company);
       const tramos = tramosDelDia(company, fecha, tipoVisita);
       if (tramos.length === 0) return res.json([]);
 
-      let duracionMin = DURACION_POR_TIPO_VISITA[tipoVisita];
+      let duracionMin = duracionPorTipoVisita(configReserva, tipoVisita);
       let especialidadDelServicio: string | null = null;
       if (req.query.idServicio) {
         const idServicio = parseInt(req.query.idServicio as string);
@@ -11322,11 +12242,11 @@ async function startServer() {
         } else {
           servicio = localServicios.find(s => s.id === idServicio && s.idCompania === user.idCompania && s.activo);
         }
-        if (servicio) {
-          if (!servicioCompatible(servicio.modalidad, tipoVisita)) return res.status(400).json({ error: ERROR_SERVICIO_INCOMPATIBLE });
-          duracionMin = servicio.duracionMinutos;
-          especialidadDelServicio = normalizarEspecialidad(servicio.especialidad);
-        }
+        // Igual que en POST /api/public/citas: el servicio debe existir, estar activo y ser un SERVICIO.
+        if (!servicioReservable(servicio)) return res.status(400).json({ error: "Servicio no encontrado o inactivo." });
+        if (!servicioCompatible(servicio.modalidad, tipoVisita)) return res.status(400).json({ error: ERROR_SERVICIO_INCOMPATIBLE });
+        duracionMin = Number(servicio.duracionMinutos);
+        especialidadDelServicio = normalizarEspecialidad(servicio.especialidad);
       }
       // Clínicas con varias especialidades: el profesional y el servicio deben corresponder a la elegida.
       const validacionEspecialidad = validarEspecialidadCita({
@@ -11336,51 +12256,88 @@ async function startServer() {
         especialidadServicio: especialidadDelServicio
       });
       if ("error" in validacionEspecialidad) return res.status(400).json({ error: validacionEspecialidad.error });
-      const candidatos = generarSlotsCandidatos(tramos);
-      const libres = candidatos.filter(hora => slotLibre({
-        candidatoInicioMin: minutosDesdeMedianoche(hora),
-        duracionMin,
-        citasDelDia,
-        bloqueosDelDia,
-        fecha,
-        horaCandidato: hora,
-        tramos
-      }));
 
-      res.json(libres);
+      res.json(await horariosDisponiblesProfesional({ company, user, fecha, tipoVisita, duracionMin, configReserva }));
     } catch (err: any) {
       res.status(500).json({ error: mensajeErrorPublico(err) });
     }
   });
 
+  /**
+   * Horarios de inicio libres de un profesional en un día para una cita de `duracionMin` minutos: dentro del horario
+   * de la clínica, de la ventana de reserva (anticipación mínima y máximo de días), sin bloqueos ni otras citas.
+   * `excluirIdCita` omite la ocupación de una cita (la propia, al reprogramarla). Compartido por la disponibilidad
+   * pública de reserva y la de gestión de la cita.
+   */
+  async function horariosDisponiblesProfesional(p: {
+    company: Company;
+    user: any;
+    fecha: string;
+    tipoVisita: "CONSULTORIO" | "DOMICILIO";
+    duracionMin: number;
+    configReserva: ConfigReserva;
+    excluirIdCita?: number | null;
+  }): Promise<string[]> {
+    const { company, user, fecha, tipoVisita, duracionMin, configReserva, excluirIdCita } = p;
+    const tramos = tramosDelDia(company, fecha, tipoVisita);
+    if (tramos.length === 0) return [];
+
+    let citasDelDia: any[];
+    let bloqueosDelDia: CalendarBlock[];
+    if (dbConnected && pool) {
+      const [citaRows] = await pool.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND idCompania = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [user.id, user.idCompania, `${fecha}%`]);
+      citasDelDia = citaRows as any[];
+      const [blockRows] = await pool.query("SELECT * FROM calendar_blocks WHERE idUsuarioNutricionista = ? AND idCompania = ?", [user.id, user.idCompania]);
+      bloqueosDelDia = blockRows as any[];
+    } else {
+      citasDelDia = localCitas.filter(c => c.idUsuarioNutricionista === user.id && c.fechaHora.startsWith(fecha) && c.estadoCita !== "CANCELADA");
+      bloqueosDelDia = localCalendarBlocks.filter(b => b.idUsuarioNutricionista === user.id);
+    }
+    if (excluirIdCita != null) citasDelDia = citasDelDia.filter(c => c.id !== excluirIdCita);
+
+    const candidatos = generarSlotsCandidatos(tramos, configReserva.pasoMinutos);
+    // Solo horarios dentro de la ventana de reserva (no pasados, con la anticipación mínima y hasta el máximo de días).
+    return candidatos.filter(hora => errorVentanaReserva(`${fecha}T${hora}`, configReserva) === null && slotLibre({
+      candidatoInicioMin: minutosDesdeMedianoche(hora),
+      duracionMin,
+      citasDelDia,
+      bloqueosDelDia,
+      fecha,
+      horaCandidato: hora,
+      tramos
+    }));
+  }
+
   app.post("/api/public/citas", async (req, res) => {
     try {
-      const body = req.body;
+      // Límite por IP (máximo y ventana en parametros_sistema): es un endpoint anónimo que crea citas y pacientes.
+      if (await reservaPublicaLimitada(req, reservasPublicasPorIp, "citas")) {
+        return res.status(429).json({ error: ERROR_DEMASIADAS_SOLICITUDES });
+      }
+      const body = req.body ?? {};
       const idCompania = parseInt(body.idCompania);
-      if (esCompaniaPlataforma(idCompania)) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
+      // La clínica debe existir, estar ACTIVA y no ser la empresa de plataforma (404 genérico si no).
+      const company = await clinicaPublicaActiva(idCompania);
+      if (!company) return res.status(404).json({ error: ERROR_CLINICA_NO_ENCONTRADA });
+      const configReserva = configReservaDe(company);
       const idUsuarioNutricionista = parseInt(body.idUsuarioNutricionista);
       const tipoVisita: "CONSULTORIO" | "DOMICILIO" = body.tipoVisita === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO";
       if (!esFechaHoraValida(body.fechaHora)) return res.status(400).json({ error: "Fecha y hora de la cita inválidas." });
       const fechaHora = body.fechaHora as string;
       if (fechaHoraEsPasada(fechaHora)) return res.status(400).json({ error: "No se puede agendar una cita en una fecha y hora pasada." });
+      // Anticipación mínima y máximo de días de adelanto de la clínica (las mismas reglas que la disponibilidad).
+      const errorVentana = errorVentanaReserva(fechaHora, configReserva);
+      if (errorVentana) return res.status(400).json({ error: errorVentana });
       if (!body.paciente || typeof body.paciente !== "object") return res.status(400).json({ error: "Faltan los datos del paciente." });
       const fecha = fechaHora.split("T")[0];
       const hora = fechaHora.split("T")[1];
 
       let user: any;
-      let company: Company | undefined;
       if (dbConnected && pool) {
         const [userRows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ?", [idUsuarioNutricionista]);
         user = (userRows as any[]).map(row => normalizeRow(row, 'id_usuario'))[0];
-        const [companyRows] = await pool.query("SELECT * FROM companias WHERE id_compania = ?", [idCompania]);
-        company = (companyRows as any[]).map(row => normalizeRow(row, 'id_compania'))[0];
-        if (company) {
-          company.horarioAtencion = await fetchHorarioAtencionCompania(company.id);
-          company.horarioDomicilio = await fetchHorarioDomicilioCompania(company.id);
-        }
       } else {
         user = localUsers.find(u => u.id === idUsuarioNutricionista);
-        company = localCompanies.find(c => c.id === idCompania);
       }
       if (!user) return res.status(404).json({ error: "Profesional no encontrado." });
       // El profesional debe pertenecer a la empresa indicada y estar activo.
@@ -11393,9 +12350,9 @@ async function startServer() {
       if (!reservaAutoActiva(company, tipoVisita)) return res.status(403).json({ error: ERROR_SOLO_WHATSAPP });
 
       // La duración viene del servicio elegido (si el negocio tiene catálogo
-      // configurado); si no se eligió servicio, cae al valor fijo por tipo de
-      // visita de siempre.
-      let duracionMinutos = DURACION_POR_TIPO_VISITA[tipoVisita];
+      // configurado); si no se eligió servicio, cae a la duración por tipo de
+      // visita configurada por la clínica.
+      let duracionMinutos = duracionPorTipoVisita(configReserva, tipoVisita);
       let idServicio: number | null = null;
       let especialidadDelServicio: string | null = null;
       if (body.idServicio) {
@@ -11407,13 +12364,14 @@ async function startServer() {
         } else {
           servicio = localServicios.find(s => s.id === idServicio && s.idCompania === idCompania && s.activo);
         }
-        if (!servicio) {
+        // Debe existir, estar activo y ser un SERVICIO (no un artículo) con duración válida.
+        if (!servicioReservable(servicio)) {
           return res.status(400).json({ error: "Servicio no encontrado o inactivo." });
         }
         if (!servicioCompatible(servicio.modalidad, tipoVisita)) {
           return res.status(400).json({ error: ERROR_SERVICIO_INCOMPATIBLE });
         }
-        duracionMinutos = servicio.duracionMinutos;
+        duracionMinutos = Number(servicio.duracionMinutos);
         especialidadDelServicio = normalizarEspecialidad(servicio.especialidad);
       }
 
@@ -11437,49 +12395,82 @@ async function startServer() {
         const validacionDomicilio = validarDatosDomicilio(body, { exigirDetalles: true });
         if ("error" in validacionDomicilio) return res.status(400).json({ error: validacionDomicilio.error });
         datosDomicilio = validacionDomicilio.datos;
-        const pacienteLat = datosDomicilio.pacienteLat;
-        const pacienteLng = datosDomicilio.pacienteLng;
 
-        // El traslado se calcula desde la cita inmediatamente anterior de ese
-        // mismo día: si esa cita fue a domicilio, el especialista viaja desde
-        // la ubicación de ese cliente anterior (no desde su base); solo si no
-        // hay cita previa a domicilio se usa la ubicación del especialista.
-        const origenTraslado = await origenTrasladoCita({ profesional: user, idProfesional: idUsuarioNutricionista, fechaHora });
-        if (!origenTraslado) {
-          return res.status(400).json({ error: "Este profesional no tiene ubicación configurada para visitas a domicilio." });
-        }
-        const { origenLat, origenLng } = origenTraslado;
-
-        try {
-          // mysql2 devuelve columnas DECIMAL como strings, no numbers — forzar
-          // parseFloat aquí (mismo patrón ya usado en este archivo para
-          // ivaPorDefecto) para no interpolar un string sin validar en la URL.
-          tiempoTrasladoMinutos = await calcularTiempoTrasladoMinutos({
-            origenLat,
-            origenLng,
-            destinoLat: pacienteLat,
-            destinoLng: pacienteLng
-          });
-        } catch (err: any) {
-          if (err instanceof TrasladoNoCalculableError) {
-            return res.status(400).json({ error: mensajeErrorPublico(err) });
-          }
-          if (err instanceof TrasladoServicioNoDisponibleError) {
-            console.error("[reserva pública] Servicio de traslado no disponible:", err.message);
-            return res.status(503).json({ error: MENSAJE_TRASLADO_NO_DISPONIBLE });
-          }
-          throw err;
-        }
-        if (tiempoTrasladoMinutos > user.maxTiempoTrasladoMinutos) {
-          return res.status(400).json({
-            error: `El tiempo de traslado estimado (${tiempoTrasladoMinutos} min) supera el máximo que este profesional acepta (${user.maxTiempoTrasladoMinutos} min).`
-          });
-        }
+        // El traslado se calcula desde la cita inmediatamente anterior de ese mismo día: si esa cita fue a
+        // domicilio, el especialista viaja desde la ubicación de ese cliente anterior (no desde su base); solo si no
+        // hay cita previa a domicilio se usa la ubicación del especialista. La misma función la usa la
+        // reprogramación desde el enlace de gestión.
+        const traslado = await calcularTrasladoDomicilioPublico({
+          profesional: user, idProfesional: idUsuarioNutricionista, fechaHora,
+          pacienteLat: datosDomicilio.pacienteLat, pacienteLng: datosDomicilio.pacienteLng
+        });
+        if (traslado.error) return res.status(traslado.error.status).json({ error: traslado.error.mensaje });
+        tiempoTrasladoMinutos = traslado.tiempoTrasladoMinutos;
       }
 
       const pac = body.paciente;
       let paciente: Patient | undefined;
       let nuevaCita: any;
+      // Token (en claro) del enlace de gestión de la cita; null si la migración de autogestión no está aplicada.
+      let tokenGestion: string | null = null;
+      let esPacienteExistente = false;
+      // Ubicación y vivienda que se asignan a un paciente nuevo de la reserva pública (parametros_sistema).
+      const ubicacionDefecto = {
+        provinciaId: await parametroReservaEntero("reserva_publica_provincia_id_defecto"),
+        cantonId: await parametroReservaEntero("reserva_publica_canton_id_defecto"),
+        distritoId: await parametroReservaEntero("reserva_publica_distrito_id_defecto"),
+        situacionVivienda: await situacionViviendaPublicaDefecto()
+      };
+      const ERROR_PACIENTE_INACTIVO = "No fue posible registrar la reserva con esos datos. Comuníquese con la clínica.";
+      const ERROR_PACIENTE_CON_CITA = "El paciente ya tiene una cita agendada en ese horario. Elija otro horario.";
+
+      // Datos del paciente nuevo (valida formato de correo, teléfono y fecha de nacimiento: 400 si no son válidos).
+      const armarPacienteNuevo = (): any => {
+        validarDatosPacienteNuevo(pac);
+        const fechaNacimiento = pac.fechaNacimiento.trim();
+        const nacimiento = new Date(fechaNacimiento);
+        const hoy = new Date();
+        let edad = hoy.getFullYear() - nacimiento.getFullYear();
+        const m = hoy.getMonth() - nacimiento.getMonth();
+        if (m < 0 || (m === 0 && hoy.getDate() < nacimiento.getDate())) edad--;
+        return {
+          idCompania,
+          nombreCompleto: pac.nombreCompleto.trim(),
+          fechaNacimiento,
+          edad: isNaN(edad) ? 0 : edad,
+          ocupacion: "",
+          correoElectronico: pac.correoElectronico.trim(),
+          situacionVivienda: ubicacionDefecto.situacionVivienda,
+          tipoIdentificacion: pac.tipoIdentificacion,
+          // Tipo 01-04 con cédula válida: solo dígitos; si no, tal cual (la reserva nunca se rechaza por formato).
+          identificacion: identificacionParaGuardar(pac.tipoIdentificacion, pac.identificacion),
+          telefono: pac.telefono.trim(),
+          provinciaId: ubicacionDefecto.provinciaId,
+          cantonId: ubicacionDefecto.cantonId,
+          distritoId: ubicacionDefecto.distritoId,
+          otrasSenas: tipoVisita === "DOMICILIO" ? (body.direccionDomicilio || "") : "",
+          diabetes: false,
+          hipertension: false,
+          gastritis: false,
+          estrenimiento: false,
+          alergiasAlimentarias: "",
+          fracturas: "",
+          esguinces: "",
+          cirugiasOrtopedicas: "",
+          actividadFisica: ""
+        };
+      };
+
+      // Paciente que ya existe: la reserva anónima no cambia su contacto, así que el correo y el teléfono
+      // indicados en el formulario quedan en las notas de la cita para que la clínica los verifique.
+      const notasContactoReserva = (): string => {
+        const limpiar = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
+        const partes = [
+          limpiar(pac.correoElectronico, 254) && `correo ${limpiar(pac.correoElectronico, 254)}`,
+          limpiar(pac.telefono, 30) && `teléfono ${limpiar(pac.telefono, 30)}`
+        ].filter(Boolean);
+        return partes.length > 0 ? `Contacto indicado en la reserva: ${partes.join(", ")}.` : "";
+      };
 
       if (dbConnected && pool) {
         // Todo el bloque de re-verificación + inserción va en una sola transacción: sin esto,
@@ -11520,44 +12511,18 @@ async function startServer() {
           }
 
           // Buscar o crear paciente por cédula
-          const [existing] = await connection.query(`SELECT * FROM pacientes WHERE idCompania = ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY activo DESC, id_paciente LIMIT 1`, [idCompania, identificacionPublicaNormalizada(pac)]);
+          // Solo se reutiliza un paciente ACTIVO. Si la cédula pertenece a uno inactivo no se elige ni se
+          // crea otro igual (duplicaría la cédula): se rechaza. El FOR UPDATE serializa dos reservas
+          // simultáneas del mismo paciente con profesionales distintos (se valida su solape más abajo).
+          const [existing] = await connection.query(`SELECT * FROM pacientes WHERE idCompania = ? AND ${SQL_IDENTIFICACION_NORMALIZADA} = ? ORDER BY activo DESC, id_paciente LIMIT 1 FOR UPDATE`, [idCompania, identificacionPublicaNormalizada(pac)]);
           paciente = (existing as any[]).map(row => normalizeRow(row, 'id_paciente'))[0];
+          if (paciente && Number((paciente as any).activo) === 0) {
+            await connection.rollback();
+            return res.status(409).json({ error: ERROR_PACIENTE_INACTIVO });
+          }
 
           if (!paciente) {
-            validarDatosPacienteNuevo(pac);
-            const nuevoPaciente: any = {
-              idCompania,
-              nombreCompleto: pac.nombreCompleto,
-              fechaNacimiento: pac.fechaNacimiento,
-              edad: (() => {
-                const nacimiento = new Date(pac.fechaNacimiento);
-                const hoy = new Date();
-                let edad = hoy.getFullYear() - nacimiento.getFullYear();
-                const m = hoy.getMonth() - nacimiento.getMonth();
-                if (m < 0 || (m === 0 && hoy.getDate() < nacimiento.getDate())) edad--;
-                return isNaN(edad) ? 0 : edad;
-              })(),
-              ocupacion: "",
-              correoElectronico: pac.correoElectronico,
-              situacionVivienda: "SOLO",
-              tipoIdentificacion: pac.tipoIdentificacion,
-              // Tipo 01-04 con cédula válida: solo dígitos; si no, tal cual (la reserva nunca se rechaza por formato).
-              identificacion: identificacionParaGuardar(pac.tipoIdentificacion, pac.identificacion),
-              telefono: pac.telefono,
-              provinciaId: 1,
-              cantonId: 101,
-              distritoId: 10101,
-              otrasSenas: tipoVisita === "DOMICILIO" ? (body.direccionDomicilio || "") : "",
-              diabetes: false,
-              hipertension: false,
-              gastritis: false,
-              estrenimiento: false,
-              alergiasAlimentarias: "",
-              fracturas: "",
-              esguinces: "",
-              cirugiasOrtopedicas: "",
-              actividadFisica: ""
-            };
+            const nuevoPaciente: any = armarPacienteNuevo();
 
             const [result] = await connection.query(
               "INSERT INTO pacientes (idCompania, nombreCompleto, fechaNacimiento, edad, ocupacion, correoElectronico, situacionVivienda, tipoIdentificacion, identificacion, telefono, provinciaId, cantonId, distritoId, otrasSenas, diabetes, hipertension, gastritis, estrenimiento, alergiasAlimentarias, fracturas, esguinces, cirugiasOrtopedicas, actividadFisica) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -11568,10 +12533,12 @@ async function startServer() {
             nuevoPaciente.id = (result as any).insertId;
             paciente = nuevoPaciente;
           } else {
-            // Paciente existente (endpoint SIN autenticación): NO se sobrescriben sus datos de
-            // contacto — si no, cualquiera con una cédula podría cambiar el correo y recibir sus
-            // notificaciones. Solo se completan campos que estén vacíos. Las notificaciones de
-            // la cita van siempre al correo REGISTRADO.
+            // Paciente existente (endpoint SIN autenticación): NO se modifican su correo ni su teléfono
+            // (si no, cualquiera con una cédula podría cambiarlos y recibir sus notificaciones) y solo se
+            // completan datos de identificación que estén vacíos (camposVaciosDelPaciente). Las
+            // notificaciones de la cita van siempre al correo REGISTRADO; el contacto indicado en el
+            // formulario queda en las notas de la cita.
+            esPacienteExistente = true;
             const vacios = camposVaciosDelPaciente(paciente, pac);
             const columnas = Object.keys(vacios);
             if (columnas.length > 0) {
@@ -11580,6 +12547,12 @@ async function startServer() {
                 [...columnas.map(c => vacios[c]), paciente.id, idCompania]
               );
               paciente = { ...paciente, ...vacios };
+            }
+            // El paciente no puede tener otra cita activa que se solape en el tiempo, con ningún profesional.
+            const [citasPacienteRows] = await connection.query("SELECT * FROM citas WHERE idPaciente = ? AND idCompania = ? AND fechaHora LIKE ? AND estadoCita IN ('PROGRAMADA', 'CONFIRMADA')", [paciente.id, idCompania, `${fecha}%`]);
+            if (haySolapeCitaPaciente({ candidatoInicioMin: minutosDesdeMedianoche(hora), duracionMin: duracionMinutos, fecha, citasDelPaciente: citasPacienteRows as any[] })) {
+              await connection.rollback();
+              return res.status(409).json({ error: ERROR_PACIENTE_CON_CITA });
             }
           }
 
@@ -11591,8 +12564,8 @@ async function startServer() {
             idServicio,
             fechaHora,
             duracionMinutos,
-            estadoCita: company?.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
-            notas: "",
+            estadoCita: company.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
+            notas: esPacienteExistente ? notasContactoReserva() : "",
             tipoVisita,
             direccionDomicilio: datosDomicilio?.direccionDomicilio ?? null,
             pacienteLat: datosDomicilio?.pacienteLat ?? null,
@@ -11608,6 +12581,11 @@ async function startServer() {
             [nuevaCita.idCompania, nuevaCita.idPaciente, nuevaCita.idUsuarioNutricionista, nuevaCita.idConsulta, nuevaCita.idServicio, nuevaCita.fechaHora, nuevaCita.duracionMinutos, nuevaCita.estadoCita, nuevaCita.notas, nuevaCita.tipoVisita, nuevaCita.direccionDomicilio, nuevaCita.pacienteLat, nuevaCita.pacienteLng, nuevaCita.tiempoTrasladoMinutos, nuevaCita.domicilioDetalles, nuevaCita.origen, ...(citaPublicaConEspecialidad ? [nuevaCita.especialidad] : [])]
           );
           nuevaCita.id = (result as any).insertId;
+          await registrarCambioCita({
+            conn: connection, idCompania, idCita: nuevaCita.id, anterior: null,
+            nuevo: { estadoCita: nuevaCita.estadoCita, fechaHora, idUsuarioNutricionista }, origen: "PACIENTE"
+          });
+          tokenGestion = await rotarTokenGestion(nuevaCita.id, idCompania, connection);
 
           await connection.commit();
         } catch (err) {
@@ -11637,51 +12615,27 @@ async function startServer() {
         }
 
         paciente = localPatientPorIdentificacion(idCompania, identificacionPublicaNormalizada(pac));
+        if (paciente && paciente.activo === false) {
+          return res.status(409).json({ error: ERROR_PACIENTE_INACTIVO });
+        }
 
         if (!paciente) {
-          validarDatosPacienteNuevo(pac);
-          const nuevoPaciente: any = {
-            idCompania,
-            nombreCompleto: pac.nombreCompleto,
-            fechaNacimiento: pac.fechaNacimiento,
-            edad: (() => {
-              const nacimiento = new Date(pac.fechaNacimiento);
-              const hoy = new Date();
-              let edad = hoy.getFullYear() - nacimiento.getFullYear();
-              const m = hoy.getMonth() - nacimiento.getMonth();
-              if (m < 0 || (m === 0 && hoy.getDate() < nacimiento.getDate())) edad--;
-              return isNaN(edad) ? 0 : edad;
-            })(),
-            ocupacion: "",
-            correoElectronico: pac.correoElectronico,
-            situacionVivienda: "SOLO",
-            tipoIdentificacion: pac.tipoIdentificacion,
-            identificacion: identificacionParaGuardar(pac.tipoIdentificacion, pac.identificacion),
-            telefono: pac.telefono,
-            provinciaId: 1,
-            cantonId: 101,
-            distritoId: 10101,
-            otrasSenas: tipoVisita === "DOMICILIO" ? (body.direccionDomicilio || "") : "",
-            diabetes: false,
-            hipertension: false,
-            gastritis: false,
-            estrenimiento: false,
-            alergiasAlimentarias: "",
-            fracturas: "",
-            esguinces: "",
-            cirugiasOrtopedicas: "",
-            actividadFisica: ""
-          };
+          const nuevoPaciente: any = armarPacienteNuevo();
           nuevoPaciente.id = Math.max(0, ...localPatients.map(p => p.id)) + 1;
           localPatients.push(nuevoPaciente);
           paciente = nuevoPaciente;
         } else {
-          // Igual que en MySQL: no se sobrescriben datos de contacto, solo se completan los vacíos.
+          // Igual que en MySQL: no se modifican el correo ni el teléfono, solo se completan datos de identificación vacíos.
+          esPacienteExistente = true;
           const vacios = camposVaciosDelPaciente(paciente, pac);
           if (Object.keys(vacios).length > 0) {
             const idx = localPatients.findIndex(p => p.id === paciente!.id);
             if (idx !== -1) localPatients[idx] = { ...localPatients[idx], ...vacios };
             paciente = { ...paciente, ...vacios };
+          }
+          const citasDelPaciente = localCitas.filter(c => c.idPaciente === paciente!.id && c.idCompania === idCompania && c.fechaHora.startsWith(fecha));
+          if (haySolapeCitaPaciente({ candidatoInicioMin: minutosDesdeMedianoche(hora), duracionMin: duracionMinutos, fecha, citasDelPaciente: citasDelPaciente as any[] })) {
+            return res.status(409).json({ error: ERROR_PACIENTE_CON_CITA });
           }
         }
 
@@ -11693,8 +12647,8 @@ async function startServer() {
           idServicio,
           fechaHora,
           duracionMinutos,
-          estadoCita: company?.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
-          notas: "",
+          estadoCita: company.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA",
+          notas: esPacienteExistente ? notasContactoReserva() : "",
           tipoVisita,
           direccionDomicilio: datosDomicilio?.direccionDomicilio ?? null,
           pacienteLat: datosDomicilio?.pacienteLat ?? null,
@@ -11706,7 +12660,13 @@ async function startServer() {
         };
         nuevaCita.id = Math.max(0, ...localCitas.map(c => c.id)) + 1;
         localCitas.push(nuevaCita);
+        await registrarCambioCita({
+          conn: null, idCompania, idCita: nuevaCita.id, anterior: null,
+          nuevo: { estadoCita: nuevaCita.estadoCita, fechaHora, idUsuarioNutricionista }, origen: "PACIENTE"
+        });
+        tokenGestion = await rotarTokenGestion(nuevaCita.id, idCompania);
       }
+      const enlaceGestionCorreo = await enlaceGestionParaCorreo(tokenGestion);
 
       // Confirmación por correo al cliente y notificación al especialista.
       // Best-effort: un fallo de correo no debe impedir que la cita quede
@@ -11723,7 +12683,7 @@ async function startServer() {
 
         if (company && smtpConfig && smtpConfig.activo) {
           const servicioCita = await nombreServicioDeCita(idServicio, idCompania);
-          const correoCliente = renderCitaEmail({ company, patient: paciente!, cita: nuevaCita, tipoNotif: "CONFIRMACION", servicio: servicioCita, profesional: user.nombre });
+          const correoCliente = renderCitaEmail({ company, patient: paciente!, cita: nuevaCita, tipoNotif: "CONFIRMACION", servicio: servicioCita, profesional: user.nombre, enlaceGestion: enlaceGestionCorreo });
           const correoEspecialista = renderCitaEmailProfesional({ company, professional: user, patient: paciente!, cita: nuevaCita, servicio: servicioCita });
 
           const adjuntosCliente: AdjuntoEmail[] = [];
@@ -11737,12 +12697,17 @@ async function startServer() {
             console.error("No se pudo generar el .ics de la cita:", err);
           }
 
-          await sendMail(smtpConfig, { to: paciente!.correoElectronico, subject: correoCliente.subject, html: correoCliente.html, text: correoCliente.text, attachments: adjuntosCliente });
+          // La confirmación va SOLO al correo registrado del paciente (nunca al escrito en el formulario de un
+          // paciente existente); si no tiene correo registrado, no se le envía.
+          const correoPaciente = String(paciente!.correoElectronico ?? "").trim();
+          if (correoPaciente) {
+            await sendMail(smtpConfig, { to: correoPaciente, subject: correoCliente.subject, html: correoCliente.html, text: correoCliente.text, attachments: adjuntosCliente });
+          }
           await sendMail(smtpConfig, { to: user.correo, subject: correoEspecialista.subject, html: correoEspecialista.html, text: correoEspecialista.text });
 
           const enviadoEn = new Date().toISOString();
           const logsAEnviar = [
-            { destinatario: paciente!.correoElectronico, asunto: correoCliente.subject, cuerpo: correoCliente.text },
+            ...(correoPaciente ? [{ destinatario: correoPaciente, asunto: correoCliente.subject, cuerpo: correoCliente.text }] : []),
             { destinatario: user.correo, asunto: correoEspecialista.subject, cuerpo: correoEspecialista.text }
           ];
           for (const l of logsAEnviar) {
@@ -11769,7 +12734,505 @@ async function startServer() {
         console.error("Error enviando correos de confirmación de cita pública:", mailErr);
       }
 
-      res.json(nuevaCita);
+      // `enlaceGestion` es relativo a la app (el navegador lo completa con su propio origen): se muestra en la pantalla
+      // de confirmación y se agrega al mensaje de WhatsApp. Nunca se devuelve el hash guardado.
+      res.json({ ...citaParaApi(nuevaCita), ...(tokenGestion ? { enlaceGestion: enlaceGestionRelativo(tokenGestion) } : {}) });
+    } catch (err: any) {
+      if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  // --- Gestión de la cita por el paciente (enlace /agendar/gestion/<token>; sin sesión) ---
+  // El token del enlace es la credencial: se valida su formato antes de consultar, la cita se busca por su hash y
+  // cualquier fallo responde un 404 genérico. Solo se devuelven datos mínimos (nunca correo, teléfono, cédula ni notas).
+  // Con la autogestión sin migrar responden 503; sin BD funcionan sobre los arreglos en memoria.
+
+  const ERROR_ENLACE_GESTION_INVALIDO = "El enlace no es válido o ya venció. Comuníquese con la clínica.";
+
+  interface ContextoGestionCita {
+    cita: any;
+    company: Company;
+    paciente: Patient;
+    profesional: any;
+    servicio: Servicio | null;
+    config: ConfigReserva;
+    evaluacion: EvaluacionAutogestion;
+    /** Mensaje (403) si la clínica no recibe reservas en línea de este tipo de visita (apagadas o solo por WhatsApp); null si sí. */
+    errorReserva: string | null;
+  }
+
+  /** Reservas en línea del tipo de visita de la cita: habilitadas por la clínica y con reserva automática (mismas reglas que POST /api/public/citas). */
+  function errorReservaDeGestion(company: Company, tipoVisita: unknown): string | null {
+    const tipo: "CONSULTORIO" | "DOMICILIO" = tipoVisita === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO";
+    const errorReservas = errorReservaEnLinea(company, tipo);
+    if (errorReservas) return errorReservas;
+    return reservaAutoActiva(company, tipo) ? null : ERROR_SOLO_WHATSAPP;
+  }
+
+  function evaluarCitaDeGestion(cita: any, config: ConfigReserva, tieneCitaDerivada: boolean): EvaluacionAutogestion {
+    return evaluarAutogestionCita({
+      estadoCita: String(cita.estadoCita),
+      fechaHora: String(cita.fechaHora).slice(0, 16),
+      reprogramaciones: Number(cita.reprogramaciones) || 0,
+      tieneCitaDerivada,
+      config
+    });
+  }
+
+  /** Motivo por el que la cita no se puede reprogramar desde el enlace (null si sí se puede, activa o cancelada). */
+  function motivoNoReprogramarGestion(estadoCita: string, ev: EvaluacionAutogestion): string | null {
+    if (esEstadoActivo(estadoCita)) return ev.motivoNoReprogramar;
+    if (estadoCita === "CANCELADA" || estadoCita === "NO_ASISTIO") return ev.motivoNoReprogramarDesdeCancelada;
+    return "Esta cita ya no se puede reprogramar. Comuníquese con la clínica.";
+  }
+
+  /**
+   * Abre la cita de un enlace de gestión: autogestión disponible, límite por IP, token con formato válido, cita y
+   * clínica activa. Si algo falla ya respondió (503, 429 o 404 genérico) y devuelve null.
+   */
+  async function abrirGestionCita(req: express.Request, res: express.Response): Promise<ContextoGestionCita | null> {
+    if (!(await autogestionLista())) {
+      res.status(503).json({ error: MENSAJE_AUTOGESTION_NO_DISPONIBLE });
+      return null;
+    }
+    if (await reservaPublicaLimitada(req, gestionPublicaPorIp, "gestion")) {
+      res.status(429).json({ error: ERROR_DEMASIADAS_SOLICITUDES });
+      return null;
+    }
+    const token = req.params.token;
+    const cita = esTokenGestionValido(token) ? await citaPorTokenGestion(token) : undefined;
+    const company = cita ? await clinicaPublicaActiva(Number(cita.idCompania)) : undefined;
+    let paciente: Patient | undefined;
+    let profesional: any;
+    let servicio: Servicio | null = null;
+    if (cita && company) {
+      if (dbConnected && pool) {
+        const [pRows] = await pool.query("SELECT * FROM pacientes WHERE id_paciente = ? AND idCompania = ?", [cita.idPaciente, company.id]);
+        paciente = (pRows as any[]).map(row => normalizeRow(row, "id_paciente"))[0];
+        const [uRows] = await pool.query("SELECT * FROM usuarios WHERE id_usuario = ? AND idCompania = ?", [cita.idUsuarioNutricionista, company.id]);
+        profesional = (uRows as any[]).map(row => normalizeRow(row, "id_usuario"))[0];
+        if (cita.idServicio) {
+          const [sRows] = await pool.query("SELECT * FROM servicios WHERE id_servicio = ? AND idCompania = ?", [cita.idServicio, company.id]);
+          servicio = (sRows as any[]).map(row => normalizeRow(row, "id_servicio"))[0] ?? null;
+        }
+      } else {
+        paciente = localPatients.find(p => p.id === cita.idPaciente && p.idCompania === company.id);
+        profesional = localUsers.find(u => u.id === cita.idUsuarioNutricionista && u.idCompania === company.id);
+        if (cita.idServicio) servicio = localServicios.find(s => s.id === cita.idServicio && s.idCompania === company.id) ?? null;
+      }
+    }
+    if (!cita || !company || !paciente || !profesional) {
+      res.status(404).json({ error: ERROR_ENLACE_GESTION_INVALIDO });
+      return null;
+    }
+    const config = configReservaDe(company);
+    const derivada = await citaDerivadaDe(cita.id, company.id);
+    const evaluacion = evaluarCitaDeGestion(cita, config, !!derivada);
+    // Reprogramar (y crear la cita nueva desde una cancelada) es reservar: respeta reservasEnLinea y reservaAuto del
+    // tipo de visita. Cancelar no se ve afectado.
+    const errorReserva = errorReservaDeGestion(company, cita.tipoVisita);
+    if (errorReserva) {
+      evaluacion.puedeReprogramar = false;
+      evaluacion.motivoNoReprogramar = errorReserva;
+      evaluacion.puedeReprogramarDesdeCancelada = false;
+      evaluacion.motivoNoReprogramarDesdeCancelada = errorReserva;
+    }
+    return { cita, company, paciente, profesional, servicio, config, evaluacion, errorReserva };
+  }
+
+  /**
+   * Profesionales a los que el paciente puede mover su cita: activos, de la misma empresa, no Contador y
+   * compatibles con la especialidad de la cita. Una visita a domicilio solo se puede mover con el mismo
+   * profesional (el traslado depende de su ubicación base; se recalcula para el nuevo horario al reprogramar).
+   */
+  async function profesionalesElegiblesDeGestion(ctx: ContextoGestionCita): Promise<any[]> {
+    const { cita, company, servicio } = ctx;
+    let usuarios: any[];
+    if (dbConnected && pool) {
+      const [rows] = await pool.query("SELECT * FROM usuarios WHERE idCompania = ? AND activo = 1 AND rol <> 'Contador'", [company.id]);
+      usuarios = (rows as any[]).map(row => normalizeRow(row, "id_usuario"));
+    } else {
+      usuarios = localUsers.filter(u => u.idCompania === company.id && u.activo && u.rol !== "Contador");
+    }
+    if (cita.tipoVisita === "DOMICILIO") usuarios = usuarios.filter(u => u.id === cita.idUsuarioNutricionista);
+    const lista = await especialidadesDePerfil(company.perfilCompania);
+    return usuarios.filter(u => !("error" in validarEspecialidadCita({
+      lista,
+      elegida: cita.especialidad,
+      especialidadProfesional: u.especialidad,
+      especialidadServicio: normalizarEspecialidad(servicio?.especialidad)
+    })));
+  }
+
+  /**
+   * Revalida un horario de reprogramación con los datos leídos dentro de la transacción (o en memoria): entra en el
+   * horario de la clínica, no choca con bloqueos ni con otras citas del profesional ni del paciente.
+   */
+  function validarHorarioGestion(p: {
+    company: Company;
+    tipoVisita: "CONSULTORIO" | "DOMICILIO";
+    fechaHora: string;
+    duracionMin: number;
+    citasDelDia: any[];
+    bloqueosDelDia: any[];
+    citasDelPaciente: any[];
+    excluirIdCita: number | null;
+  }): void {
+    const fecha = p.fechaHora.slice(0, 10);
+    const hora = p.fechaHora.slice(11, 16);
+    const candidatoInicioMin = minutosDesdeMedianoche(hora);
+    const libre = slotLibre({
+      candidatoInicioMin,
+      duracionMin: p.duracionMin,
+      citasDelDia: p.citasDelDia.filter(c => c.id !== p.excluirIdCita),
+      bloqueosDelDia: p.bloqueosDelDia,
+      fecha,
+      horaCandidato: hora,
+      tramos: tramosDelDia(p.company, fecha, p.tipoVisita)
+    });
+    if (!libre) throw new CitaError(409, "Ese horario ya no está disponible. Por favor escoja otro.");
+    if (haySolapeCitaPaciente({ candidatoInicioMin, duracionMin: p.duracionMin, fecha, citasDelPaciente: p.citasDelPaciente, excluirId: p.excluirIdCita })) {
+      throw new CitaError(409, "Ya tiene otra cita agendada en ese horario. Elija otro horario.");
+    }
+  }
+
+  app.get("/api/public/citas/gestion/:token", async (req, res) => {
+    try {
+      const ctx = await abrirGestionCita(req, res);
+      if (!ctx) return;
+      const { cita, company, paciente, profesional, servicio, evaluacion, errorReserva } = ctx;
+      res.json({
+        // La clínica atiende este tipo de visita solo por WhatsApp: la pantalla ofrece ese botón en vez de reprogramar.
+        soloWhatsapp: errorReserva === ERROR_SOLO_WHATSAPP,
+        clinica: {
+          nombre: company.nombreComercial,
+          logoUrl: company.logoUrl || null,
+          colorPrimario: company.colorPrimario || null,
+          whatsapp: company.whatsappReservas || null
+        },
+        cita: {
+          estadoCita: cita.estadoCita,
+          fechaHora: String(cita.fechaHora).slice(0, 16),
+          duracionMinutos: Number(cita.duracionMinutos),
+          tipoVisita: cita.tipoVisita === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO",
+          profesional: profesional.nombre,
+          especialidad: normalizarEspecialidad(cita.especialidad),
+          servicio: servicio?.nombre ?? null,
+          canceladaPor: cita.canceladaPor ?? null
+        },
+        paciente: { nombre: (paciente.nombreCompleto || "").trim().split(/\s+/)[0] || "" },
+        ...evaluacion
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  app.get("/api/public/citas/gestion/:token/opciones", async (req, res) => {
+    try {
+      const ctx = await abrirGestionCita(req, res);
+      if (!ctx) return;
+      const { cita, evaluacion } = ctx;
+      if (!evaluacion.puedeReprogramar && !evaluacion.puedeReprogramarDesdeCancelada) {
+        return res.status(409).json({ error: motivoNoReprogramarGestion(cita.estadoCita, evaluacion) });
+      }
+      const profesionales = await profesionalesElegiblesDeGestion(ctx);
+      res.json(profesionales.map(u => ({
+        id: u.id,
+        nombre: u.nombre,
+        especialidad: normalizarEspecialidad(u.especialidad),
+        esActual: u.id === cita.idUsuarioNutricionista
+      })));
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  app.get("/api/public/citas/gestion/:token/disponibilidad", async (req, res) => {
+    try {
+      const ctx = await abrirGestionCita(req, res);
+      if (!ctx) return;
+      const { cita, company, config, evaluacion } = ctx;
+      if (!evaluacion.puedeReprogramar && !evaluacion.puedeReprogramarDesdeCancelada) {
+        return res.status(409).json({ error: motivoNoReprogramarGestion(cita.estadoCita, evaluacion) });
+      }
+      const fecha: unknown = req.query.fecha;
+      if (!esFechaValida(fecha)) return res.status(400).json({ error: "La fecha no es válida. Use el formato AAAA-MM-DD." });
+      const idUsuario = req.query.idUsuario ? parseInt(req.query.idUsuario as string) : Number(cita.idUsuarioNutricionista);
+      const user = (await profesionalesElegiblesDeGestion(ctx)).find(u => u.id === idUsuario);
+      if (!user) return res.status(404).json({ error: "Profesional no encontrado." });
+      res.json(await horariosDisponiblesProfesional({
+        company,
+        user,
+        fecha,
+        tipoVisita: cita.tipoVisita === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO",
+        duracionMin: Number(cita.duracionMinutos),
+        configReserva: config,
+        excluirIdCita: cita.id
+      }));
+    } catch (err: any) {
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  app.post("/api/public/citas/gestion/:token/cancelar", async (req, res) => {
+    try {
+      const ctx = await abrirGestionCita(req, res);
+      if (!ctx) return;
+      const { cita, company, paciente, profesional, config } = ctx;
+      if (!ctx.evaluacion.puedeCancelar) return res.status(409).json({ error: ctx.evaluacion.motivoNoCancelar });
+      const motivo = validarMotivoCancelacion(req.body?.motivo);
+      if ("error" in motivo) return res.status(400).json({ error: motivo.error });
+
+      let citaCancelada: any;
+      if (dbConnected && pool) {
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          // Mismo lock que el resto de las operaciones de agenda (fila del profesional), luego la cita.
+          await connection.query("SELECT id_usuario FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [cita.idUsuarioNutricionista, company.id]);
+          // Sesión gratis de fidelidad: el paciente se bloquea antes que la cita (orden paciente -> cita -> tarjetas).
+          if (cita.idTarjetaFidelidadCanje != null) {
+            await connection.query("SELECT id_paciente FROM pacientes WHERE id_paciente = ? AND idCompania = ? FOR UPDATE", [cita.idPaciente, company.id]);
+          }
+          const [rows] = await connection.query("SELECT * FROM citas WHERE id = ? AND idCompania = ? FOR UPDATE", [cita.id, company.id]);
+          const actual = (rows as any[])[0];
+          // Con la fila bloqueada se revalida (pudo cambiar o cancelarse desde la clínica mientras tanto).
+          const ev = actual ? evaluarCitaDeGestion(actual, config, false) : null;
+          if (!actual || !ev || !ev.puedeCancelar) {
+            await connection.rollback();
+            return res.status(409).json({ error: ev?.motivoNoCancelar ?? ERROR_ENLACE_GESTION_INVALIDO });
+          }
+          // Fidelidad: cancelar una sesión gratis deshace el canje (la tarjeta vuelve a quedar disponible).
+          if (actual.idTarjetaFidelidadCanje != null) {
+            await fijarUsuarioAuditoria(connection, "paciente (enlace de gestión)");
+            await revertirCanjePorCita(connection, { idCompania: company.id, idCita: actual.id, idUsuario: null, motivo: "Cita cancelada por el paciente." });
+          }
+          await connection.query("UPDATE citas SET estadoCita = 'CANCELADA' WHERE id = ? AND idCompania = ?", [actual.id, company.id]);
+          await registrarCambioCita({
+            conn: connection, idCompania: company.id, idCita: actual.id,
+            anterior: { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) },
+            nuevo: { estadoCita: "CANCELADA", fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) },
+            origen: "PACIENTE", motivoCancelacion: motivo.motivo
+          });
+          await connection.commit();
+          citaCancelada = { ...actual, estadoCita: "CANCELADA" };
+        } catch (err) {
+          try { await connection.rollback(); } catch { /* conexión ya caída */ }
+          throw err;
+        } finally {
+          connection.release();
+        }
+      } else {
+        const actual: any = localCitas.find(c => c.id === cita.id && c.idCompania === company.id);
+        const ev = actual ? evaluarCitaDeGestion(actual, config, false) : null;
+        if (!actual || !ev || !ev.puedeCancelar) return res.status(409).json({ error: ev?.motivoNoCancelar ?? ERROR_ENLACE_GESTION_INVALIDO });
+        const anterior = { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) };
+        actual.estadoCita = "CANCELADA";
+        await registrarCambioCita({
+          conn: null, idCompania: company.id, idCita: actual.id, anterior,
+          nuevo: { ...anterior, estadoCita: "CANCELADA" }, origen: "PACIENTE", motivoCancelacion: motivo.motivo
+        });
+        citaCancelada = actual;
+      }
+
+      // Aviso al profesional y confirmación de la cancelación al paciente (best-effort, como en la reserva).
+      await enviarCorreosCita({
+        company, paciente, profesional, cita: citaCancelada, tipoNotif: "CANCELACION", eventoProfesional: "CANCELADA", motivoCancelacion: motivo.motivo
+      });
+      res.json({ ok: true });
+    } catch (err: any) {
+      if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
+      res.status(500).json({ error: mensajeErrorPublico(err) });
+    }
+  });
+
+  app.post("/api/public/citas/gestion/:token/reprogramar", async (req, res) => {
+    try {
+      const ctx = await abrirGestionCita(req, res);
+      if (!ctx) return;
+      const { cita, company, paciente, config } = ctx;
+      const estadoActual: string = cita.estadoCita;
+      const desdeCancelada = estadoActual === "CANCELADA" || estadoActual === "NO_ASISTIO";
+      // Reprogramar es reservar: si la clínica no recibe reservas en línea de este tipo de visita (o solo por
+      // WhatsApp), igual que POST /api/public/citas responde 403.
+      if (ctx.errorReserva) return res.status(403).json({ error: ctx.errorReserva });
+      const motivoNo = motivoNoReprogramarGestion(estadoActual, ctx.evaluacion);
+      if (motivoNo) return res.status(409).json({ error: motivoNo });
+
+      const fechaHora: unknown = req.body?.fechaHora;
+      if (!esFechaHoraValida(fechaHora)) return res.status(400).json({ error: "Fecha y hora de la cita inválidas." });
+      if (fechaHoraEsPasada(fechaHora)) return res.status(400).json({ error: "No se puede agendar una cita en una fecha y hora pasada." });
+      const errorVentana = errorVentanaReserva(fechaHora, config);
+      if (errorVentana) return res.status(400).json({ error: errorVentana });
+
+      const idUsuarioNuevo = req.body?.idUsuario != null && req.body.idUsuario !== "" ? parseInt(req.body.idUsuario) : Number(cita.idUsuarioNutricionista);
+      const profesional = (await profesionalesElegiblesDeGestion(ctx)).find(u => u.id === idUsuarioNuevo);
+      if (!profesional) return res.status(400).json({ error: "El profesional seleccionado no está disponible para esta cita." });
+      if (!desdeCancelada && String(cita.fechaHora).slice(0, 16) === fechaHora && Number(cita.idUsuarioNutricionista) === profesional.id) {
+        return res.status(400).json({ error: "Elija un horario distinto al de su cita actual." });
+      }
+
+      const tipoVisita: "CONSULTORIO" | "DOMICILIO" = cita.tipoVisita === "DOMICILIO" ? "DOMICILIO" : "CONSULTORIO";
+      const duracionMin = Number(cita.duracionMinutos);
+      const fecha = fechaHora.slice(0, 10);
+      // Misma regla de estado inicial que POST /api/public/citas: pendiente de confirmar si la clínica lo exige.
+      const estadoNuevo = company.requiereConfirmacionCitas ? "PROGRAMADA" : "CONFIRMADA";
+      const idCitaConEspecialidad = await columnaExiste("citas", "especialidad");
+      let citaResultante: any;
+      let tokenNuevo: string | null = null;
+      let fechaAnterior: string | null = null;
+
+      // Visita a domicilio (mismo profesional: ver profesionalesElegiblesDeGestion): se recalcula el traslado para el
+      // nuevo horario con la misma función que la reserva pública. Antes de la transacción (llama a un servicio
+      // externo). undefined = conservar el valor guardado (cita antigua sin coordenadas).
+      let tiempoTraslado: number | null | undefined;
+      if (tipoVisita === "DOMICILIO" && cita.pacienteLat != null && cita.pacienteLng != null) {
+        const traslado = await calcularTrasladoDomicilioPublico({
+          profesional, idProfesional: profesional.id, fechaHora,
+          pacienteLat: parseFloat(cita.pacienteLat), pacienteLng: parseFloat(cita.pacienteLng), excluirIdCita: cita.id
+        });
+        if (traslado.error) return res.status(traslado.error.status).json({ error: traslado.error.mensaje });
+        tiempoTraslado = traslado.tiempoTrasladoMinutos;
+      }
+
+      if (dbConnected && pool) {
+        const connection = await pool.getConnection();
+        try {
+          await connection.beginTransaction();
+          await connection.query("SELECT id_usuario FROM usuarios WHERE id_usuario = ? AND idCompania = ? FOR UPDATE", [profesional.id, company.id]);
+          const [actualRows] = await connection.query("SELECT * FROM citas WHERE id = ? AND idCompania = ? FOR UPDATE", [cita.id, company.id]);
+          const actual = (actualRows as any[])[0];
+          // Con la fila bloqueada se revalida el estado, el permiso, el plazo y el máximo (pudieron cambiar mientras tanto).
+          // Que una cancelada ya originó otra cita se verifica más abajo, con la fila original bloqueada.
+          const motivoActual = actual ? motivoNoReprogramarGestion(actual.estadoCita, evaluarCitaDeGestion(actual, config, false)) : ERROR_ENLACE_GESTION_INVALIDO;
+          const cambioDeEstado = !actual || (actual.estadoCita === "CANCELADA" || actual.estadoCita === "NO_ASISTIO") !== desdeCancelada;
+          if (cambioDeEstado || motivoActual) {
+            await connection.rollback();
+            return res.status(409).json({ error: cambioDeEstado ? "La cita cambió mientras la gestionaba. Actualice la página e intente de nuevo." : motivoActual });
+          }
+
+          const [citasDiaRows] = await connection.query("SELECT * FROM citas WHERE idUsuarioNutricionista = ? AND idCompania = ? AND fechaHora LIKE ? AND estadoCita <> 'CANCELADA'", [profesional.id, company.id, `${fecha}%`]);
+          const [bloqueosRows] = await connection.query("SELECT * FROM calendar_blocks WHERE idUsuarioNutricionista = ? AND idCompania = ?", [profesional.id, company.id]);
+          const [citasPacienteRows] = await connection.query("SELECT * FROM citas WHERE idPaciente = ? AND idCompania = ? AND fechaHora LIKE ? AND estadoCita IN ('PROGRAMADA', 'CONFIRMADA')", [actual.idPaciente, company.id, `${fecha}%`]);
+          validarHorarioGestion({
+            company, tipoVisita, fechaHora, duracionMin,
+            citasDelDia: citasDiaRows as any[], bloqueosDelDia: bloqueosRows as any[], citasDelPaciente: citasPacienteRows as any[],
+            excluirIdCita: desdeCancelada ? null : actual.id
+          });
+
+          if (!desdeCancelada) {
+            fechaAnterior = String(actual.fechaHora).slice(0, 16);
+            await connection.query(
+              `UPDATE citas SET fechaHora = ?, idUsuarioNutricionista = ?, estadoCita = ?${tiempoTraslado !== undefined ? ", tiempoTrasladoMinutos = ?" : ""} WHERE id = ? AND idCompania = ?`,
+              [fechaHora, profesional.id, estadoNuevo, ...(tiempoTraslado !== undefined ? [tiempoTraslado] : []), actual.id, company.id]
+            );
+            await registrarCambioCita({
+              conn: connection, idCompania: company.id, idCita: actual.id,
+              anterior: { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) },
+              nuevo: { estadoCita: estadoNuevo, fechaHora, idUsuarioNutricionista: profesional.id },
+              origen: "PACIENTE"
+            });
+            tokenNuevo = await rotarTokenGestion(actual.id, company.id, connection);
+            citaResultante = { ...actual, fechaHora, idUsuarioNutricionista: profesional.id, estadoCita: estadoNuevo, ...(tiempoTraslado !== undefined ? { tiempoTrasladoMinutos: tiempoTraslado } : {}) };
+          } else {
+            // La cancelada no cambia: nace una cita nueva enlazada, una sola vez (la fila original ya está bloqueada).
+            await verificarCitaOrigenReprogramable(connection, actual.id, company.id);
+            const [insertado] = await connection.query(
+              `INSERT INTO citas (idCompania, idPaciente, idUsuarioNutricionista, idConsulta, idServicio, fechaHora, duracionMinutos, estadoCita, notas, tipoVisita, direccionDomicilio, pacienteLat, pacienteLng, tiempoTrasladoMinutos, domicilioDetalles, idCaso, origen${idCitaConEspecialidad ? ", especialidad" : ""}) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, 'EN_LINEA'${idCitaConEspecialidad ? ", ?" : ""})`,
+              [company.id, actual.idPaciente, profesional.id, actual.idServicio ?? null, fechaHora, duracionMin, estadoNuevo, tipoVisita,
+               actual.direccionDomicilio ?? null, actual.pacienteLat ?? null, actual.pacienteLng ?? null, tiempoTraslado !== undefined ? tiempoTraslado : (actual.tiempoTrasladoMinutos ?? null), actual.domicilioDetalles ?? null,
+               actual.idCaso ?? null, ...(idCitaConEspecialidad ? [actual.especialidad ?? null] : [])]
+            );
+            const idNueva = (insertado as any).insertId;
+            await registrarCambioCita({
+              conn: connection, idCompania: company.id, idCita: idNueva, anterior: null,
+              nuevo: { estadoCita: estadoNuevo, fechaHora, idUsuarioNutricionista: profesional.id },
+              origen: "PACIENTE", idCitaOrigen: actual.id
+            });
+            tokenNuevo = await rotarTokenGestion(idNueva, company.id, connection);
+            citaResultante = {
+              ...actual, id: idNueva, fechaHora, idUsuarioNutricionista: profesional.id, estadoCita: estadoNuevo, notas: "", idConsulta: null,
+              ...(tiempoTraslado !== undefined ? { tiempoTrasladoMinutos: tiempoTraslado } : {})
+            };
+          }
+          await connection.commit();
+        } catch (err) {
+          try { await connection.rollback(); } catch { /* conexión ya caída */ }
+          throw err;
+        } finally {
+          connection.release();
+        }
+      } else {
+        // Sin MySQL: un solo proceso sobre arreglos en memoria, sin esperas entre revalidar y escribir.
+        const actual: any = localCitas.find(c => c.id === cita.id && c.idCompania === company.id);
+        if (!actual) return res.status(404).json({ error: ERROR_ENLACE_GESTION_INVALIDO });
+        validarHorarioGestion({
+          company, tipoVisita, fechaHora, duracionMin,
+          citasDelDia: localCitas.filter(c => c.idUsuarioNutricionista === profesional.id && c.idCompania === company.id && c.fechaHora.startsWith(fecha)),
+          bloqueosDelDia: localCalendarBlocks.filter(b => b.idUsuarioNutricionista === profesional.id && b.idCompania === company.id),
+          citasDelPaciente: localCitas.filter(c => c.idPaciente === actual.idPaciente && c.idCompania === company.id && c.fechaHora.startsWith(fecha)),
+          excluirIdCita: desdeCancelada ? null : actual.id
+        });
+        if (!desdeCancelada) {
+          fechaAnterior = String(actual.fechaHora).slice(0, 16);
+          const anterior = { estadoCita: actual.estadoCita, fechaHora: String(actual.fechaHora), idUsuarioNutricionista: Number(actual.idUsuarioNutricionista) };
+          actual.fechaHora = fechaHora;
+          actual.idUsuarioNutricionista = profesional.id;
+          actual.estadoCita = estadoNuevo;
+          if (tiempoTraslado !== undefined) actual.tiempoTrasladoMinutos = tiempoTraslado;
+          await registrarCambioCita({
+            conn: null, idCompania: company.id, idCita: actual.id, anterior,
+            nuevo: { estadoCita: estadoNuevo, fechaHora, idUsuarioNutricionista: profesional.id }, origen: "PACIENTE"
+          });
+          tokenNuevo = await rotarTokenGestion(actual.id, company.id);
+          citaResultante = actual;
+        } else {
+          await verificarCitaOrigenReprogramable(null, actual.id, company.id);
+          const nueva: any = {
+            idCompania: company.id, idPaciente: actual.idPaciente, idUsuarioNutricionista: profesional.id, idConsulta: null,
+            idServicio: actual.idServicio ?? null, fechaHora, duracionMinutos: duracionMin, estadoCita: estadoNuevo, notas: "", tipoVisita,
+            direccionDomicilio: actual.direccionDomicilio ?? null, pacienteLat: actual.pacienteLat ?? null, pacienteLng: actual.pacienteLng ?? null,
+            tiempoTrasladoMinutos: tiempoTraslado !== undefined ? tiempoTraslado : (actual.tiempoTrasladoMinutos ?? null), domicilioDetalles: actual.domicilioDetalles ?? null,
+            idCaso: actual.idCaso ?? null, especialidad: actual.especialidad ?? null, origen: "EN_LINEA"
+          };
+          nueva.id = Math.max(0, ...localCitas.map(c => c.id)) + 1;
+          localCitas.push(nueva);
+          await registrarCambioCita({
+            conn: null, idCompania: company.id, idCita: nueva.id, anterior: null,
+            nuevo: { estadoCita: estadoNuevo, fechaHora, idUsuarioNutricionista: profesional.id }, origen: "PACIENTE", idCitaOrigen: actual.id
+          });
+          tokenNuevo = await rotarTokenGestion(nueva.id, company.id);
+          citaResultante = nueva;
+        }
+      }
+
+      // Aviso al paciente (con su enlace de gestión nuevo, si hay URL pública) y al profesional. Best-effort.
+      await enviarCorreosCita({
+        company, paciente, profesional, cita: citaResultante,
+        tipoNotif: desdeCancelada ? "CONFIRMACION" : "MODIFICACION",
+        eventoProfesional: desdeCancelada ? "NUEVA" : "REPROGRAMADA",
+        fechaAnterior, enlaceGestion: await enlaceGestionParaCorreo(tokenNuevo)
+      });
+      // Si el paciente cambió de profesional, el anterior también se entera: su horario original queda libre.
+      const profesionalAnterior = ctx.profesional;
+      if (!desdeCancelada && profesionalAnterior && Number(profesionalAnterior.id) !== Number(profesional.id)) {
+        await enviarCorreosCita({
+          company, paciente, profesional: profesionalAnterior,
+          cita: { ...citaResultante, fechaHora: fechaAnterior ?? citaResultante.fechaHora, idUsuarioNutricionista: profesionalAnterior.id, estadoCita: "CANCELADA", tiempoTrasladoMinutos: ctx.cita.tiempoTrasladoMinutos ?? null },
+          tipoNotif: "MODIFICACION", eventoProfesional: "CANCELADA", soloProfesional: true,
+          motivoCancelacion: "El paciente reprogramó su cita con otro profesional."
+        });
+      }
+      res.json({
+        ok: true,
+        tipo: desdeCancelada ? "NUEVA" : "REPROGRAMADA",
+        estadoCita: estadoNuevo,
+        fechaHora,
+        // Relativo a la app: el token cambió, así que la pantalla debe seguir con este enlace.
+        ...(tokenNuevo ? { enlaceGestion: enlaceGestionRelativo(tokenNuevo) } : {})
+      });
     } catch (err: any) {
       if (err instanceof CitaError) return res.status(err.status).json({ error: mensajeErrorPublico(err) });
       res.status(500).json({ error: mensajeErrorPublico(err) });

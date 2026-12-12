@@ -62,7 +62,7 @@ export interface FacturaProveedorParseada {
 
 // Códigos de <Impuesto> que son IVA: 01 (general), 07 (cálculo especial, p. ej. cerveza) y 08
 // (régimen de bienes usados). Los demás (02 selectivo, 04/05 específicos de bebidas...) no son IVA.
-const CODIGOS_IVA = new Set(["01", "07", "08"]);
+export const CODIGOS_IVA =new Set(["01", "07", "08"]);
 
 function textoDe(padre: Element | null, tag: string): string {
   if (!padre) return "";
@@ -78,6 +78,35 @@ function hijoDirecto(padre: Element | null, tag: string): Element | null {
   return null;
 }
 
+/**
+ * Tarifa e IVA neto (en la moneda del comprobante) de una <LineaDetalle>. Es la regla única del
+ * crédito fiscal: la usan la importación (parsearFacturaProveedorXML) y el detalle del comprobante
+ * (xmlDetalleComprobante.ts), para que ambos coincidan siempre.
+ */
+export function calcularIvaLinea(lineaEl: Element, subtotal: number): { porcentajeIva: number; montoIva: number } {
+  const todosImpuestos = Array.from(lineaEl.getElementsByTagName("Impuesto"));
+  const impuestosIva = todosImpuestos.filter(imp => {
+    const codigo = imp.getElementsByTagName("Codigo")[0]?.textContent?.trim();
+    return !codigo || CODIGOS_IVA.has(codigo);
+  });
+  const tarifaStr = impuestosIva.map(imp => textoDe(imp, "Tarifa")).find(t => !!t) || "";
+  const porcentajeIva = tarifaStr ? parseFloat(tarifaStr) : 0;
+  // IVA NETO de la línea. <ImpuestoNeto> (v4.4) ya trae el impuesto menos lo exonerado, pero suma
+  // TODOS los impuestos de la línea: solo se usa si todos son IVA. Si no, o si no viene, se calcula
+  // por <Impuesto>: Monto − Exoneracion/MontoExoneracion (lo exonerado no se pagó).
+  const impuestoNetoStr = textoDe(lineaEl, "ImpuestoNeto");
+  const impuestoNeto = impuestoNetoStr ? parseFloat(impuestoNetoStr) : NaN;
+  const montoIva = Number.isFinite(impuestoNeto) && todosImpuestos.length === impuestosIva.length
+    ? impuestoNeto
+    : impuestosIva.reduce((sum, imp) => {
+      const montoStr = textoDe(imp, "Monto");
+      const monto = montoStr ? parseFloat(montoStr) : subtotal * (porcentajeIva / 100);
+      const exonerado = parseFloat(textoDe(imp.getElementsByTagName("Exoneracion")[0] || null, "MontoExoneracion")) || 0;
+      return sum + monto - exonerado;
+    }, 0);
+  return { porcentajeIva, montoIva };
+}
+
 export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorParseada {
   // xmldom no lanza ante un XML mal formado: lo reporta al errorHandler y devuelve lo que alcanzó
   // a leer. Sin esto, un archivo truncado o que no es XML terminaba con un mensaje engañoso
@@ -85,7 +114,7 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
   let errorDeParseo: string | null = null;
   const doc = new DOMParser({
     errorHandler: {
-      warning: () => {},
+      warning: (msg: string) => { errorDeParseo = errorDeParseo || msg; },
       error: (msg: string) => { errorDeParseo = errorDeParseo || msg; },
       fatalError: (msg: string) => { errorDeParseo = errorDeParseo || msg; }
     }
@@ -191,26 +220,7 @@ export function parsearFacturaProveedorXML(xmlTexto: string): FacturaProveedorPa
     // <Impuesto>, así que esas líneas quedaban con tarifas imposibles (4.5%, 11.66%...) y con el
     // impuesto equivocado como crédito fiscal. Un <Impuesto> sin <Codigo> se toma como IVA. Lo
     // exonerado no se pagó, así que no da crédito.
-    const todosImpuestos = Array.from(lineaEl.getElementsByTagName("Impuesto"));
-    const impuestosIva = todosImpuestos.filter(imp => {
-      const codigo = imp.getElementsByTagName("Codigo")[0]?.textContent?.trim();
-      return !codigo || CODIGOS_IVA.has(codigo);
-    });
-    const tarifaStr = impuestosIva.map(imp => textoDe(imp, "Tarifa")).find(t => !!t) || "";
-    const porcentajeIva = tarifaStr ? parseFloat(tarifaStr) : 0;
-    // IVA NETO de la línea. <ImpuestoNeto> (v4.4) ya trae el impuesto menos lo exonerado, pero suma
-    // TODOS los impuestos de la línea: solo se usa si todos son IVA. Si no, o si no viene, se calcula
-    // por <Impuesto>: Monto − Exoneracion/MontoExoneracion (lo exonerado no se pagó).
-    const impuestoNetoStr = textoDe(lineaEl, "ImpuestoNeto");
-    const impuestoNeto = impuestoNetoStr ? parseFloat(impuestoNetoStr) : NaN;
-    const montoIva = Number.isFinite(impuestoNeto) && todosImpuestos.length === impuestosIva.length
-      ? impuestoNeto
-      : impuestosIva.reduce((sum, imp) => {
-        const montoStr = textoDe(imp, "Monto");
-        const monto = montoStr ? parseFloat(montoStr) : subtotal * (porcentajeIva / 100);
-        const exonerado = parseFloat(textoDe(imp.getElementsByTagName("Exoneracion")[0] || null, "MontoExoneracion")) || 0;
-        return sum + monto - exonerado;
-      }, 0);
+    const { porcentajeIva, montoIva } = calcularIvaLinea(lineaEl, subtotal);
 
     return {
       codigoCabys,

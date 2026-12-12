@@ -57,6 +57,8 @@ interface FacturarModalProps {
   onClose: () => void;
   themeColor: string;
   etiquetaPersona?: string;
+  /** La cita fue una sesión gratis canjeada con la tarjeta de fidelidad: no se factura (el servidor también lo rechaza). */
+  citaSesionGratis?: boolean;
 }
 
 const TIPOS_ID_TERCERO = [
@@ -100,7 +102,8 @@ export default function FacturarModal({
   onVerificarEstadoFactura,
   onClose,
   themeColor,
-  etiquetaPersona = 'Paciente'
+  etiquetaPersona = 'Paciente',
+  citaSesionGratis = false
 }: FacturarModalProps) {
   const { catalogos, error: errorCatalogos } = useCatalogosHacienda();
   const [cantidades, setCantidades] = useState<Record<number, number>>(cantidadesIniciales || {});
@@ -328,9 +331,10 @@ export default function FacturarModal({
   const sinLineas = lineasActivas.length === 0 && lineasVariables.length === 0;
   // Motivos por los que "Emitir" está deshabilitado, en orden de prioridad (único lugar donde se calculan).
   const motivosBloqueo: string[] = [];
+  if (citaSesionGratis) motivosBloqueo.push('Esta cita fue una sesión gratis de fidelidad y no se factura.');
   if (sinLineas) motivosBloqueo.push('Agregue al menos un servicio.');
   if (faltaActividad && mensajeActividad) motivosBloqueo.push(mensajeActividad);
-  const botonBloqueado = enviando || sinLineas || faltaActividad;
+  const botonBloqueado = enviando || sinLineas || faltaActividad || citaSesionGratis;
   const advertencias =((resultado as (Factura & { advertencias?: string[] }) | null)?.advertencias ?? []).filter(Boolean);
 
   return (
@@ -363,6 +367,11 @@ export default function FacturarModal({
           <div role="alert" className="p-3 rounded-control bg-danger-soft border border-danger/20 text-danger text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span className="min-w-0 break-words">{error}</span>
+          </div>
+        )}
+        {citaSesionGratis && !resultado && (
+          <div role="note" className="p-3 rounded-control bg-info-soft border border-info/20 text-info text-xs font-semibold">
+            Esta cita fue una sesión gratis de fidelidad (sin comprobante): no se puede facturar.
           </div>
         )}
         {errorCatalogos && !resultado && (

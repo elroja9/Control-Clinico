@@ -104,6 +104,10 @@ describe('parsearFacturaProveedorXML — archivos inválidos', () => {
     expect(() => parsearFacturaProveedorXML(roto)).toThrow(/no es un XML válido/);
   });
 
+  it('rechaza un XML con etiquetas mal cerradas', () => {
+    expect(() => parsearFacturaProveedorXML('<FacturaElectronica><Clave>123</FacturaElectronica>')).toThrow(/no es un XML válido/);
+  });
+
   it('rechaza un archivo que no es XML', () => {
     expect(() => parsearFacturaProveedorXML('esto no es un xml')).toThrow();
   });

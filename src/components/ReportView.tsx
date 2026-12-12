@@ -26,7 +26,7 @@ interface ReportViewProps {
   /** Nombre del profesional que atendió (si el llamador lo conoce); se imprime con una línea de firma. */
   profesionalNombre?: string | null;
   /** Cita ligada a esta consulta; preselecciona su servicio al facturar. */
-  citaVinculada?: { id: number; idServicio: number | null } | null;
+  citaVinculada?: { id: number; idServicio: number | null; idTarjetaFidelidadCanje?: number | null } | null;
   consultation: Consultation;
   patient: Patient;
   company: Company;
@@ -528,6 +528,7 @@ export default function ReportView({ profesionalNombre, citaVinculada, consultat
           idCompania={company.id}
           idPaciente={patient.id}
           idCita={citaVinculada?.id ?? null}
+          citaSesionGratis={citaVinculada?.idTarjetaFidelidadCanje != null}
           cantidadesIniciales={citaVinculada?.idServicio ? { [citaVinculada.idServicio]: 1 } : undefined}
           idConsulta={consultation.id}
           nombrePaciente={patient.nombreCompleto}
